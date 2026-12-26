@@ -15,7 +15,7 @@ const git = (...args) =>
   });
 
 const files = git('ls-files', '-z').split('\0').filter(Boolean);
-const textFile = /\.(?:md|mjs|cjs|ts|tsx|html|css|json|txt|sh|ps1)$/;
+const textFile = /\.(?:md|mjs|cjs|ts|tsx|html|css|json|txt|sh|ps1|py|toml)$/;
 // Read the index, including partially staged files, in one Git process. Input names
 // are NUL-delimited. Output sizes count bytes, including in non-ASCII text.
 const staged = files.filter((file) => textFile.test(file));
@@ -38,8 +38,12 @@ function nextBlob(file) {
   return blobs.toString('utf8', start, limit);
 }
 const privatePath =
-  /(^|\/)(?:\.local|node_modules|dist|coverage)(?:\/|$)|(^|\/)\.env(?:\.|$)|\.local\.json$|\.(?:pem|key|p12|pfx)$/i;
-const secretToken = /\bsk-(?:ant-)?[A-Za-z0-9_-]{20,}/;
+  /(^|\/)(?:\.local|\.runporter|\.codex|\.ssh|node_modules|dist|coverage)(?:\/|$)|(^|\/)\.env(?:\.|$)|\.local\.json$|\.(?:pem|key|p12|pfx)$/i;
+const privateState =
+  /(?:^|\/)(?:auth|credentials?|device|server)\.json$|\.sqlite(?:-journal|-shm|-wal)?$/i;
+// The one-time enrollment JSON can be pasted into docs or saved under a different name.
+const secretToken =
+  /\bsk-(?:ant-)?[A-Za-z0-9_-]{20,}|["']token["']\s*:\s*["'][A-Za-z0-9_-]{43}["']/;
 const privateKey = /-----BEGIN (?:OPENSSH |RSA |EC )?PRIVATE KEY-----/;
 // Public, test-only keys. Any change requires reviewing the entire fixture and its hash;
 // this does not exempt other files or token-like secrets in the fixture.
@@ -51,7 +55,7 @@ const publicTestKeys = new Map([
 ]);
 
 for (const file of files) {
-  if (privatePath.test(file) && !file.endsWith('.env.example')) {
+  if (privateState.test(file) || (privatePath.test(file) && !file.endsWith('.env.example'))) {
     errors.push('禁止跟踪的文件路径：' + file);
   }
   if (!textFile.test(file)) continue;
@@ -98,7 +102,20 @@ for (const file of files) {
 
 if (offset !== blobs.length) throw new Error('暂存文件数量与 Git 返回内容不符。');
 
-for (const path of ['.local/开发调试凭据.txt', '.env', 'config/runtime.local.json']) {
+for (const path of [
+  '.local/开发调试凭据.txt',
+  '.env',
+  'config/runtime.local.json',
+  '.runporter/device.json',
+  '.codex/auth.json',
+  '.ssh/config',
+  'device/credential.json',
+  'device/device.json',
+  'service/server.json',
+  'profile/auth.json',
+  'service/history/files.sqlite',
+  'service/devices.sqlite-wal',
+]) {
   try {
     git('check-ignore', '--no-index', '--', path);
   } catch {

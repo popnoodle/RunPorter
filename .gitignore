@@ -5,6 +5,17 @@
 !.env.example
 *.local.json
 **/credentials.json
+**/credential.json
+**/auth.json
+**/device.json
+**/server.json
+.runporter/
+.codex/
+.ssh/
+*.sqlite
+*.sqlite-journal
+*.sqlite-shm
+*.sqlite-wal
 .claude/
 *.pem
 *.key

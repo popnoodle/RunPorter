@@ -1,0 +1,516 @@
+"""Private descriptor operations for the device. Only the policy broker owns this pipe."""
+import base64
+import ctypes as c
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import platform
+import runpy
+import signal
+import socket
+import re
+import stat
+import sys
+import unicodedata
+from contextlib import contextmanager, ExitStack
+
+LIMIT = 1024 * 1024
+DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
+DARWIN = sys.platform == "darwin"
+LIBC = c.CDLL(None, use_errno=True)
+
+
+class Refused(Exception):
+    pass
+
+
+def require(condition, reason="conflict"):
+    if not condition:
+        raise Refused(reason)
+
+
+def syscall(result):
+    if result < 0:
+        code = c.get_errno()
+        raise OSError(code, os.strerror(code))
+    return result
+
+
+if DARWIN:
+    # Darwin's 64-bit struct statfs, <sys/mount.h>. MNT_NOWAIT uses cached data.
+    class StatFS(c.Structure):
+        _fields_ = [("prefix", c.c_byte * 64), ("flags", c.c_uint32),
+                    ("subtype", c.c_uint32), ("kind", c.c_char * 16),
+                    ("mount", c.c_char * 1024), ("tail", c.c_byte * 1056)]
+
+
+def local_mounts():
+    # Read the kernel tables without probing the mountpoints themselves.
+    if DARWIN:
+        capacity = syscall(LIBC.getfsstat(None, 0, 2)) + 8
+        require(8 < capacity <= 4096, "mount-table")
+        table = (StatFS * capacity)()
+        count = syscall(LIBC.getfsstat(table, c.sizeof(table), 2))
+        require(0 < count < len(table), "mount-table")
+        for fs in table[:count]:
+            local = fs.kind == b"apfs" and fs.flags & 0x1000 and not fs.flags & 0x400000
+            mount = fs.mount.decode()
+            yield mount, bool(local)
+            # The Data volume also presents some mountpoints via firmlinks.
+            if mount.startswith("/System/Volumes/Data/") and not local:
+                yield mount[len("/System/Volumes/Data"):], False
+    else:
+        with open("/proc/self/mountinfo", encoding="utf8") as info:
+            for line in info:
+                fields, filesystem = line.split(" - ", 1)
+                name = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields.split()[4])
+                yield name, filesystem.split()[0] in {"ext4", "ext3", "xfs", "btrfs", "tmpfs", "ramfs"}
+
+
+def mounts():
+    table = {}
+    for name, local in local_mounts():
+        require(name.startswith("/"), "mount-table")
+        # Reject an ambiguous stacked mount only if the walk would touch it.
+        table[name] = local and name not in table
+    require("/" in table, "mount-table")
+    return table
+
+
+def name_key(value):
+    if DARWIN:
+        return unicodedata.normalize("NFC", value)
+    return value
+
+
+def check_mount(table, path, registering):
+    # A registered root may itself be a known local mount, never a remote one.
+    # No traversal of mounts (including bind mounts) below that root.
+    if DARWIN:
+        key = name_key(path).casefold()
+        for mount in table:
+            if name_key(mount).casefold() == key:
+                require(path == mount, "mount")
+    if path in table:
+        require(registering and table[path], "mount")
+
+
+def open_child(fd, part, flags, registering=False):
+    if DARWIN:
+        return os.open(part, flags, dir_fd=fd)
+    # Linux openat2: NO_MAGICLINKS | NO_SYMLINKS | BENEATH, plus NO_XDEV
+    # for every request beneath an already pinned root. No legacy fallback.
+    resolve = 0x0E if registering else 0x0F
+    how = (c.c_uint64 * 3)(flags | os.O_CLOEXEC, 0, resolve)
+    return syscall(LIBC.syscall(437, fd, os.fsencode(part), c.byref(how), c.sizeof(how)))
+
+
+def identity(s):
+    return (s.st_dev, s.st_ino)
+
+
+def check_spelling(fd, path):
+    if DARWIN:
+        # Reject alternate case/normalization aliases that could miss a rule.
+        actual = fcntl.fcntl(fd, 50, bytes(1024)).split(b"\0")[0].decode()
+        require(name_key(actual) == path, "alias")
+
+
+def components(path):
+    parts = path.split("/") if path != "." else []
+    require(len(parts) <= 64 and all(p not in ("", ".", "..") and
+            not re.search(r"[\x00-\x1f\\:*]", p) and name_key(p) == p
+            for p in parts), "path")
+    return parts
+
+
+def register(path, table):
+    require(path.startswith("/") and path != "/", "root")
+    check_mount(table, "/", True)
+    fd = os.open("/", DIRECTORY)
+    prefix = ""
+    try:
+        for part in components(path[1:]):
+            prefix += "/" + part
+            check_mount(table, prefix, True)
+            child = open_child(fd, part, DIRECTORY, True)
+            os.close(fd)
+            fd = child
+            check_spelling(fd, prefix)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+class Target:
+    def __init__(self, parent, leaf, path, chain):
+        self.parent, self.leaf, self.path, self.chain = parent, leaf, path, chain
+        self.stat = self.lookup()
+
+    def lookup(self):
+        try:
+            s = os.stat(self.leaf, dir_fd=self.parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        require(stat.S_ISREG(s.st_mode) or stat.S_ISDIR(s.st_mode), "unsafe-type")
+        require(s.st_dev == os.fstat(self.parent).st_dev, "mount")
+        if DARWIN and self.leaf != ".":
+            # O_EVTONLY avoids reading file data just to check canonical spelling.
+            handle = open_child(self.parent, self.leaf, os.O_NOFOLLOW | os.O_NONBLOCK | 0x8000)
+            try:
+                check_spelling(handle, self.path)
+                require(identity(s) == identity(os.fstat(handle)))
+            finally:
+                os.close(handle)
+        if s.st_uid != os.geteuid():
+            require(os.access(self.leaf, os.R_OK, dir_fd=self.parent, follow_symlinks=False),
+                    "executor-access")
+        return s
+
+    def metadata(self):
+        s = self.stat
+        if not s:
+            kind, version = "missing", None
+        elif stat.S_ISDIR(s.st_mode):
+            # Directory membership can change during bottom-up removal. rmdir
+            # enforces emptiness and the device/inode chain still has to match.
+            kind, version = "directory", identity(s)
+        else:
+            kind = "file"
+            version = (*identity(s), s.st_size, s.st_nlink, s.st_mtime_ns, s.st_ctime_ns, s.st_mode)
+        stamp = hashlib.sha256(repr((self.chain, self.leaf, version)).encode()).hexdigest()
+        return dict(kind=kind, version=stamp, size=s.st_size if s else 0,
+                    changed=str(s.st_ctime_ns) if s else None, links=s.st_nlink if s else 0,
+                    executable=bool(s and s.st_mode & 0o100))
+
+    def verify(self, version):
+        require(self.metadata()["version"] == version)
+
+    def mutable(self):
+        require(self.leaf != ".", "root")
+        require(not self.stat or self.stat.st_uid == os.geteuid(), "foreign-owner")
+        info = os.fstat(self.parent)
+        require(info.st_uid == os.geteuid() and not info.st_mode & 0o022, "shared-parent")
+
+    @contextmanager
+    def opened(self, directory=False):
+        s = self.stat
+        require(s and (stat.S_ISDIR(s.st_mode) if directory else stat.S_ISREG(s.st_mode)), "type")
+        if not directory:
+            require(s.st_nlink == 1, "hard-link")
+        flags = DIRECTORY if directory else os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = open_child(self.parent, self.leaf, flags)
+        try:
+            check_spelling(fd, self.path)
+            require(identity(os.fstat(fd)) == identity(s))
+            yield fd
+            after = os.fstat(fd)
+            require((after.st_ctime_ns, after.st_mtime_ns, after.st_nlink) ==
+                    (s.st_ctime_ns, s.st_mtime_ns, s.st_nlink))
+        finally:
+            os.close(fd)
+
+
+@contextmanager
+def resolve(roots, ref, table):
+    base, root = roots[ref["root"]]
+    # Recheck the path to the enrolled directory but use the pinned fd.
+    current = register(base, table)
+    try:
+        require(identity(os.fstat(current)) == identity(os.fstat(root)))
+    finally:
+        os.close(current)
+    parts = components(ref["path"])
+    fd = os.dup(root)
+    chain = [identity(os.fstat(fd))]
+    path = base
+    try:
+        for part in parts[:-1]:
+            path += "/" + part
+            check_mount(table, path, False)
+            child = open_child(fd, part, DIRECTORY)
+            os.close(fd)
+            fd = child
+            check_spelling(fd, path)
+            info = os.fstat(fd)
+            require(info.st_dev == chain[0][0], "mount")
+            chain.append(identity(info))
+        if parts:
+            path += "/" + parts[-1]
+            check_mount(table, path, False)
+        target = Target(fd, parts[-1] if parts else ".", path, chain)
+        if "version" in ref:
+            target.verify(ref["version"])
+        yield target
+    finally:
+        os.close(fd)
+
+
+def check_again(roots, ref):
+    with resolve(roots, ref, mounts()):
+        pass
+
+
+def exclusive(src_fd, name, dest):
+    # RENAME_EXCL on Darwin or RENAME_NOREPLACE on Linux.
+    rename = LIBC.renameatx_np if DARWIN else LIBC.renameat2
+    syscall(rename(src_fd, os.fsencode(name), dest.parent, os.fsencode(dest.leaf),
+                   4 if DARWIN else 1))
+
+
+def read_file(target):
+    data = bytearray()
+    with target.opened() as fd:
+        require(target.stat.st_size <= LIMIT, "limit")
+        while len(data) <= LIMIT:
+            block = os.read(fd, min(65536, LIMIT + 1 - len(data)))
+            if not block:
+                break
+            data.extend(block)
+        require(len(data) <= LIMIT, "limit")
+        require(len(data) == target.stat.st_size)
+    return base64.b64encode(data).decode()
+
+
+def replace(roots, target, req):
+    data = base64.b64decode(req["data"], validate=True)
+    require(len(data) <= LIMIT and len(data) == req["length"] and
+            hashlib.sha256(data).hexdigest() == req["sha256"], "input")
+    old = target.stat
+    require(not old or stat.S_ISREG(old.st_mode), "type")
+    temp = ".runporter-" + os.urandom(16).hex()
+    fd = os.open(temp, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_EXCL,
+                 0o600, dir_fd=target.parent)
+    published = False
+    try:
+        offset = 0
+        while offset < len(data):
+            n = os.write(fd, data[offset:])
+            require(n > 0, "write")
+            offset += n
+        if old and old.st_mode & 0o100:
+            os.fchmod(fd, 0o700)
+        os.fsync(fd)
+        check_again(roots, req["ref"])
+        staged = os.stat(temp, dir_fd=target.parent, follow_symlinks=False)
+        require(staged.st_nlink == 1 and identity(staged) == identity(os.fstat(fd)))
+        if old:
+            os.replace(temp, target.leaf, src_dir_fd=target.parent, dst_dir_fd=target.parent)
+        else:
+            exclusive(target.parent, temp, target)
+        published = True
+    finally:
+        try:
+            if not published:
+                staged = os.stat(temp, dir_fd=target.parent, follow_symlinks=False)
+                if identity(staged) == identity(os.fstat(fd)):
+                    os.unlink(temp, dir_fd=target.parent)
+        finally:
+            os.close(fd)
+
+
+def execute(roots, req):
+    op = req["op"]
+    table = mounts()
+    with resolve(roots, req["ref"], table) as target:
+        if op == "inspect":
+            if req["mutation"]:
+                target.mutable()
+            return target.metadata()
+        require("version" in req["ref"], "missing-version")
+        if op == "read":
+            data = read_file(target)
+            check_again(roots, req["ref"])
+            return data
+        if op == "list":
+            names = []
+            with target.opened(True) as fd, os.scandir(fd) as entries:
+                for entry in entries:
+                    require(len(names) < 1024, "limit")
+                    names.append(name_key(entry.name))
+            require(len(set(names)) == len(names), "alias")
+            check_again(roots, req["ref"])
+            return sorted(names)
+        target.mutable()
+        if op == "put":
+            replace(roots, target, req)
+        elif op == "move":
+            with resolve(roots, req["dest"], table) as dest:
+                dest.mutable()
+                require(not dest.stat and target.stat and stat.S_ISREG(target.stat.st_mode))
+                require(target.stat.st_nlink == 1, "hard-link")
+                check_again(roots, req["ref"])
+                exclusive(target.parent, target.leaf, dest)
+        elif op == "unlink" or op == "rmdir":
+            require(target.stat and (stat.S_ISDIR(target.stat.st_mode) == (op == "rmdir")), "type")
+            check_again(roots, req["ref"])
+            remove = os.rmdir if op == "rmdir" else os.unlink
+            remove(target.leaf, dir_fd=target.parent)
+        else:
+            raise Refused("operation")
+
+
+def command(roots, req, jobs):
+    require(jobs is not None, "commands-disabled")
+    if req["op"] == "poll":
+        return jobs.poll(req["token"], req["cancel"])
+    job = req["job"]
+    name = job["program"]
+    folder_name, leaf = os.path.split(name)
+    require(name == os.path.join(folder_name, leaf) and
+            (folder_name == "/usr/bin" or (DARWIN and folder_name == "/bin")), "program")
+    require(re.fullmatch(r"[a-zA-Z0-9_+][a-zA-Z0-9_+.-]{0,127}", leaf), "program")
+    # The executable must be a regular system binary, never a project script,
+    # symlink or a path on an unverified filesystem.
+    table = mounts()
+    for base in ("/usr", "/usr/bin", "/usr/lib", "/bin" if DARWIN else "/usr/lib64", name):
+        check_mount(table, base, True)
+    with ExitStack() as stack:
+        folder = register(folder_name, table)
+        stack.callback(os.close, folder)
+        program = open_child(folder, leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        stack.callback(os.close, program)
+        check_spelling(program, name)
+        info = os.fstat(program)
+        magic = os.pread(program, 4, 0)
+        if DARWIN:
+            # No fexecve on Darwin. Accept only Mach-O on the read-only system volume.
+            require(info.st_uid == 0 and info.st_dev == os.stat("/").st_dev and
+                    os.fstatvfs(program).f_flag & os.ST_RDONLY and
+                    magic in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf", b"\xcf\xfa\xed\xfe"), "program")
+        else:
+            require(magic == b"\x7fELF", "program")
+        require(stat.S_ISREG(info.st_mode) and info.st_uid in (0, os.stat("/").st_uid)
+                and info.st_mode & 1 and not info.st_mode & 0o6022, "program")
+        version = hashlib.sha256(repr((identity(info), info.st_size, info.st_ctime_ns)).encode()).hexdigest()
+        target = stack.enter_context(resolve(roots, req["ref"], table))
+        require("version" in req["ref"] and target.stat and stat.S_ISDIR(target.stat.st_mode), "cwd")
+        require(job["probe"] or job["version"] == version, "conflict")
+        require(not job["isolated"] or (not req["ref"]["root"] and
+                job["cwd"] == req["ref"]["path"]), "cwd")
+        cwd = stack.enter_context(target.opened(True))
+        return {"version": version, "token": jobs.start(job, program, cwd)}
+
+
+def serve(source, output, expected=None, mode=None):
+    def reply(result):
+        data = json.dumps(result, ensure_ascii=True, separators=(",", ":"))
+        output.write(data.encode() + b"\n")
+        output.flush()
+
+    with ExitStack() as stack:
+        roots = []
+        table = mounts()
+        requested = json.loads(source.readline(65536))
+        require(expected is None or expected == requested, "root-binding")
+        for path in requested:
+            fd = register(path, table)
+            stack.callback(os.close, fd)
+            roots.append((path, fd))
+        jobs = None
+        refusal = Refused
+        if mode:
+            module = runpy.run_path(os.path.join(os.path.dirname(__file__), sys.platform + "-command.py"))
+            jobs = module["Jobs"](mode)
+            refusal = module["Refusal"]
+            stack.callback(jobs.close)
+        reply({"ok": os.getuid()})
+        while True:
+            line = source.readline((10 if jobs else 2) * LIMIT)
+            if not line or not line.endswith(b"\n"):
+                return
+            try:
+                req = json.loads(line)
+                if req["op"] in ("launch", "poll"):
+                    reply({"ok": command(roots, req, jobs)})
+                else:
+                    reply({"ok": execute(roots, req)})
+            except (Refused, refusal) as error:
+                reply({"error": str(error)})
+            except OSError as error:
+                reply({"error": errno.errorcode.get(error.errno, "io")})
+
+
+def listener(persistent=False):
+    # Provisioned by the executor owner. The device broker may only request
+    # the exact roots supplied by this account, in the same order.
+    config = json.loads(sys.stdin.buffer.readline(65536))
+    mode = config.pop("commands", None)
+    require(mode is None or mode in ("workspace", "off"), "configuration")
+    require(set(config) == {"socket", "brokerUid", "roots"}, "configuration")
+    uid, path, roots = config["brokerUid"], config["socket"], config["roots"]
+    require(type(uid) is int and 0 < uid < 0xFFFFFFFF and uid not in (65534, os.getuid()), "broker")
+    require(isinstance(roots, list) and 0 < len(roots) <= 32, "roots")
+    parent = os.path.dirname(path)
+    require(os.path.isabs(path) and os.path.realpath(parent) == parent and
+            os.path.basename(path) not in ("", ".", ".."), "socket-path")
+    owner = os.lstat(parent)
+    require(owner.st_uid == os.getuid() and not owner.st_mode & 0o022, "socket-owner")
+    owners = {os.getuid(), 0, os.lstat("/").st_uid}
+    ancestor = os.path.dirname(parent)
+    while ancestor != "/":
+        info = os.lstat(ancestor)
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid in owners and
+                (not info.st_mode & 0o022 or info.st_mode & stat.S_ISVTX), "socket-ancestor")
+        ancestor = os.path.dirname(ancestor)
+    if DARWIN and mode:
+        require(os.getgid() == os.getegid() and
+                not {0, 80}.intersection([os.getgid(), *os.getgroups()]), "groups")
+    if not DARWIN:
+        require(os.getresuid() == (os.getuid(),) * 3 and os.getresgid() == (os.getgid(),) * 3,
+                "saved-identity")
+        require(os.getgid() != 0 and set(os.getgroups()) <= {os.getgid()}, "groups")
+        with open("/proc/self/status", encoding="ascii", errors="ignore") as info:
+            for row in info:
+                if row.startswith(("CapPrm:", "CapEff:", "CapAmb:")):
+                    require(int(row.split()[1], 16) == 0, "capabilities")
+    peer_uid = runpy.run_path(os.path.join(os.path.dirname(__file__), "peer-id.py"))["peer_uid"]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.bind(path)
+        try:
+            os.chmod(path, 0o622)
+            server.listen(4)
+            print("ready", flush=True)
+            while True:
+                client, _ = server.accept()
+                with client:
+                    if peer_uid(client) != uid:
+                        continue
+                    try:
+                        with client.makefile("rb") as source, client.makefile("wb") as output:
+                            serve(source, output, roots, mode)
+                    except (BrokenPipeError, ConnectionResetError):
+                        # A disconnected peer owns no surviving files or command jobs.
+                        if not persistent:
+                            raise
+                    if not persistent:
+                        return
+        finally:
+            os.unlink(path)
+
+
+def main():
+    require(os.getuid() not in (0, 65534) and os.getuid() == os.geteuid(), "executor-identity")
+    require(sys.platform in ("linux", "darwin") and platform.machine() in
+            ("x86_64", "aarch64", "arm64"), "platform")
+    os.umask(0o077)
+    os.environ.clear()
+    if sys.argv[1:] in (["--listen"], ["--listen", "--persistent"]):
+        # Run the normal ExitStack and unlink the worker socket on shutdown.
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        listener(len(sys.argv) == 3)
+    elif not sys.argv[1:]:
+        serve(sys.stdin.buffer, sys.stdout.buffer)
+    else:
+        raise Refused("configuration")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Refused, OSError, AttributeError, UnicodeError, ValueError) as error:
+        print(str(error) if isinstance(error, Refused) else type(error).__name__, file=sys.stderr)
+        sys.exit(1)

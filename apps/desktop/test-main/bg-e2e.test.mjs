@@ -110,6 +110,8 @@ test(
       serviceUrl: wssUrl,
       graceMs: 500,
       skipLoginEnv: true,
+      // Match the POSIX shell advertised by the mock SSH service below.
+      posixShellPath: process.platform === 'win32' ? undefined : '/bin/bash',
     });
 
     let activeBridge = null;

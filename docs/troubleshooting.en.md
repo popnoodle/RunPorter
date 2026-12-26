@@ -56,4 +56,4 @@ Three things about the client can draw the attention of security software: the m
 3. Make an exception only for the files you checked. In Windows Security, add the file under "Virus & threat protection → Manage settings → Exclusions"; other security software usually calls it a trust zone or allowlist. Restore a quarantined file from quarantine, or reinstall.
 4. Do not disable your antivirus or exclude a whole drive. Some security software remembers an exception by the file's contents, so after an upgrade you may need to allow it again.
 
-If in doubt, [build from source](../README.en.md#building-from-source).
+If in doubt, [build from source](ccdt.en.md#building-from-source).

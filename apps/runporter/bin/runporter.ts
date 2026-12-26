@@ -1,0 +1,124 @@
+#!/usr/bin/env node
+import { mcp, mcpUsage } from './mcp.ts';
+import { migrateProfile } from '../src/profile.ts';
+import { ownerCli, ownerUsage } from './owner.ts';
+import { FileFault } from '../src/file-policy.ts';
+import { DeviceRefusal } from '../src/transport.ts';
+import { display, fileCli, fileUsage, readInput } from './request.ts';
+import { execute, commandUsage } from './command.ts';
+import { createInterface } from 'node:readline';
+import { connectAccount } from '../src/peer.ts';
+
+const [, , command, uid, path, ...extra] = process.argv;
+const usage = 'runporter approvals <service-uid> <absolute-path-to-approvals.sock>';
+const help =
+  'list | show <request-id> | once <request-id> | session <request-id> | deny <request-id> | quit';
+async function approvals() {
+  const socket = await connectAccount({ uid: Number(uid), socket: path });
+  const output = createInterface({ input: socket, terminal: false });
+  const replies = output[Symbol.asyncIterator]();
+  async function receive() {
+    const packet = await replies.next();
+    if (packet.done) throw new Error('closed');
+    return JSON.parse(packet.value);
+  }
+  try {
+    const ready = await receive();
+    if (ready.ready !== 'approvals') throw new Error('wrong-entry');
+    display(ready);
+    const input = createInterface({
+      input: process.stdin,
+      output: process.stderr,
+      terminal: !!process.stdin.isTTY,
+    });
+    socket.once('close', () => input.close());
+    if (process.stdin.isTTY) console.error(help);
+    try {
+      for await (const line of input) {
+        const [type, requestId, ...more] = line.trim().split(/\s+/);
+        if (type === 'quit') break;
+        if (
+          more.length ||
+          !(type === 'list'
+            ? requestId === undefined
+            : ['once', 'session', 'deny', 'show'].includes(type) && requestId)
+        ) {
+          display({ help });
+          continue;
+        }
+        socket.write(JSON.stringify({ type, requestId }) + '\n');
+        display(await receive());
+      }
+    } finally {
+      input.close();
+    }
+  } finally {
+    output.close();
+    socket.destroy();
+  }
+}
+if (command === '--help' || command === 'help' || !command) {
+  displayHelp();
+} else if (command === 'migrate') {
+  try {
+    if (process.argv.length !== 3 || process.stdin.isTTY) throw new Error();
+    display(migrateProfile(JSON.parse((await readInput('-')).toString())));
+  } catch {
+    console.error('无法等价迁移，请核对旧授权、工作区和设备权限上限。');
+    process.exitCode = 1;
+  }
+} else if (command === 'mcp') {
+  process.exitCode = await mcp(process.argv.slice(3));
+} else if (
+  ['enroll', 'register', 'serve', 'online', 'offline', 'logout', 'self-revoke'].includes(command) ||
+  (command === 'status' && process.argv.length === 3)
+) {
+  try {
+    process.exitCode = await ownerCli(process.argv.slice(2));
+  } catch (error) {
+    const code =
+      error instanceof FileFault
+        ? error.code
+        : error instanceof DeviceRefusal
+          ? error.message
+          : '配置、凭据、目录权限或执行账号不可用';
+    console.error(JSON.stringify({ command, error: code }));
+    process.exitCode = 1;
+  }
+} else if (command === 'exec' || command === 'run') {
+  try {
+    process.exitCode = await execute(process.argv.slice(2));
+  } catch {
+    console.error('命令入口或输入不可用。连接中断时请按请求 ID 核对结果。');
+    process.exitCode = 1;
+  }
+} else if (command !== 'approvals') {
+  try {
+    process.exitCode = await fileCli(process.argv.slice(2));
+  } catch {
+    console.error('服务入口或输入不可用，连接中断时请按请求 ID 核对结果。');
+    process.exitCode = 1;
+  }
+} else if (!/^[1-9]\d*$/.test(uid) || !path || extra.length) {
+  console.error(usage + '\n' + commandUsage);
+  process.exitCode = 2;
+} else {
+  try {
+    await approvals();
+  } catch {
+    console.error('审批入口不可用，请核对账号、服务 UID、套接字路径及是否已有审批端在线。');
+    process.exitCode = 1;
+  }
+}
+function displayHelp() {
+  console.log(
+    [
+      ownerUsage,
+      fileUsage,
+      commandUsage,
+      usage,
+      mcpUsage,
+      'runporter migrate < legacy-policy.json',
+    ].join('\n'),
+  );
+}

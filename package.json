@@ -11,6 +11,7 @@
   "workspaces": [
     "apps/cli",
     "apps/desktop",
+    "apps/runporter",
     "apps/server",
     "packages/i18n",
     "packages/protocol"
@@ -21,7 +22,7 @@
     "typecheck": "tsc --noEmit",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test": "node --test --test-timeout=60000 apps/server/test/*.test.ts packages/i18n/test/*.test.mjs packages/protocol/test/*.test.ts apps/desktop/test-main/*.test.mjs apps/cli/test/*.test.mjs",
+    "test": "node --test --test-timeout=60000 apps/server/test/*.test.ts packages/i18n/test/*.test.mjs packages/protocol/test/*.test.ts apps/desktop/test-main/*.test.mjs apps/cli/test/*.test.mjs apps/runporter/test/*.test.ts",
     "pretest:ui": "npm run build",
     "test:ui": "node scripts/test-focus.mjs --ui",
     "test:focus": "node scripts/test-focus.mjs",
@@ -37,9 +38,11 @@
     "package:windows": "node scripts/package-windows.mjs",
     "package:macos": "node scripts/package-macos.mjs",
     "package:linux": "node scripts/package-linux.mjs",
+    "package:runporter": "node scripts/package-runporter.mjs",
     "package:cli": "node scripts/package-cli.mjs",
     "release": "node scripts/release.mjs",
-    "desktop": "npm run start --workspace @cc-desk-tunnel/desktop"
+    "desktop": "npm run start --workspace @cc-desk-tunnel/desktop",
+    "test:runporter": "node --test --test-timeout=60000 apps/runporter/test/*.test.ts"
   },
   "devDependencies": {
     "@playwright/test": "1.63.0",

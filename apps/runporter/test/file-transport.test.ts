@@ -1,0 +1,549 @@
+import assert from 'node:assert/strict';
+import { randomBytes, randomUUID, X509Certificate } from 'node:crypto';
+import { once } from 'node:events';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { test, type TestContext } from 'node:test';
+import { defaultCertificate as tls } from '../../server/test/fixtures/web-certificates.ts';
+import { approvalDesk } from '../src/approvals.ts';
+import { receiveFile, sendFile, splitFrame } from '../src/file-frames.ts';
+import { fileJournal } from '../src/file-journal.ts';
+import { FileFault, sha256 } from '../src/file-policy.ts';
+import { DeviceRegistry } from '../src/registry.ts';
+import { connectDevice, listenTransport } from '../src/transport.ts';
+import { directory, posix, openTestFiles as openFiles } from './file-fixture.ts';
+
+async function setup(t: TestContext, settings: object = {}) {
+  const { dir: state } = directory(t);
+  const registry = new DeviceRegistry(join(state, 'db'));
+  const device = registry.enroll('test');
+  const { dir, root, policy } = directory(t, device.deviceId);
+  const grant = { rules: [{ action: '*', paths: ['private/**'], decision: 'deny' }], ...settings };
+  const serviceLedger = fileJournal(join(state, 'history'), policy(grant));
+  const files = await openFiles(policy(grant), join(dir, 'journal'));
+  const service = await listenTransport(registry, tls, serviceLedger);
+  const config = {
+    url: service.url,
+    fingerprint: new X509Certificate(tls.cert).fingerprint256,
+    network: { mode: 'direct' } as const,
+  };
+  const dial = () => connectDevice(config, device, {}, files);
+  t.after(async () => {
+    await service.close();
+    await files.close();
+    registry.close();
+    serviceLedger.close();
+  });
+  return {
+    state,
+    device,
+    registry,
+    root,
+    files,
+    service,
+    serviceLedger,
+    config,
+    dial,
+    dir,
+    policy,
+  };
+}
+
+test(
+  'verified tunnel binds both file grants, transfers binary data and isolates the service copy',
+  posix,
+  async (t) => {
+    const {
+      state,
+      device,
+      registry,
+      root,
+      files,
+      service,
+      serviceLedger,
+      config,
+      dial,
+      dir,
+      policy,
+    } = await setup(t);
+    const { deviceId } = device;
+    await assert.rejects(connectDevice(config, device), /Incompatible file policy/);
+    const outdated = await openFiles(policy({}, 2), join(dir, 'old'));
+    t.after(() => outdated.close());
+    await assert.rejects(connectDevice(config, device, {}, outdated), /Incompatible file policy/);
+    await assert.rejects(service.file(deviceId, { action: 'list', path: '.' }), /unavailable/);
+    const active = await dial();
+    const path = '样本 01.bin';
+    const binary = randomBytes(524289);
+    const expected = Buffer.from(binary);
+    writeFileSync(join(state, path), 'server');
+    const operation = service.file(deviceId, { action: 'upload', path }, binary);
+    binary.fill(0);
+    const upload = await operation;
+    assert.equal(serviceLedger.status(upload.requestId)?.state, 'completed');
+    assert.equal(files.status(upload.requestId)?.state, 'completed');
+    assert.deepEqual(upload.info, {
+      kind: 'written',
+      length: expected.length,
+      sha256: sha256(expected),
+    });
+    const [download, listing] = await Promise.all([
+      service.file(deviceId, { action: 'download', path }),
+      service.file(deviceId, { action: 'list', path: '.' }),
+      service.probe(deviceId),
+    ]);
+    assert.deepEqual(download.data, expected);
+    assert.deepEqual(listing.info, { kind: 'list', entries: [path] });
+    assert.deepEqual(readFileSync(join(root, path)), expected);
+    assert.equal(readFileSync(join(state, path), 'utf8'), 'server');
+    await assert.rejects(
+      service.file(deviceId, { action: 'read', path: '../private' }),
+      /invalid-request/,
+    );
+    await assert.rejects(
+      service.file(deviceId, { action: 'read', path: 'private/secret' }),
+      /explicit-deny/,
+    );
+    await assert.rejects(service.file(deviceId, { action: 'read', path: 'absent' }), /missing/);
+    await service.probe(deviceId);
+    const closed = once(active.signal, 'abort');
+    registry.rotate(deviceId);
+    await closed;
+    await assert.rejects(service.file(deviceId, { action: 'delete', path }), /unavailable/);
+    assert.equal(existsSync(join(root, path)), true);
+  },
+);
+
+test(
+  'reject wrong generation, changed scope, wrong body digest, truncation, extra bytes and bad input mode before dispatch',
+  posix,
+  async (t) => {
+    const { device, root, files, serviceLedger } = await setup(t);
+    const id = { deviceId: device.deviceId, connectionId: randomUUID(), generation: 1 };
+    const path = 'untouched';
+    const signal = new AbortController().signal;
+    const payload = Buffer.from('before');
+    const request = { action: 'create', path } as const;
+    await sendFile(id, serviceLedger, request, payload, async (frame) => {
+      const { header, body } = splitFrame(frame);
+      const fields = header as object;
+      for (const change of [
+        { generation: 2 },
+        { connectionId: randomUUID() },
+        { capability: '0'.repeat(64) },
+        { input: 'none' },
+        { operation: { ...request, subject: 'owner' } },
+      ]) {
+        await assert.rejects(receiveFile(id, files, { ...fields, ...change }, body, signal));
+      }
+      for (const altered of [
+        body.subarray(1),
+        Buffer.concat([body, Buffer.alloc(1)]),
+        Buffer.from('foobar'),
+      ])
+        await assert.rejects(receiveFile(id, files, header, altered, signal), /input-integrity/);
+      assert.equal(existsSync(join(root, path)), false);
+      return receiveFile(id, files, header, body, signal);
+    });
+    assert.equal(readFileSync(join(root, path), 'utf8'), 'before');
+  },
+);
+
+test(
+  'a lost receipt is unknown on the caller, completed on the device, and is never retried',
+  posix,
+  async (t) => {
+    const { device, root, files, serviceLedger, service, dial } = await setup(t);
+    const first = await dial();
+    const id = {
+      deviceId: device.deviceId,
+      connectionId: first.connectionId,
+      generation: first.generation,
+    };
+    let requestId = '';
+    const path = 'target';
+    let count = 0;
+    const pending = sendFile(
+      id,
+      serviceLedger,
+      { action: 'write', path },
+      Buffer.from('once'),
+      async (frame) => {
+        count++;
+        const { header, body } = splitFrame(frame);
+        await receiveFile(id, files, header, body, new AbortController().signal);
+        first.close();
+        throw new Error('connection lost');
+      },
+    );
+    await assert.rejects(pending, (error: unknown) => {
+      assert.ok(error instanceof FileFault && error.requestId && error.code === 'unknown');
+      requestId = error.requestId;
+      assert.equal(serviceLedger.status(error.requestId)?.state, 'unknown');
+      assert.equal(files.status(error.requestId)?.state, 'completed');
+      return true;
+    });
+    for (let i = 0; i < 100 && service.status(device.deviceId); i++) await delay(10);
+    assert.equal(service.status(device.deviceId), undefined);
+    assert.equal((await service.fileStatus(device.deviceId, requestId))?.state, 'unknown');
+    const next = await dial();
+    assert.equal(next.generation, first.generation + 1);
+    const confirmed = await service.fileStatus(device.deviceId, requestId);
+    assert.equal(confirmed?.state, 'completed');
+    assert.equal(confirmed?.generation, first.generation);
+    assert.equal(serviceLedger.status(requestId)?.state, 'completed');
+    assert.equal(await service.fileStatus(device.deviceId, randomUUID()), undefined);
+    assert.equal(count, 1);
+    assert.equal(readFileSync(join(root, path), 'utf8'), 'once');
+  },
+);
+
+test('an unavailable caller ledger blocks writes before dispatch', posix, async (t) => {
+  const { device, root, dial, service, serviceLedger } = await setup(t);
+  await dial();
+  serviceLedger.close();
+  await assert.rejects(
+    service.file(device.deviceId, { action: 'create', path: 'missing' }, Buffer.from('no')),
+    /audit-unavailable/,
+  );
+  assert.equal(existsSync(join(root, 'missing')), false);
+});
+
+async function approvalSetup(t: TestContext, grant: object = {}, timeout = 3000, remember = 10000) {
+  const ctx = await setup(t, { approvalMode: 'manual', ...grant });
+  const link = await ctx.dial();
+  const desk = approvalDesk(timeout, remember);
+  const connection = new AbortController();
+  const caller = desk.caller(101, connection.signal);
+  const approver = desk.approver(102);
+  t.after(() => {
+    connection.abort();
+    approver.close();
+  });
+  const write = (path: string, data = 'new', session = caller) =>
+    ctx.service.file(link.deviceId, { action: 'write', path }, Buffer.from(data), session);
+  return { ...ctx, desk, caller, approver, connection, write, link };
+}
+async function next(owner: ReturnType<ReturnType<typeof approvalDesk>['approver']>) {
+  for (let i = 0; i < 200; i++) {
+    const [item] = owner.list();
+    if (item) return owner.show(item.requestId);
+    await delay(5);
+  }
+  throw new Error('approval did not arrive');
+}
+
+test(
+  'manual review across SSH binds preflight, bytes and identity; once cannot be replayed',
+  posix,
+  async (t) => {
+    const { link, caller, approver, root, service, serviceLedger, files, write } =
+      await approvalSetup(t);
+    const path = 'demo.txt';
+    writeFileSync(join(root, path), 'old');
+    const input = Buffer.from('reviewed');
+    const request = { action: 'write', path } as const;
+    const pending = service.file(link.deviceId, request, input, caller);
+    input.fill(0);
+    const item = await next(approver);
+    assert.equal(item.target, join(root, path));
+    assert.equal(item.executorUid, process.getuid!());
+    assert.equal(item.callerUid, 101);
+    assert.equal(item.subject, 'fixture');
+    assert.equal(item.reason, 'manual');
+    assert.equal(item.sessionId, caller.sessionId);
+    assert.equal(item.connectionId, link.connectionId);
+    assert.equal(item.before?.text, 'old');
+    assert.equal(item.after?.text, 'reviewed');
+    assert.equal(item.sha256, sha256('reviewed'));
+    assert.equal(serviceLedger.status(item.requestId)?.state, 'pending');
+    assert.equal(files.status(item.requestId)?.state, 'pending');
+    assert.equal(readFileSync(item.target, 'utf8'), 'old');
+    assert.ok('path' in item.operation);
+    item.operation.path = 'changed';
+    assert.deepEqual(approver.show(item.requestId).operation, request);
+    approver.decide(item.requestId, 'once');
+    assert.throws(() => approver.decide(item.requestId, 'once'), /not-pending/);
+    assert.equal((await pending).requestId, item.requestId);
+    assert.equal(readFileSync(item.target, 'utf8'), 'reviewed');
+    const again = write(path);
+    const second = await next(approver);
+    assert.notEqual(second.requestId, item.requestId);
+    approver.decide(second.requestId, 'deny');
+    await assert.rejects(again, /rejected/);
+    assert.equal(files.status(second.requestId)?.state, 'denied');
+    assert.equal(serviceLedger.status(second.requestId)?.state, 'denied');
+    assert.equal(readFileSync(item.target, 'utf8'), 'reviewed');
+  },
+);
+
+test(
+  'remember only a normal same-target write on the same live session and lease',
+  posix,
+  async (t) => {
+    const { desk, caller, approver, link, service, write, root } = await approvalSetup(t, {
+      rules: [{ action: 'write', paths: ['prompt'], decision: 'ask' }],
+    });
+    const first = write('a');
+    const item = await next(approver);
+    assert.equal(item.reusable, true);
+    approver.decide(item.requestId, 'session');
+    await first;
+    await write(join(root, 'a'), 'second');
+    assert.deepEqual(approver.list(), []);
+    assert.equal(readFileSync(join(root, 'a'), 'utf8'), 'second');
+    mkdirSync(join(root, '.git'));
+    const other = desk.caller(caller.uid, new AbortController().signal);
+    for (const [start, reusable] of [
+      [() => write('a', 'other', other), true],
+      [() => write('other'), true],
+      [() => write('.git/config'), false],
+      [() => write('prompt'), false],
+      [
+        () => service.file(link.deviceId, { action: 'delete', path: 'a' }, undefined, caller),
+        false,
+      ],
+      [
+        () =>
+          service.file(
+            link.deviceId,
+            { action: 'write', path: 'a', ifMatch: sha256('second') },
+            Buffer.from('x'),
+            caller,
+          ),
+        false,
+      ],
+    ] as const) {
+      const attempt = start();
+      const current = await next(approver);
+      assert.equal(current.reusable, reusable);
+      if (!reusable)
+        assert.throws(() => approver.decide(current.requestId, 'session'), /invalid-choice/);
+      approver.decide(current.requestId, 'deny');
+      await assert.rejects(attempt, /rejected/);
+    }
+    approver.close();
+    const replacement = desk.approver(102);
+    const attempt = write('a');
+    const current = await next(replacement);
+    replacement.decide(current.requestId, 'deny');
+    await assert.rejects(attempt, /rejected/);
+  },
+);
+
+test(
+  'deny static violations, absent or same-UID approver and unattended ask without dispatch',
+  posix,
+  async (t) => {
+    const { desk, approver, link, service, serviceLedger, files, write, root } =
+      await approvalSetup(t);
+    for (const [path, uid, reason] of [
+      ['private/x', 101, 'explicit-deny'],
+      ['x', 102, 'no-approver'],
+    ] as const) {
+      await assert.rejects(
+        write(path, 'data', desk.caller(uid, new AbortController().signal)),
+        (error) => {
+          assert.ok(error instanceof FileFault && error.requestId);
+          assert.equal(error.code, reason);
+          assert.equal(serviceLedger.status(error.requestId)?.state, 'denied');
+          assert.equal(files.status(error.requestId), undefined);
+          return true;
+        },
+      );
+    }
+    approver.close();
+    await assert.rejects(write('x'), /no-approver/);
+    assert.equal(existsSync(join(root, 'x')), false);
+    assert.equal(
+      (await service.file(link.deviceId, { action: 'list', path: '.' })).info.kind,
+      'list',
+    );
+    const unattended = await approvalSetup(t, { onAsk: 'deny' });
+    await assert.rejects(unattended.write('x'), /on-ask-deny/);
+    assert.deepEqual(unattended.approver.list(), []);
+  },
+);
+
+test(
+  'approval of a replaced target or occupied name leaves the new object intact',
+  posix,
+  async (t) => {
+    const { approver, root, write } = await approvalSetup(t);
+    for (const path of ['occupied', 'changed']) {
+      if (path === 'changed') writeFileSync(join(root, path), 'old');
+      const pending = write(path);
+      const item = await next(approver);
+      writeFileSync(item.target, 'concurrent');
+      approver.decide(item.requestId, 'once');
+      await assert.rejects(pending, /conflict/);
+      assert.equal(readFileSync(item.target, 'utf8'), 'concurrent');
+    }
+  },
+);
+
+test(
+  'automatic recursive deletion aggregates nested ask and deny before prompting',
+  posix,
+  async (t) => {
+    const { approver, link, caller, service, root } = await approvalSetup(t, {
+      approvalMode: 'auto',
+      rules: [
+        { action: 'file.delete', paths: ['tree/review'], decision: 'ask' },
+        { action: 'file.delete', paths: ['tree/keep'], decision: 'deny' },
+      ],
+    });
+    mkdirSync(join(root, 'tree'));
+    writeFileSync(join(root, 'tree/review'), 'file');
+    const remove = () =>
+      service.file(
+        link.deviceId,
+        { action: 'delete', recursive: true, path: 'tree' },
+        undefined,
+        caller,
+      );
+    const pending = remove();
+    const item = await next(approver);
+    assert.equal(item.treeCount, 2);
+    assert.equal(item.reason, 'explicit-ask');
+    assert.equal(item.reusable, false);
+    approver.decide(item.requestId, 'deny');
+    await assert.rejects(pending, /rejected/);
+    writeFileSync(join(root, 'tree/keep'), 'private');
+    await assert.rejects(remove(), /explicit-deny/);
+    assert.equal(existsSync(join(root, 'tree/review')), true);
+    assert.deepEqual(approver.list(), []);
+  },
+);
+
+test(
+  'time limits, caller loss, approver loss and revocation discard staged approvals',
+  posix,
+  async (t) => {
+    for (const mode of ['timeout', 'caller', 'approver', 'revoke']) {
+      const { approver, connection, registry, write, root, link, serviceLedger } =
+        await approvalSetup(t, {}, mode === 'timeout' ? 150 : 3000);
+      const attempt = write('pending');
+      const item = await next(approver);
+      if (mode === 'caller') connection.abort();
+      if (mode === 'approver') approver.close();
+      if (mode === 'revoke') registry.revoke(link.deviceId);
+      await assert.rejects(
+        attempt,
+        mode === 'timeout' ? /expired/ : mode === 'approver' ? /no-approver/ : /cancelled/,
+      );
+      assert.equal(
+        serviceLedger.status(item.requestId)?.state,
+        mode === 'timeout' ? 'expired' : mode === 'approver' ? 'denied' : 'cancelled',
+      );
+      assert.throws(() => approver.decide(item.requestId, 'once'), /not-pending/);
+      assert.equal(existsSync(join(root, 'pending')), false);
+    }
+  },
+);
+
+test(
+  'single-use device ticket refuses different leases, unapproved writes and concurrent reuse',
+  posix,
+  async (t) => {
+    const { files, device, root } = await setup(t, { approvalMode: 'manual' });
+    const context = {
+      requestId: randomUUID(),
+      generation: 1,
+      connectionId: randomUUID(),
+      signal: new AbortController().signal,
+    };
+    const operation = { action: 'write', path: 'one' } as const;
+    await assert.rejects(files.run(operation, Buffer.from('direct')), /no-approver/);
+    const { ticket } = await files.stage(operation, Buffer.from('original'), context);
+    const id = { deviceId: device.deviceId, generation: 1, connectionId: context.connectionId };
+    const once = { choice: 'once', approverUid: 102 } as const;
+    assert.throws(
+      () => files.decide({ ...id, generation: 2 }, context.requestId, ticket, once),
+      /stale-approval/,
+    );
+    assert.throws(
+      () => files.decide({ ...id, connectionId: randomUUID() }, context.requestId, ticket, once),
+      /stale-approval/,
+    );
+    assert.throws(() => files.decide(id, context.requestId, randomUUID(), once), /stale-approval/);
+    await assert.rejects(
+      files.decide(id, context.requestId, ticket, { choice: 'allow' }),
+      /invalid-choice/,
+    );
+    const approved = files.decide(id, context.requestId, ticket, once);
+    assert.throws(() => files.decide(id, context.requestId, ticket, once), /stale-approval/);
+    await approved;
+    assert.equal(readFileSync(join(root, 'one'), 'utf8'), 'original');
+  },
+);
+
+test(
+  'preview omits denied reads, reports changes past the prefix and does not remember external writes',
+  posix,
+  async (t) => {
+    const { approver, write, root, dir } = await approvalSetup(t, {
+      sandbox: 'off',
+      rules: [{ action: 'read', paths: ['hidden'], decision: 'deny' }],
+    });
+    const prefix = 'unchanged\n'.repeat(600);
+    writeFileSync(join(root, 'hidden'), 'secret');
+    writeFileSync(join(root, 'long'), prefix + 'old');
+    for (const path of ['hidden', 'long', join(dir, 'demo-other', 'external')]) {
+      const operation = write(path, prefix + 'new');
+      const item = await next(approver);
+      if (path === 'hidden') {
+        assert.equal(item.before, undefined);
+        assert.equal(item.change, undefined);
+        assert.ok(!JSON.stringify(item).includes('secret'));
+      } else if (path === 'long') {
+        assert.equal(item.before?.truncated, true);
+        assert.deepEqual(item.change, {
+          line: 601,
+          removed: 'old',
+          added: 'new',
+          truncated: false,
+        });
+      } else assert.equal(item.reusable, false);
+      approver.decide(item.requestId, 'deny');
+      await assert.rejects(operation, /rejected/);
+    }
+  },
+);
+
+test(
+  'remembered permission expires, and cannot survive a fresh authenticated lease',
+  posix,
+  async (t) => {
+    const { approver, write, link, service, dial } = await approvalSetup(t, {}, 3000, 80);
+    const first = write('fresh');
+    approver.decide((await next(approver)).requestId, 'session');
+    await first;
+    await delay(100);
+    const second = write('fresh');
+    approver.decide((await next(approver)).requestId, 'session');
+    await second;
+    link.close();
+    for (let i = 0; i < 100 && service.status(link.deviceId); i++) await delay(10);
+    await dial();
+    const third = write('fresh');
+    approver.decide((await next(approver)).requestId, 'deny');
+    await assert.rejects(third, /rejected/);
+  },
+);
+
+test('a failed first write does not activate remembered permission', posix, async (t) => {
+  const { approver, write, root } = await approvalSetup(t);
+  const pending = write('concurrent');
+  const first = await next(approver);
+  writeFileSync(first.target, 'external change');
+  approver.decide(first.requestId, 'session');
+  await assert.rejects(pending, /conflict/);
+  const retry = write('concurrent');
+  const fresh = await next(approver);
+  assert.notEqual(first.requestId, fresh.requestId);
+  approver.decide(fresh.requestId, 'deny');
+  await assert.rejects(retry, /rejected/);
+  assert.equal(readFileSync(join(root, 'concurrent'), 'utf8'), 'external change');
+});

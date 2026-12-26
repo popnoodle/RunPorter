@@ -1,0 +1,352 @@
+import { createHash } from 'node:crypto';
+import { z } from 'zod';
+import { compilePolicy, grant, type Effect, type PolicyScope } from './policy.ts';
+
+export const maxBytes = 1024 * 1024;
+export const sha256 = (data: Uint8Array | string) =>
+  createHash('sha256').update(data).digest('hex');
+
+export class FileFault extends Error {
+  readonly code: string;
+  readonly removed: number;
+  readonly requestId?: string;
+  constructor(code: string, removed = 0, requestId?: string) {
+    super(code);
+    this.code = code;
+    this.removed = removed;
+    this.requestId = requestId;
+  }
+}
+export function requireFile(condition: unknown, reason: string): asserts condition {
+  if (!condition) throw new FileFault(reason);
+}
+
+const path = z
+  .string()
+  .min(1)
+  .max(4096)
+  .refine((value) => {
+    if (value === '.') return true;
+    if (/[\uD800-\uDFFF]/u.test(value) || /[\x00-\x1f\\:*]/.test(value)) return false;
+    const parts = (value.startsWith('/') ? value.slice(1) : value).split('/');
+    return (
+      parts.length <= 64 &&
+      parts.every(
+        (part) => part !== '' && part !== '.' && part !== '..' && Buffer.byteLength(part) <= 255,
+      )
+    );
+  });
+const absolute = path.refine((value) => value.startsWith('/'));
+const digest = z.string().regex(/^[a-f0-9]{64}$/);
+export const patchDraft = z.strictObject({
+  action: z.literal('patch'),
+  path,
+  ifMatch: digest.optional(),
+});
+export const fileRequest = z.discriminatedUnion('action', [
+  z.strictObject({ action: z.enum(['list', 'stat', 'read', 'download', 'create']), path }),
+  z.strictObject({
+    action: z.literal('search'),
+    path,
+    query: z
+      .string()
+      .min(1)
+      .max(512)
+      .refine((q) => !q.includes('\n') && !/[\uD800-\uDFFF]/u.test(q)),
+  }),
+  z.strictObject({ action: z.enum(['write', 'upload']), path, ifMatch: digest.optional() }),
+  patchDraft.required(),
+  z.strictObject({ action: z.literal('move'), path, to: path }),
+  z.strictObject({ action: z.literal('delete'), path, recursive: z.boolean().optional() }),
+]);
+export type FileRequest = z.infer<typeof fileRequest>;
+const program = z.string().regex(/^(?:\/(?:usr\/)?bin\/)?[A-Za-z0-9_+][A-Za-z0-9_+.-]{0,127}$/);
+const args = z
+  .array(
+    z
+      .string()
+      .max(4096)
+      .refine((s) => !s.includes('\0') && !/[\uD800-\uDFFF]/u.test(s)),
+  )
+  .max(64)
+  .refine((values) => Buffer.byteLength(JSON.stringify(values)) <= 16384);
+const taskId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/);
+export const commandRequest = z.discriminatedUnion('action', [
+  z.strictObject({
+    action: z.literal('exec'),
+    program,
+    args,
+    cwd: path.optional(),
+    input: z.enum(['none', 'snapshot']).optional(),
+  }),
+  z.strictObject({ action: z.literal('run'), task: taskId }),
+]);
+export const operationRequest = z.union([fileRequest, commandRequest]);
+export type CommandRequest = z.infer<typeof commandRequest>;
+export type Operation = FileRequest | CommandRequest;
+export function isCommand(request: Operation): request is CommandRequest {
+  return request.action === 'exec' || request.action === 'run';
+}
+const relative = path.refine((value) => !value.startsWith('/'));
+// Resolve on both peers from the enrolled target. Never consult the server's PATH.
+const darwinBin = new Set(
+  (
+    'bash cat chmod cp csh dash date dd df echo ed expr hostname kill ksh launchctl link ln ls ' +
+    'mkdir mv pax ps pwd realpath rm rmdir sh sleep stty sync tcsh test unlink wait4path zsh'
+  ).split(' '),
+);
+export const commands = z.strictObject({
+  platform: z.enum(['linux', 'darwin']).optional(),
+  exec: z.boolean(),
+  tasks: z
+    .record(
+      taskId,
+      z.strictObject({
+        workspace: z.string().min(1),
+        program: program.refine((value) => value.startsWith('/')),
+        args,
+        cwd: relative,
+        isolation: z.literal('required'),
+        network: z.literal('none'),
+        outputs: z.array(relative.refine((p) => p !== '.')).max(32),
+        timeoutSeconds: z.int().min(1).max(120),
+        memoryMiB: z.int().min(64).max(1024),
+      }),
+    )
+    .optional(),
+});
+export type DeviceCommands = z.infer<typeof commands>;
+export type LinuxCommands = DeviceCommands & { platform?: 'linux' };
+export const commandSpec = z.strictObject({
+  program,
+  args,
+  cwd: path,
+  isolated: z.boolean(),
+  outputs: z.array(relative).max(32).nullable(),
+  timeoutSeconds: z.int().min(1).max(120),
+  memoryMiB: z.int().min(64).max(1024),
+});
+export type CommandPlan = Omit<FilePlan, 'request'> & {
+  request: CommandRequest;
+  command: z.infer<typeof commandSpec>;
+};
+export type FileRef = { root: number; path: string };
+export type FilePlan = {
+  request: FileRequest;
+  source: FileRef;
+  destination?: FileRef;
+  mutation: boolean;
+  ask: boolean;
+  reason: string;
+  reusable: boolean;
+};
+export type FileRoots = {
+  workspace: string;
+  readRoots?: Record<string, string>;
+  outside?: string[];
+};
+
+const inside = (base: string, value: string) => value === base || value.startsWith(base + '/');
+const sensitive =
+  /(^|\/)(\.git|\.hg|\.svn|\.husky|\.github\/workflows|\.vscode|\.codex|\.claude|\.cursor|\.ssh)(\/|$)/i;
+const readActions = new Set(['list', 'stat', 'read', 'search', 'download']);
+export function takesInput(request: Operation) {
+  const { action } = request;
+  if (request.action === 'exec') return request.input === 'snapshot';
+  return action === 'create' || action === 'write' || action === 'upload' || action === 'patch';
+}
+
+// Each peer compiles its own trusted binding. No filesystem calls or host path
+// normalization here: both peers reason about the device's POSIX path keys.
+export function filePolicy(
+  scope: PolicyScope,
+  configuration: unknown,
+  roots: FileRoots,
+  revision: number,
+  commandConfig?: DeviceCommands,
+) {
+  const enabled = commands.optional().parse(commandConfig);
+  const commandPlatform = enabled?.platform ?? 'linux';
+  if (commandPlatform === 'linux') {
+    for (const task of Object.values(enabled?.tasks ?? {}))
+      requireFile(task.program.startsWith('/usr/bin/'), 'invalid-task');
+  }
+  const policy = grant.parse(configuration);
+  const decide = compilePolicy(scope, policy);
+  requireFile(Number.isSafeInteger(revision) && revision > 0, 'revision');
+  const workspace = absolute.parse(roots.workspace);
+  const readRoots = Object.entries(roots.readRoots ?? {}).map(([id, root]) => ({
+    id,
+    root: absolute.parse(root),
+  }));
+  for (const id of policy.readRoots)
+    requireFile(
+      readRoots.some((item) => item.id === id),
+      'unknown-read-root',
+    );
+  // Even with sandbox off, require an explicit list of additional local roots.
+  const enrolled = [
+    workspace,
+    ...(policy.sandbox === 'off'
+      ? (roots.outside ?? []).map((root) => absolute.parse(root))
+      : readRoots.filter((r) => policy.readRoots.includes(r.id)).map((r) => r.root)),
+  ];
+  requireFile(
+    enrolled.length <= 32 && Buffer.byteLength(JSON.stringify(enrolled)) < 65535,
+    'roots',
+  );
+  const identity = {
+    subject: scope.subject,
+    deviceId: scope.deviceId,
+    workspace: scope.workspace,
+    revision,
+  };
+  // Old same-UID file peers must not negotiate the current file binding.
+  const capability = sha256(
+    JSON.stringify({ version: 2, identity, policy, workspace, readRoots, enrolled, enabled }),
+  );
+  function locate(value: string) {
+    const full = value.startsWith('/') ? value : workspace + '/' + value;
+    const internal = inside(workspace, full);
+    const relative = internal ? full.slice(workspace.length + 1) || '.' : null;
+    const matching = policy.sandbox === 'off' ? [] : readRoots.filter((r) => inside(r.root, full));
+    const root = enrolled.findIndex((base) => inside(base, full));
+    requireFile(root >= 0, 'outside-workspace');
+    const ref = { root, path: full.slice(enrolled[root].length + 1) || '.' };
+    const common = { path: relative, protected: sensitive.test(full), network: false };
+    const targets = matching.length
+      ? matching.map((r) => ({ ...common, readRoot: r.id }))
+      : [common];
+    return { ref, targets };
+  }
+  function target(ref: FileRef) {
+    return enrolled[ref.root] + (ref.path === '.' ? '' : '/' + ref.path);
+  }
+  function plan(input: unknown, approverAvailable = false): FilePlan {
+    const parsed = fileRequest.safeParse(input);
+    requireFile(parsed.success, 'invalid-request');
+    const request = parsed.data;
+    const { action } = request;
+    const mutation = !readActions.has(action);
+    const source = locate(request.path);
+    const destination = request.action === 'move' ? locate(request.to) : undefined;
+    const effects: Effect[] = [];
+    type FileAction = Exclude<Effect['action'], 'run' | 'exec'>;
+    function check(target: ReturnType<typeof locate>, kind: FileAction) {
+      for (const facts of target.targets) effects.push({ ...facts, action: kind });
+    }
+    if (request.action === 'move') {
+      check(source, 'file.delete');
+      check(source, 'read');
+      check(destination!, 'write');
+    } else if (request.action === 'delete') {
+      check(source, request.recursive ? 'tree.delete' : 'file.delete');
+    } else {
+      check(source, request.action);
+      if (
+        action === 'search' ||
+        action === 'download' ||
+        action === 'patch' ||
+        ('ifMatch' in request && request.ifMatch)
+      )
+        check(source, 'read');
+      if (action === 'upload' || action === 'patch' || action === 'create') check(source, 'write');
+    }
+    const result = decide(effects, approverAvailable);
+    requireFile(result.decision !== 'deny', result.reason);
+    if (mutation) requireFile(source.ref.path !== '.' && destination?.ref.path !== '.', 'root');
+    return {
+      request,
+      source: source.ref,
+      destination: destination?.ref,
+      mutation,
+      ask: result.decision === 'ask',
+      reason: result.reason,
+      reusable:
+        result.reason === 'manual' &&
+        (request.action === 'write' || request.action === 'upload') &&
+        !request.ifMatch &&
+        source.targets.every((item) => item.path !== null && !item.protected),
+    };
+  }
+  function commandPlan(input: unknown, approverAvailable = false): CommandPlan {
+    const parsed = commandRequest.safeParse(input);
+    requireFile(parsed.success, 'invalid-request');
+    const request = parsed.data;
+    requireFile(enabled, 'commands-disabled');
+    let config: z.infer<typeof commandSpec>;
+    if (request.action === 'run') {
+      const task =
+        enabled.tasks && Object.hasOwn(enabled.tasks, request.task)
+          ? enabled.tasks[request.task]
+          : undefined;
+      requireFile(task && task.workspace === identity.workspace, 'invalid-task');
+      config = {
+        program: task.program,
+        args: [...task.args],
+        cwd: task.cwd,
+        isolated: true,
+        outputs: [...task.outputs],
+        timeoutSeconds: task.timeoutSeconds,
+        memoryMiB: task.memoryMiB,
+      };
+    } else {
+      requireFile(enabled.exec, 'commands-disabled');
+      config = {
+        program: request.program.startsWith('/')
+          ? request.program
+          : (commandPlatform === 'darwin' && darwinBin.has(request.program)
+              ? '/bin/'
+              : '/usr/bin/') + request.program,
+        args: request.args,
+        cwd: request.cwd ?? '.',
+        isolated: policy.sandbox !== 'off',
+        outputs: null,
+        timeoutSeconds: 15,
+        memoryMiB: 256,
+      };
+    }
+    requireFile(
+      commandPlatform === 'darwin' || config.program.startsWith('/usr/bin/'),
+      'invalid-request',
+    );
+    const source = locate(config.cwd);
+    requireFile(!config.isolated || source.ref.root === 0, 'outside-workspace');
+    const effects: Effect[] = source.targets.map((facts) =>
+      request.action === 'run'
+        ? { ...facts, action: 'run', registeredAndMatched: true, isolated: true, outbound: false }
+        : { ...facts, action: 'exec', input: request.input ?? 'none', isolated: config.isolated },
+    );
+    const result = decide(effects, approverAvailable);
+    requireFile(result.decision !== 'deny', result.reason);
+    // A command may only enter a directory that is also visible to this grant.
+    plan({ action: 'read', path: config.cwd });
+    return {
+      request,
+      source: source.ref,
+      command: config,
+      ask: result.decision === 'ask',
+      reason: result.reason,
+      mutation: true,
+      reusable: false,
+    };
+  }
+  function operation(input: Operation, approverAvailable = false) {
+    return isCommand(input)
+      ? commandPlan(input, approverAvailable)
+      : plan(input, approverAvailable);
+  }
+  return Object.freeze({
+    commandPlan,
+    commandPlatform,
+    operation,
+    identity: Object.freeze(identity),
+    capability,
+    approvalMode: policy.approvalMode,
+    sandbox: policy.sandbox,
+    target,
+    roots: Object.freeze(enrolled),
+    plan,
+  });
+}
+export type FilePolicy = ReturnType<typeof filePolicy>;
