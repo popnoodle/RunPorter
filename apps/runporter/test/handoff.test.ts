@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
+  chmodSync,
   existsSync,
   linkSync,
   readFileSync,
@@ -12,6 +14,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { compileProfile, serverConfig } from '../src/profile.ts';
 import { draftClient } from '../src/draft-control.ts';
 import { control } from '../src/runtime.ts';
@@ -121,6 +124,61 @@ test('both peers reject build write grants before activation; snapshots can read
 const seed = 'int value = 0;\n',
   fix = 'int value = 1;\n',
   final = 'int value = 2;\n';
+
+test('bind snapshot paths and require a declaration for indirect build entry points', () => {
+  for (const platform of ['linux', 'darwin']) {
+    const compile = (
+      program: string,
+      args: string[],
+      entryPaths?: string[] | 'inline',
+      path = 'src/main.c',
+    ) =>
+      compileProfile(
+        profile('/demo', [path], {
+          platform,
+          tasks: {
+            check: {
+              workspace: 'demo',
+              program: '/usr/bin/' + program,
+              args,
+              entryPaths,
+              cwd: 'tools',
+              isolation: 'required',
+              network: 'none',
+              outputs: [],
+              memoryMiB: 128,
+              timeoutSeconds: 10,
+            },
+          },
+        }),
+      );
+    for (const [program, args] of [
+      ['python3', ['/work/src/main.c']],
+      ['python3', ['../src/./MAIN.c']],
+      ['make', ['--file=../src/main.c']],
+      ['make', ['-C', '../src', '-fmain.c']],
+      ['ninja', ['-C/work/src', '-f', 'main.c']],
+      ['cmake', ['-P/work/src/main.c']],
+      ['custom', ['--script=/work/src/main.c']],
+      ['custom', ['--script', '../src/main.c']],
+    ] as const) {
+      assert.throws(() => compile(program, [...args], ['other']), /protected-build-input/);
+    }
+    const args = ['-c', 'python3 ../ci/driver'];
+    assert.throws(() => compile('sh', args), /task-entry-required/);
+    assert.throws(() => compile('custom', ['go']), /task-entry-required/);
+    assert.throws(() => compile('sh', args, ['ci'], 'CI/driver'), /protected-build-input/);
+    assert.throws(() => compile('sh', args, []));
+    const policy = compile('sh', args, ['ci']);
+    assert.notEqual(policy.capability, compile('sh', args, ['another']).capability);
+    assert.equal(policy.plan({ action: 'read', path: 'ci/driver' }).ask, false);
+    assert.equal(
+      'entryPaths' in policy.commandPlan({ action: 'run', task: 'check' }).command,
+      false,
+    );
+    assert.doesNotThrow(() => compile('sh', ['-c', 'echo ok'], 'inline'));
+  }
+});
 async function fixture(t: TestContext) {
   const { root, dir, other } = directory(t);
   const unicode = '说明 file.c';
@@ -199,6 +257,75 @@ test(
   },
 );
 const gitOwner = { skip: posix.skip || !existsSync('/usr/bin/git') };
+test('export never publishes a partial file or replaces a concurrent destination', posix, (t) => {
+  const { dir } = directory(t);
+  execFileSync(
+    '/usr/bin/python3',
+    [
+      '-I',
+      '-B',
+      '-S',
+      '-X',
+      'utf8',
+      fileURLToPath(new URL('./isolated/publication.py', import.meta.url)),
+      dir,
+    ],
+    { timeout: 20000 },
+  );
+});
+test(
+  'owner application rechecks every directory and refuses unsupported access metadata',
+  gitOwner,
+  async (t) => {
+    const { dir, files, raw } = await fixture(t);
+    const { target, close } = await ownerFixture(dir, raw, files, seed);
+    t.after(close);
+    execFileSync(
+      '/usr/bin/python3',
+      [
+        '-I',
+        '-B',
+        '-S',
+        '-X',
+        'utf8',
+        fileURLToPath(new URL('./isolated/publication.py', import.meta.url)),
+        target,
+        'review',
+      ],
+      { timeout: 20000 },
+    );
+  },
+);
+test(
+  'review binds committed HEAD, packed refs and detached or linked checkouts',
+  gitOwner,
+  async (t) => {
+    const { dir, files, raw, edit } = await fixture(t);
+    const { dest, git, interact, close } = await ownerFixture(dir, raw, files, seed);
+    t.after(close);
+    const { draftRevision } = await edit('main.c', seed, fix);
+    git('pack-refs', '--all', '--prune');
+    await interact(draftRevision, fix, 'cancel');
+    const linked = join(dir, 'review-linked');
+    git('worktree', 'add', '-qb', 'linked/nested', linked);
+    await interact(draftRevision, fix, 'advance', linked);
+    assert.equal(readFileSync(join(linked, 'main.c'), 'utf8'), seed);
+    await interact(draftRevision, fix, 'accept', linked);
+    assert.equal(readFileSync(join(linked, 'main.c'), 'utf8'), fix);
+    assert.equal(readFileSync(dest, 'utf8'), seed);
+    git('switch', '-q', '--detach');
+    chmodSync(dest, 0o444);
+    await interact(draftRevision, fix, 'reject');
+    assert.equal(readFileSync(dest, 'utf8'), seed);
+    chmodSync(dest, 0o750);
+    const before = statSync(dest);
+    await interact(draftRevision, fix);
+    const after = statSync(dest);
+    assert.equal(after.gid, before.gid);
+    assert.equal(after.mode, before.mode);
+    assert.equal(readFileSync(dest, 'utf8'), fix);
+  },
+);
 test(
   'owner reviews cumulative changes on a terminal and applies only to the other checkout',
   gitOwner,

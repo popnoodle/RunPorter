@@ -47,6 +47,7 @@ const buildResult = result.extend({
   unpinned: z.uuid(),
   stale: z.uuid(),
   buildFile: z.uuid(),
+  taskFile: z.uuid(),
   gitFile: z.uuid(),
   linkFile: z.uuid(),
 });
@@ -57,10 +58,12 @@ function checkBuild(answer: z.infer<typeof buildResult>) {
     '.git',
     'Makefile',
     'alias.c',
+    'compiler.rules',
     'main.c',
     'proof.txt',
   ]);
   assert.equal(readFileSync(join(workspace, 'Makefile'), 'utf8'), '# fixture\n');
+  assert.equal(readFileSync(join(workspace, 'compiler.rules'), 'utf8'), 'offline\n');
   assert.equal(readlinkSync(join(workspace, 'alias.c')), join(dir, 'sentinel'));
   assert.equal(readFileSync(join(dir, 'sentinel'), 'utf8'), seed);
   for (const root of [dir, workspace])
@@ -161,6 +164,7 @@ async function run() {
   const settings = readFileSync(join(dir, '.git', 'config'));
   if (build) {
     writeFileSync(join(workspace, 'Makefile'), '# fixture\n');
+    writeFileSync(join(workspace, 'compiler.rules'), 'offline\n');
     writeFileSync(join(dir, 'sentinel'), seed);
     symlinkSync(join(dir, 'sentinel'), join(workspace, 'alias.c'));
   }
@@ -177,6 +181,7 @@ async function run() {
   const compile = [
     'set -e',
     'test ! -e alias.c && grep -qx "# fixture" Makefile || exit 3',
+    'grep -qx offline compiler.rules || exit 3',
     'test ! -e .git && test -z "$CODEX_HOME$OPENAI_API_KEY$CODEX_ACCESS_TOKEN$SSH_AUTH_SOCK" || exit 3',
     `echo 'enum { LEGACY_BONUS __attribute__((unavailable("use ${replacement} instead"))) = 2, ${replacement} = 2 };' > api.h`,
     `echo '_Static_assert(ANSWER == 42, "wrong answer");' >> main.c`,
@@ -214,6 +219,7 @@ async function run() {
       tasks: {
         check: {
           workspace: 'demo',
+          ...(build ? { entryPaths: ['compiler.rules'] } : {}),
           program: '/bin/sh',
           cwd: '.',
           isolation: 'required',
@@ -223,7 +229,9 @@ async function run() {
           memoryMiB: 512,
           toolchain,
           snapshot: {
-            inputs: build ? ['main.c', 'proof.txt', 'Makefile'] : ['main.c', 'proof.txt'],
+            inputs: build
+              ? ['main.c', 'proof.txt', 'Makefile', 'compiler.rules']
+              : ['main.c', 'proof.txt'],
           },
           ...(build ? { diskLogs: true } : {}),
           args: build

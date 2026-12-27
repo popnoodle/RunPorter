@@ -1,18 +1,8 @@
 // Local device owner only. A reviewed change is never an operation that a
 // tunnel, an approval client or the daemon can ask a worker to publish.
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  rmSync,
-  writeFileSync,
-  openSync,
-  closeSync,
-  fsyncSync,
-} from 'node:fs';
-import { dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -41,13 +31,8 @@ type Client = ReturnType<typeof draftClient>;
 type Status = Awaited<ReturnType<Client['status']>>;
 type Entry = Status['files'][number];
 const worker = fileURLToPath(new URL('../src/posix-files.py', import.meta.url));
-const env = {
-  PATH: '/usr/bin:/bin',
-  LANG: 'C',
-  GIT_CONFIG_NOSYSTEM: '1',
-  GIT_CONFIG_GLOBAL: '/dev/null',
-  GIT_PAGER: 'cat',
-};
+const diffWorker = fileURLToPath(new URL('./draft-diff.py', import.meta.url));
+const env = { PATH: '/usr/bin:/bin', LANG: 'C' };
 
 function outside(home: string, roots: RootLocation[], directory: string, newFile = false) {
   requireFile(
@@ -64,76 +49,66 @@ function outside(home: string, roots: RootLocation[], directory: string, newFile
     ),
     'overlapping-workspaces',
   );
+  return target;
 }
 
-// git supplies hunks, quoted path names, and standard index hashes. It never
-// runs in an enrolled repository or consults a user's diff driver or hooks.
 function gitDiff(home: string, path: string, original: Buffer, updated: Buffer) {
-  const scratch = mkdtempSync(join(home, 'review-'));
   try {
-    for (const [side, data] of [
-      ['a', original],
-      ['b', updated],
-    ] as const) {
-      const file = join(scratch, side, path);
-      mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-      writeFileSync(file, data, { mode: 0o600, flag: 'wx' });
-    }
-    const result = spawnSync(
-      '/usr/bin/git',
-      [
-        '--no-pager',
-        '-c',
-        'core.quotePath=false',
-        'diff',
-        '--no-index',
-        '--no-prefix',
-        '--no-ext-diff',
-        '--no-textconv',
-        '--no-color',
-        '--text',
-        '--',
-        'a/' + path,
-        'b/' + path,
-      ],
-      {
-        env: { ...env, HOME: scratch, GIT_CEILING_DIRECTORIES: home },
-        cwd: scratch,
-        timeout: 15000,
-        maxBuffer: 48 * maxBytes,
-      },
-    );
-    requireFile(!result.error && result.status === 1 && result.stdout.length > 0, 'diff-failed');
-    return result.stdout;
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
-}
-
-function localTarget(target: string, file: Entry, expected?: string, bytes?: Buffer) {
-  try {
-    const header = Buffer.from(JSON.stringify({ target, ...file, expected }) + '\n');
-    const stamp = execFileSync(
+    const data = execFileSync(
       '/usr/bin/python3',
-      ['-I', '-S', '-B', '-X', 'utf8', worker, '--local-review'],
+      ['-I', '-S', '-B', '-X', 'utf8', diffWorker, home, path, String(original.length)],
       {
         env,
         cwd: '/',
-        input: bytes ? Buffer.concat([header, bytes]) : header,
-        encoding: 'utf8',
+        input: Buffer.concat([original, updated]),
         stdio: ['pipe', 'pipe', 'pipe'],
-        timeout: 15000,
-        maxBuffer: 4096,
+        timeout: 20000,
+        maxBuffer: 48 * maxBytes,
       },
-    ).trim();
-    requireFile(/^[0-9a-f]{64}$/.test(stamp), 'target-conflict');
-    return stamp;
+    );
+    requireFile(data.length > 0, 'diff-failed');
+    return data;
   } catch {
-    throw new FileFault('target-conflict');
+    throw new FileFault('diff-failed');
   }
 }
 
-async function review(diff: Buffer, target: string, file: Entry, revision: string) {
+const checkout = z.strictObject({
+  stamp: z.string().regex(/^[0-9a-f]{64}$/),
+  branch: z.string().min(1).max(4096).nullable(),
+  commit: z.string().regex(/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/),
+});
+
+function localOwner<T>(
+  mode: '--local-review' | '--local-export',
+  result: z.ZodType<T>,
+  request: object,
+  bytes?: Buffer,
+) {
+  try {
+    const header = Buffer.from(JSON.stringify(request) + '\n');
+    const reply = execFileSync('/usr/bin/python3', ['-I', '-S', '-B', '-X', 'utf8', worker, mode], {
+      env,
+      cwd: '/',
+      input: bytes ? Buffer.concat([header, bytes]) : header,
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: 15000,
+      maxBuffer: 65536,
+    });
+    return result.parse(JSON.parse(reply));
+  } catch {
+    throw new FileFault(mode === '--local-export' ? 'output' : 'target-conflict');
+  }
+}
+
+async function review(
+  diff: Buffer,
+  target: string,
+  file: Entry,
+  revision: string,
+  head: z.infer<typeof checkout>,
+) {
   requireFile(process.stdin.isTTY && process.stderr.isTTY, 'terminal-required');
   const prompt = createInterface({ input: process.stdin, output: process.stderr, terminal: false });
   try {
@@ -156,6 +131,8 @@ async function review(diff: Buffer, target: string, file: Entry, revision: strin
       Buffer.from(
         JSON.stringify({
           target,
+          branch: head.branch,
+          commit: head.commit,
           path: file.path,
           draftRevision: revision,
           before: file.before,
@@ -224,17 +201,16 @@ export async function draftCli(args: string[]) {
   requireFile(rev === undefined || draftRevision === rev, 'conflict');
   if (command === 'draft-apply')
     requireFile(target && process.stdin.isTTY && process.stderr.isTTY, 'terminal-required');
-  if (command === 'draft-export') {
+  if (command === 'draft-export')
     requireFile(
-      destination &&
-        isAbsolute(destination) &&
-        /\.(patch|diff)$/.test(destination) &&
-        !existsSync(destination),
+      destination && isAbsolute(destination) && /\.(patch|diff)$/.test(destination),
       'output',
     );
-    outside(home, roots, dirname(destination), true);
-  }
-  if (target) outside(home, roots, target);
+  const location = destination
+    ? outside(home, roots, dirname(destination), true)
+    : target
+      ? outside(home, roots, target)
+      : undefined;
   const changes = files.filter(
     (f) => (path === undefined || f.path === path) && f.before !== f.after,
   );
@@ -247,13 +223,14 @@ export async function draftCli(args: string[]) {
     total += patch.length;
     requireFile(total <= 64 * maxBytes, 'diff-limit');
     if (target) {
-      const stamp = localTarget(target, file);
-      await review(patch, target, file, draftRevision);
+      const request = { target, location, ...file };
+      const head = localOwner('--local-review', checkout, request);
+      await review(patch, target, file, draftRevision, head);
       // Re-read the same physical base, lease and revision after the human
       // pause. Publish only the exact bytes reviewed, not another diff parse.
       await client.change(file, draftRevision);
       outside(home, roots, target);
-      localTarget(target, file, stamp, updated);
+      localOwner('--local-review', checkout, { ...request, expected: head.stamp }, updated);
       display({ workspace, draftRevision, path: file.path, applied: file.after });
       return;
     }
@@ -263,13 +240,18 @@ export async function draftCli(args: string[]) {
   const data = Buffer.concat(parts, total);
   if (destination) {
     outside(home, roots, dirname(destination), true);
-    const fd = openSync(destination, 'wx', 0o600);
-    try {
-      writeFileSync(fd, data);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
+    localOwner(
+      '--local-export',
+      z.strictObject({ exported: z.literal(true) }),
+      {
+        target: dirname(destination),
+        location,
+        path: basename(destination),
+        length: total,
+        after: sha256(data),
+      },
+      data,
+    );
     display({
       workspace,
       draftRevision,

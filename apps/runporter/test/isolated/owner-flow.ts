@@ -25,6 +25,16 @@ export async function ownerFixture(dir: string, policy: object, files: FileExecu
   git('init', '-q');
   const dest = join(target, 'main.c');
   writeFileSync(dest, seed, { mode: 0o600 });
+  git('add', 'main.c');
+  git(
+    '-c',
+    'user.name=fixture',
+    '-c',
+    'user.email=test@example.invalid',
+    'commit',
+    '-qm',
+    'fixture',
+  );
   // Offline dummy credential. Real enrollment material stays in the bridge.
   writeFileSync(
     join(home, 'credential.json'),
@@ -54,10 +64,10 @@ export async function ownerFixture(dir: string, policy: object, files: FileExecu
     const { stdout } = await run(process.execPath, [cli, command, 'demo', ...args], opts);
     return stdout;
   }
-  async function interact(rev: string, expected: string, mode = 'accept') {
+  async function interact(rev: string, expected: string, mode = 'accept', checkout = target) {
     await run(
       '/usr/bin/python3',
-      ['-I', '-S', '-B', tty, process.execPath, cli, mode, sha256(expected), rev, target],
+      ['-I', '-S', '-B', tty, process.execPath, cli, mode, sha256(expected), rev, checkout],
       opts,
     );
   }
@@ -86,8 +96,10 @@ export async function checkOwner(
     assert.equal(receipt.sha256, sha256(text));
     assert.equal(readFileSync(patch, 'utf8'), text);
     git('apply', '--check', patch);
-    await interact(rev, final, 'cancel');
-    assert.equal(readFileSync(dest, 'utf8'), seed);
+    for (const mode of ['cancel', 'switch', 'advance']) {
+      await interact(rev, final, mode);
+      assert.equal(readFileSync(dest, 'utf8'), seed);
+    }
     await interact(rev, final);
     assert.equal(readFileSync(dest, 'utf8'), final);
     const cleared = JSON.parse(await cmd('draft-restore', 'main.c', ...flags));

@@ -29,7 +29,7 @@ async function setup(t: TestContext, settings: object = {}, patches = false) {
       { ...id, sandbox: 'workspace', approvalMode: 'manual', ...grant },
       { workspace: root },
       1,
-      { exec: false, patchPaths: ['main.c'] },
+      { exec: false, patchPaths: ['main.c', 'private/denied'], protectedPaths: ['ci/custom'] },
     );
   };
   const serviceLedger = fileJournal(join(state, 'history'), configured());
@@ -61,6 +61,47 @@ async function setup(t: TestContext, settings: object = {}, patches = false) {
     policy,
   };
 }
+
+test('patch policy refusals look alike on both peers and in status receipts', posix, async (t) => {
+  const { device, files, service, serviceLedger, dial } = await setup(t, {}, true);
+  const active = await dial();
+  const { deviceId } = device;
+  const data = Buffer.from('@@ -1 +1 @@\n-a\n+b\n');
+  try {
+    for (const path of ['Makefile', 'ci/custom/entry', 'unknown', '.git', 'private/denied']) {
+      const operation = { action: 'apply_patch' as const, path, version: sha256('a\n') };
+      let requestId = '';
+      await assert.rejects(service.file(deviceId, operation, data), (error) => {
+        assert(error instanceof FileFault && error.requestId);
+        requestId = error.requestId;
+        assert.equal(error.code, 'patch-disabled');
+        return true;
+      });
+      const status = await service.fileStatus(deviceId, requestId);
+      assert.equal(status?.state, 'denied');
+      assert.equal(status?.reason, 'patch-disabled');
+      assert.equal(files.status(requestId), undefined);
+      const binding = { deviceId, connectionId: randomUUID(), generation: 1 };
+      const header = {
+        ...binding,
+        action: 'file',
+        requestId: randomUUID(),
+        operation,
+        capability: serviceLedger.policy.capability,
+        input: 'snapshot',
+        length: data.length,
+        sha256: sha256(data),
+      };
+      const reply = await receiveFile(binding, files, header, data, new AbortController().signal);
+      assert.deepEqual(JSON.parse(splitFrame(reply).body.toString()), {
+        code: 'patch-disabled',
+        removed: 0,
+      });
+    }
+  } finally {
+    active.close();
+  }
+});
 
 test(
   'verified tunnel binds both file grants, transfers binary data and isolates the service copy',

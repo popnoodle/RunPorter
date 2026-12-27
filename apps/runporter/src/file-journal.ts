@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { privateDatabase } from './registry.ts';
 import {
   FileFault,
+  publicReason,
   requireFile,
   type FilePolicy,
   type CommandPlan,
@@ -231,11 +232,14 @@ export function fileJournal(directory: string, policy: FilePolicy) {
     status(id: string) {
       const row = db
         .prepare(
-          "SELECT state,reason,removed,revision,generation,json_extract(audit,'$.exitCode') AS exitCode FROM requests WHERE id=? AND device=? AND subject=? AND workspace=?",
+          "SELECT action,state,reason,removed,revision,generation,json_extract(audit,'$.exitCode') AS exitCode FROM requests WHERE id=? AND device=? AND subject=? AND workspace=?",
         )
         .get(id, identity.deviceId, identity.subject, identity.workspace);
       if (!row) return;
-      return receipt.parse(row);
+      const { action, ...fields } = row;
+      const result = receipt.parse(fields);
+      if (result.reason) result.reason = publicReason(String(action), result.reason);
+      return result;
     },
     reconcile(id: string, confirmed: Receipt) {
       if (

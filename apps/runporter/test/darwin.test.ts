@@ -38,6 +38,7 @@ const binding = { subject: 'fixture', workspace: 'demo', deviceId: randomUUID() 
 const shell = (code: string) => ({ action: 'exec' as const, program: 'sh', args: ['-c', code] });
 const task = (code: string, timeoutSeconds = 5) => ({
   workspace: 'demo',
+  entryPaths: 'inline' as const,
   program: '/bin/sh',
   args: ['-c', code],
   cwd: '.',

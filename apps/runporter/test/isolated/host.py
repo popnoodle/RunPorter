@@ -84,7 +84,8 @@ def exercise(node, install, uid, path, proof=None, *, report=False, mac=False, b
             assert denied["error"] == "explicit-deny" and blocked["error"] == "patch-disabled"
             records = dict(read=read, patch=first, failed=failed, log=log, fix=fix, run=run,
                            denied=denied, blocked=blocked, unpinned=unpinned, stale=stale)
-            for key, name, reason in (("buildFile", "Makefile", "protected-build-input"),
+            for key, name, reason in (("buildFile", "Makefile", "patch-disabled"),
+                                      ("taskFile", "compiler.rules", "patch-disabled"),
                                       ("gitFile", ".git", "patch-disabled"),
                                       ("linkFile", "alias.c", "unsafe-type")):
                 records[key] = tool("apply_patch", dict(change(read["version"], before, old), path=name), True)

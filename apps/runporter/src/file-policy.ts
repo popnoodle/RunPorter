@@ -1,5 +1,6 @@
 import { MAX_BG_LOG_LINES } from '../../../packages/protocol/src/views.ts';
 import { createHash } from 'node:crypto';
+import { posix } from 'node:path';
 import { z } from 'zod';
 import { compilePolicy, grant, type Effect, type PolicyScope } from './policy.ts';
 
@@ -22,6 +23,15 @@ export class FileFault extends Error {
 }
 export function requireFile(condition: unknown, reason: string): asserts condition {
   if (!condition) throw new FileFault(reason);
+}
+
+// Never disclose which owner-supplied entries or rules matched, including
+// through a later status query. Keep execution and version errors actionable.
+export function publicReason(action: string, code: string) {
+  return action === 'apply_patch' &&
+    ['protected-build-input', 'explicit-deny', 'on-ask-deny', 'no-approver'].includes(code)
+    ? 'patch-disabled'
+    : code;
 }
 
 const path = z
@@ -147,6 +157,10 @@ const darwinBin = new Set(
     'mkdir mv pax ps pwd realpath rm rmdir sh sleep stty sync tcsh test unlink wait4path zsh'
   ).split(' '),
 );
+const protectedList = z
+  .array(relative.refine((p) => p !== '.'))
+  .min(1)
+  .max(64);
 const buildOptions = {
   diskLogs: z.literal(true).optional(),
   snapshot: z
@@ -162,22 +176,15 @@ const buildOptions = {
 export const commands = z.strictObject({
   platform: z.enum(['linux', 'darwin']).optional(),
   darwinWorktree: z.literal(true).optional(),
-  protectedPaths: z
-    .array(relative.refine((p) => p !== '.'))
-    .min(1)
-    .max(64)
-    .optional(),
-  patchPaths: z
-    .array(relative.refine((p) => p !== '.'))
-    .min(1)
-    .max(64)
-    .optional(),
+  protectedPaths: protectedList.optional(),
+  patchPaths: protectedList.optional(),
   exec: z.boolean(),
   tasks: z
     .record(
       taskId,
       z.strictObject({
         workspace: z.string().min(1),
+        entryPaths: z.union([protectedList, z.literal('inline')]).optional(),
         ...buildOptions,
         program: program.refine((value) => value.startsWith('/')),
         args,
@@ -267,41 +274,76 @@ const buildNames = new Set([
   'run-tests',
 ]);
 const canonical = (p: string) => p.normalize('NFC').toLowerCase();
-export function buildProtected(path: string, config: DeviceCommands) {
-  const name = canonical(path);
-  const leaf = name.split('/').at(-1)!;
-  if (
-    buildNames.has(leaf) ||
-    /^(?:gnu)?makefile\.|\.(?:mk|mak|cmake|ninja|sh|bash|zsh|fish|bat|cmd|ps1|xcconfig|xcscheme|targets|props)$/.test(
-      leaf,
-    ) ||
-    /^(?:build|check|test|run[-_]tests?|test[-_]runner|preinstall|postinstall|vite\.config|webpack\.config|jest\.config)\.(?:[cm]?[jt]s|py|rb|pl)$/.test(
-      leaf,
-    )
-  )
-    return true;
-  if (
-    config.protectedPaths?.some(
-      (item) => name === canonical(item) || name.startsWith(canonical(item) + '/'),
-    )
-  )
-    return true;
-  // Direct interpreter arguments may be extensionless. For shell fragments
-  // and indirect dependencies the owner declares any additional protected paths.
-  return Object.values(config.tasks ?? {}).some((task) => {
-    if (
-      !/\/(?:[a-z]*sh|env|node|python[\d.]*|perl|ruby|make|gmake|cmake|ninja)$/.test(task.program)
-    )
-      return false;
-    return task.args.some((arg) => {
-      const parts = task.cwd === '.' ? [] : task.cwd.split('/');
-      for (const part of arg.split('/')) {
-        if (part === '..') parts.pop();
-        else if (part && part !== '.') parts.push(part);
+// Compile once, before accepting either end of a patch grant. Directory and
+// option operands are paths in the *snapshot*, independent of the host OS.
+function buildGuard(config: DeviceCommands) {
+  const trees = new Set(config.protectedPaths?.map(canonical));
+  const entries = new Set<string>();
+  for (const { program, args, cwd, entryPaths } of Object.values(config.tasks ?? {})) {
+    if (Array.isArray(entryPaths)) for (const p of entryPaths) trees.add(canonical(p));
+    const interpreter = /\/(?:[a-z]*sh|node(?:js)?|python[\d.]*|perl|ruby)$/.test(program);
+    const driver = /\/(?:env|make|gmake|cmake|ninja)$/.test(program);
+    const base = posix.resolve('/work', cwd);
+    let directory = base;
+    if (driver) {
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        const dir =
+          arg === '-C' || arg === '--directory'
+            ? args[++i]
+            : /^(?:-C|--directory=)(.+)$/.exec(arg)?.[1];
+        if (dir) directory = posix.resolve(directory, dir);
       }
-      return canonical(parts.join('/')) === name;
-    });
-  });
+    }
+    // A single plain interpreter operand is unambiguous. Shell fragments,
+    // loaders, custom tools and indirect inputs require an owner declaration.
+    // A declaration can add protections, never cancel a direct match.
+    for (const [index, arg] of args.entries()) {
+      const attached = /^(?:--?[^=]+=|-[fPrI]|@)(.+)$/.exec(arg)?.[1];
+      const option = /^(?:-[fPr]|--(?:file|script|config|require|import|loader))$/.test(
+        args[index - 1] ?? '',
+      );
+      const operands = interpreter || driver || option ? [arg] : [];
+      if (attached) operands.push(attached);
+      for (const operand of operands) {
+        for (const dir of [base, directory]) {
+          const path = posix.resolve(dir, operand);
+          if (path.startsWith('/work/')) entries.add(canonical(path.slice(6)));
+        }
+      }
+    }
+    requireFile(
+      entryPaths ||
+        (interpreter &&
+          args.length === 1 &&
+          args[0] &&
+          !args[0].startsWith('-') &&
+          posix.resolve(base, args[0]).startsWith('/work/')),
+      'task-entry-required',
+    );
+  }
+  return (path: string) => {
+    const name = canonical(path);
+    const leaf = name.split('/').at(-1)!;
+    if (
+      buildNames.has(leaf) ||
+      /^(?:gnu)?makefile\.|\.(?:mk|mak|cmake|ninja|sh|bash|zsh|fish|bat|cmd|ps1|xcconfig|xcscheme|targets|props)$/.test(
+        leaf,
+      ) ||
+      /^(?:build|check|test|run[-_]tests?|test[-_]runner|preinstall|postinstall|vite\.config|webpack\.config|jest\.config)\.(?:[cm]?[jt]s|py|rb|pl)$/.test(
+        leaf,
+      )
+    )
+      return true;
+    if (entries.has(name)) return true;
+    for (let p = name; p !== '.' && p !== '/'; p = posix.dirname(p)) {
+      if (trees.has(p)) return true;
+    }
+    return false;
+  };
+}
+export function buildProtected(path: string, config: DeviceCommands) {
+  return buildGuard(config)(path);
 }
 const readActions = new Set(['list', 'stat', 'read', 'search', 'download', 'digest']);
 export function takesInput(request: Operation) {
@@ -336,10 +378,11 @@ export function filePolicy(
   const worktree = enabled?.darwinWorktree === true;
   const patches = enabled?.patchPaths;
   requireFile(!enabled?.protectedPaths || patches, 'patch-disabled');
-  if (patches) {
+  const protectedInput = patches && buildGuard(enabled);
+  if (patches && protectedInput) {
     requireFile(new Set(patches.map(canonical)).size === patches.length, 'duplicate-patch-path');
     requireFile(
-      patches.every((p) => !buildProtected(p, enabled)),
+      patches.every((p) => !protectedInput(p)),
       'protected-build-input',
     );
   }
@@ -385,7 +428,7 @@ export function filePolicy(
   };
   // Require the same generation of role, physical root and receipt checks.
   const capability = sha256(
-    JSON.stringify({ version: 7, identity, policy, workspace, readRoots, enrolled, enabled }),
+    JSON.stringify({ version: 8, identity, policy, workspace, readRoots, enrolled, enabled }),
   );
   function locate(value: string) {
     const full = value.startsWith('/') ? value : workspace + '/' + value;
@@ -412,7 +455,7 @@ export function filePolicy(
     const { action } = request;
     const mutation = !readActions.has(action);
     if (action === 'apply_patch') {
-      if (patches) requireFile(!buildProtected(request.path, enabled), 'protected-build-input');
+      requireFile(!protectedInput?.(request.path), 'protected-build-input');
       requireFile(patches?.includes(request.path), 'patch-disabled');
     } else if (action === 'discard_draft') {
       requireFile(patches, 'patch-disabled');

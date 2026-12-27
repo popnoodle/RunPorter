@@ -8,6 +8,7 @@ import { receipt, resultAudit, type Authorization, type FileJournal } from './fi
 import {
   FileFault,
   operationRequest,
+  publicReason,
   maxBytes,
   requireFile,
   sha256,
@@ -208,10 +209,9 @@ export async function receiveFile(
     return response('metadata', Buffer.from(JSON.stringify(result.info)));
   } catch (error) {
     const fault = error instanceof FileFault ? error : new FileFault('operation-failed');
-    return response(
-      'failure',
-      Buffer.from(JSON.stringify({ code: fault.code, removed: fault.removed })),
-    );
+    const code =
+      'operation' in incoming ? publicReason(incoming.operation.action, fault.code) : fault.code;
+    return response('failure', Buffer.from(JSON.stringify({ code, removed: fault.removed })));
   }
 }
 
@@ -255,7 +255,11 @@ export async function sendFile(
     const parsed = operationRequest.safeParse(operation);
     if (parsed.success)
       journal.refuse(requestId, id.generation, parsed.data.action, error.code, caller?.uid);
-    throw new FileFault(error.code, 0, requestId);
+    throw new FileFault(
+      parsed.success ? publicReason(parsed.data.action, error.code) : error.code,
+      0,
+      requestId,
+    );
   }
   const commandPlan = 'command' in plan ? plan : undefined;
   const input = snapshot(plan.request, bytes);

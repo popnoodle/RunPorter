@@ -127,7 +127,7 @@ def components(path):
     return parts
 
 
-def register(path, table, chain=None):
+def register(path, table, chain=None, *, trusted=False):
     require(path.startswith("/") and path != "/", "root")
     check_mount(table, "/", True)
     fd = os.open("/", DIRECTORY)
@@ -142,6 +142,8 @@ def register(path, table, chain=None):
             os.close(fd)
             fd = child
             check_spelling(fd, prefix)
+            if trusted:
+                check_owner_directory(fd, ancestor=prefix != path)
             if chain is not None:
                 chain.append(identity(os.fstat(fd)))
         return fd
@@ -278,10 +280,10 @@ class Target:
 
 
 @contextmanager
-def resolve(roots, ref, table):
+def resolve(roots, ref, table, *, trusted=False):
     base, root = roots[ref["root"]]
     # Recheck the path to the enrolled directory but use the pinned fd.
-    current = register(base, table)
+    current = register(base, table, trusted=trusted)
     try:
         require(identity(os.fstat(current)) == identity(os.fstat(root)))
     finally:
@@ -300,6 +302,8 @@ def resolve(roots, ref, table):
             check_spelling(fd, path)
             info = os.fstat(fd)
             require(info.st_dev == chain[0][0], "mount")
+            if trusted:
+                check_owner_directory(fd)
             chain.append(identity(info))
         if parts:
             path += "/" + parts[-1]
@@ -361,7 +365,7 @@ def patched(target, req):
     return b"".join(parts)
 
 
-def replace(roots, target, req, *, reviewed=None):
+def replace(roots, target, req, *, reviewed=None, before_publish=None):
     if reviewed is not None:
         data = reviewed
     elif req["op"] == "patch":
@@ -378,19 +382,34 @@ def replace(roots, target, req, *, reviewed=None):
                  0o600, dir_fd=target.parent)
     published = False
     try:
+        if reviewed is not None:
+            # Never stream source to a file with inherited access or a wider
+            # group. Restore the original permissions only after staging.
+            check_local_file(fd)
+            require(stat.S_IMODE(os.fstat(fd).st_mode) == 0o600, "unsafe-mode")
+            if old and os.fstat(fd).st_gid != old.st_gid:
+                os.fchown(fd, -1, old.st_gid)
+                require(os.fstat(fd).st_gid == old.st_gid, "unsafe-group")
         offset = 0
         while offset < len(data):
             n = os.write(fd, data[offset:])
             require(n > 0, "write")
             offset += n
-        if reviewed is not None:
-            os.fchmod(fd, old.st_mode & 0o777)
+        if reviewed is not None and old:
+            os.fchmod(fd, stat.S_IMODE(old.st_mode))
         elif old and old.st_mode & 0o100:
             os.fchmod(fd, 0o700)
         os.fsync(fd)
-        check_again(roots, req["ref"])
+        if before_publish:
+            before_publish()
+        else:
+            check_again(roots, req["ref"])
         staged = os.stat(temp, dir_fd=target.parent, follow_symlinks=False)
         require(staged.st_nlink == 1 and identity(staged) == identity(os.fstat(fd)))
+        if reviewed is not None:
+            check_local_file(fd)
+            require(stat.S_IMODE(staged.st_mode) == (stat.S_IMODE(old.st_mode) if old else 0o600)
+                    and (not old or staged.st_gid == old.st_gid), "unsafe-mode")
         if old:
             os.replace(temp, target.leaf, src_dir_fd=target.parent, dst_dir_fd=target.parent)
         else:
@@ -508,33 +527,38 @@ def command(roots, req, jobs):
         return {"version": version, "token": jobs.start(job, program, cwd)}
 
 
+def git_data(parent, name, maximum):
+    before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    require(stat.S_ISREG(before.st_mode), "unsafe-worktree")
+    fd = open_child(parent, name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        require(info.st_uid == os.getuid() and not info.st_mode & 0o022 and
+                identity(info) == identity(before) and stat.S_ISREG(info.st_mode) and
+                info.st_nlink == 1 and 0 < info.st_size <= maximum, "unsafe-worktree")
+        data = os.read(fd, info.st_size + 1)
+        require(len(data) == info.st_size and os.fstat(fd).st_ctime_ns == info.st_ctime_ns,
+                "unsafe-worktree")
+        return data
+    finally:
+        os.close(fd)
+
+
+def git_line(parent, name):
+    text = git_data(parent, name, 4096).decode("utf8").removesuffix("\n")
+    require(text and not re.search(r"[\x00-\x1f]", text), "unsafe-worktree")
+    return text
+
+
 def worktree_binding(base, root, table):
     # Never invoke Git or evaluate repository configuration as the owner.
     # Inspect only the small, owner-controlled linkage files via local dirfds.
     def owned(info):
         require(info.st_uid == os.getuid() and not info.st_mode & 0o022, "unsafe-worktree")
 
-    def line(parent, name):
-        before = os.stat(name, dir_fd=parent, follow_symlinks=False)
-        require(stat.S_ISREG(before.st_mode), "unsafe-worktree")
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        try:
-            info = os.fstat(fd)
-            owned(info)
-            require(identity(info) == identity(before) and stat.S_ISREG(info.st_mode) and
-                    info.st_nlink == 1 and 0 < info.st_size <= 4096,
-                    "unsafe-worktree")
-            data = os.read(fd, 4097)
-            require(len(data) == info.st_size, "unsafe-worktree")
-            text = data.decode("utf8").removesuffix("\n")
-            require(text and not re.search(r"[\x00-\x1f]", text), "unsafe-worktree")
-            return name_key(text)
-        finally:
-            os.close(fd)
-
     try:
         owned(os.fstat(root))
-        marker = line(root, ".git")
+        marker = name_key(git_line(root, ".git"))
         require(marker.startswith("gitdir: /"), "unsafe-worktree")
         target = marker[len("gitdir: "):]
         worktrees = os.path.dirname(target)
@@ -550,13 +574,13 @@ def worktree_binding(base, root, table):
                 owned(info)
                 ids.append(identity(info))
                 if path == common:
-                    line(fd, "HEAD")
+                    git_line(fd, "HEAD")
                     for name in ("objects", "refs"):
                         entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
                         require(stat.S_ISDIR(entry.st_mode), "unsafe-worktree")
-            require(line(fd, "gitdir") == base + "/.git" and
-                    line(fd, "commondir") in ("../..", common), "unsafe-worktree")
-            line(fd, "HEAD")
+            require(name_key(git_line(fd, "gitdir")) == base + "/.git" and
+                    name_key(git_line(fd, "commondir")) in ("../..", common), "unsafe-worktree")
+            git_line(fd, "HEAD")
             return (target, *ids)
     except (OSError, UnicodeError, ValueError, Refused):
         raise Refused("unsafe-worktree") from None
@@ -700,56 +724,170 @@ def listener(persistent=False):
             os.unlink(path)
 
 
-def local_review():
-    # One private CLI subprocess only. Never route this through execute(),
-    # serve(), a worker account, or the read-only worktree pipe.
+def darwin_acl(fd, directory=False):
+    # Darwin <sys/acl.h>. No ACL is reported as ENOENT. A deny-only ACL
+    # on a directory (e.g. a user's home) cannot grant another user access.
+    LIBC.acl_get_fd_np.restype = c.c_void_p
+    acl = c.c_void_p(LIBC.acl_get_fd_np(fd, 0x100))
+    if not acl:
+        require(c.get_errno() == errno.ENOENT, "unsafe-acl")
+        return
+    try:
+        require(directory, "unsafe-acl")
+        entry, tag = c.c_void_p(), c.c_int()
+        syscall(LIBC.acl_get_entry(acl, 0, c.byref(entry)))
+        while True:
+            syscall(LIBC.acl_get_tag_type(entry, c.byref(tag)))
+            require(tag.value == 2, "unsafe-acl")
+            if LIBC.acl_get_entry(acl, -1, c.byref(entry)) < 0:
+                require(c.get_errno() == errno.EINVAL, "unsafe-acl")
+                return
+    finally:
+        LIBC.acl_free(acl)
+
+
+def check_owner_directory(fd, ancestor=False):
+    info = os.fstat(fd)
+    owners = (os.getuid(), 0, os.stat("/").st_uid) if ancestor else (os.getuid(),)
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid in owners and
+            (not info.st_mode & 0o022 or (ancestor and info.st_mode & stat.S_ISVTX)),
+            "shared-target")
+    if DARWIN:
+        darwin_acl(fd, directory=True)
+    elif not ancestor:
+        require(not {"system.posix_acl_access", "system.posix_acl_default"}.intersection(
+            os.listxattr(fd)), "unsafe-acl")
+
+
+def check_local_file(fd):
+    info = os.fstat(fd)
+    require(info.st_uid == os.getuid() and stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
+            info.st_mode & 0o200 and not info.st_mode & 0o7022, "unsafe-mode")
+    # Replacement cannot silently discard an ACL, flags, labels or arbitrary
+    # attributes. Darwin creates its own provenance attribute on new files.
+    if DARWIN:
+        darwin_acl(fd)
+        names = c.create_string_buffer(4096)
+        n = syscall(LIBC.flistxattr(fd, names, len(names), 0))
+        require(not info.st_flags and names.raw[:n] in (b"", b"com.apple.provenance\0"),
+                "unsafe-metadata")
+    else:
+        require(not os.listxattr(fd), "unsafe-metadata")
+
+
+def checkout_head(base, root, table):
+    # Follow CCDT's git-branch.cjs HEAD/gitdir/commondir conventions through
+    # pinned descriptors. Do not run Git, hooks or repository configuration.
+    with ExitStack() as stack:
+        def directory(parent, part):
+            fd = open_child(parent, part, DIRECTORY)
+            stack.callback(os.close, fd)
+            check_owner_directory(fd)
+            return fd
+
+        def admin(path, expected):
+            fd = register(path, table, trusted=True)
+            stack.callback(os.close, fd)
+            require(identity(os.fstat(fd)) == expected)
+            return fd
+
+        marker = os.stat(".git", dir_fd=root, follow_symlinks=False)
+        if stat.S_ISREG(marker.st_mode):
+            binding = worktree_binding(base, root, table)
+            where, repo_id, _, admin_id = binding
+            git = admin(where, admin_id)
+            common = admin(os.path.dirname(os.path.dirname(where)), repo_id)
+        else:
+            require(stat.S_ISDIR(marker.st_mode), "not-checkout")
+            git = common = directory(root, ".git")
+            binding = identity(os.fstat(git))
+            require(binding == identity(marker))
+        directory(common, "objects")
+        refs = directory(common, "refs")
+        head = git_line(git, "HEAD")
+        branch, commit = None, head
+        if head.startswith("ref: refs/heads/"):
+            ref = head[5:]
+            branch = ref[len("refs/heads/"):]
+            parts = components(branch)
+            require(parts and ".." not in branch and "@{" not in branch and
+                    not re.search(r"[ ~^?\[\x7f]", branch) and not branch.endswith(".") and
+                    all(not p.startswith(".") and not p.endswith(".lock") for p in parts),
+                    "invalid-ref")
+            try:
+                parent = directory(refs, "heads")
+                for part in parts[:-1]:
+                    parent = directory(parent, part)
+                commit = git_line(parent, parts[-1])
+            except FileNotFoundError:
+                # Git may have pruned loose refs. No fallback on unsafe files,
+                # unborn branches, unsupported ref storage or ambiguous matches.
+                raw = git_data(common, "packed-refs", 4 * LIMIT)
+                matches = [line.split(b" ", 1)[0] for line in raw.splitlines()
+                           if line.partition(b" ")[2] == ref.encode()]
+                require(len(matches) == 1, "unknown-head")
+                commit = matches[0].decode("ascii")
+        require(re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit) and
+                commit.strip("0"), "unknown-head")
+        return binding, branch, commit
+
+
+def local_publication(export):
+    # Only the terminal owner's CLI invokes these one-shot modes. No request
+    # path through serve(), execute(), the control socket or the tunnel.
     line = sys.stdin.buffer.readline(65536)
     require(line.endswith(b"\n"), "input")
     request = json.loads(line)
     base, path = request["target"], request["path"]
     require(path != "." and all(p.lower() != ".git" for p in
                                 components(base[1:]) + components(path)), "path")
+    if export:
+        require("/" not in path and path.endswith((".patch", ".diff")), "output")
     table = mounts()
-    root = register(base, table)
+    chain = []
+    root = register(base, table, chain, trusted=True)
     try:
-        def owned(info):
-            require(info.st_uid == os.getuid() and not info.st_mode & 0o022, "shared-target")
-
-        owned(os.fstat(root))
-        marker = os.stat(".git", dir_fd=root, follow_symlinks=False)
-        owned(marker)
-        if stat.S_ISREG(marker.st_mode):
-            binding = worktree_binding(base, root, table)
-        else:
-            require(stat.S_ISDIR(marker.st_mode), "not-checkout")
-            git = os.open(".git", DIRECTORY, dir_fd=root)
-            try:
-                require(stat.S_ISREG(os.stat("HEAD", dir_fd=git, follow_symlinks=False).st_mode)
-                        and all(stat.S_ISDIR(os.stat(name, dir_fd=git, follow_symlinks=False).st_mode)
-                                for name in ("objects", "refs")), "not-checkout")
-                binding = identity(os.fstat(git))
-            finally:
-                os.close(git)
+        require(location(base, root, chain) == request["location"])
         roots = [(base, root)]
         ref = dict(root=0, path=path)
-        with resolve(roots, ref, table) as target:
+        with resolve(roots, ref, table, trusted=True) as target:
             target.mutable()
-            with target.opened() as fd:
-                owned(target.stat)
-                require(not target.stat.st_mode & 0o7000, "unsafe-mode")
-                size = target.stat.st_size
-                require(size <= 8 * LIMIT, "limit")
-                data = os.pread(fd, size, 0)
-                require(len(data) == size and hashlib.sha256(data).hexdigest() == request["before"])
             ref["version"] = target.metadata()["version"]
-            stamp = hashlib.sha256(repr((binding, ref["version"])).encode()).hexdigest()
-            if "expected" in request:
+            if export:
+                require(target.stat is None, "output")
+                maximum = 64 * LIMIT
+            else:
+                maximum = 8 * LIMIT
+                with target.opened() as fd:
+                    check_local_file(fd)
+                    size = target.stat.st_size
+                    require(size <= maximum, "limit")
+                    data = os.pread(fd, size, 0)
+                    require(len(data) == size and hashlib.sha256(data).hexdigest() == request["before"])
+                head = checkout_head(base, root, table)
+                stamp = hashlib.sha256(repr((chain, head, ref["version"])).encode()).hexdigest()
+                result = dict(stamp=stamp, branch=head[1], commit=head[2])
+                if "expected" not in request:
+                    print(json.dumps(result))
+                    return
                 require(stamp == request["expected"])
-                data = sys.stdin.buffer.read(8 * LIMIT + 1)
-                require(len(data) <= 8 * LIMIT, "limit")
-                replace(roots, target, dict(ref=ref, length=request["length"],
-                                            sha256=request["after"]), reviewed=data)
-            print(stamp)
+
+            def revalidate():
+                current = mounts()
+                if not export:
+                    require(checkout_head(base, root, current) == head)
+                # Repeat the physical location and full descendant walk after
+                # staging. The final rename still uses the original parent fd.
+                require(state_locations([base])[0] == request["location"])
+                with resolve(roots, ref, current, trusted=True):
+                    pass
+
+            length = request["length"]
+            require(type(length) is int and 0 <= length <= maximum, "limit")
+            data = sys.stdin.buffer.read(length + 1)
+            replace(roots, target, dict(ref=ref, length=length, sha256=request["after"]),
+                    reviewed=data, before_publish=revalidate)
+            print(json.dumps({"exported": True} if export else result))
     finally:
         os.close(root)
 
@@ -764,8 +902,9 @@ def main():
         # Run the normal ExitStack and unlink the worker socket on shutdown.
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         listener(len(sys.argv) == 3)
-    elif sys.argv[1:] == ["--local-review"]:
-        local_review()
+    elif sys.argv[1:] in (["--local-review"], ["--local-export"]):
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+        local_publication(sys.argv[1] == "--local-export")
     elif sys.argv[1:] == ["--describe-state"]:
         print(json.dumps(state_locations(json.load(sys.stdin))))
     elif DARWIN and sys.argv[1:] == ["--darwin-worktree"]:
