@@ -78,7 +78,7 @@ function serveChannel(
   id: Binding,
   signal: AbortSignal,
   onProbe: () => void,
-  files?: FileExecutor,
+  files?: ReadonlyMap<string, FileExecutor>,
 ) {
   const lifetime = new AbortController();
   const active = AbortSignal.any([signal, lifetime.signal]);
@@ -112,7 +112,11 @@ function serveChannel(
         onProbe();
       } else {
         if (!files) return reject();
-        response = await receiveFile(id, files, packet.header, packet.body, active, signal);
+        const selected = files.get(
+          z.object({ capability: z.string() }).parse(packet.header).capability,
+        );
+        if (!selected) return reject();
+        response = await receiveFile(id, selected, packet.header, packet.body, active, signal);
       }
       active.throwIfAborted();
       channel.exit(0);
@@ -132,7 +136,7 @@ export function serveSsh(
   loginPublicKey: string,
   id: Binding,
   signal: AbortSignal,
-  files?: FileExecutor,
+  files?: ReadonlyMap<string, FileExecutor>,
 ) {
   signal.throwIfAborted();
   const login = decode(loginPublicKey);

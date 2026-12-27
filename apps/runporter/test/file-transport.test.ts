@@ -7,9 +7,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import { defaultCertificate as tls } from '../../server/test/fixtures/web-certificates.ts';
 import { approvalDesk } from '../src/approvals.ts';
-import { receiveFile, sendFile, splitFrame } from '../src/file-frames.ts';
+import { frame, receiveFile, sendFile, splitFrame } from '../src/file-frames.ts';
 import { fileJournal } from '../src/file-journal.ts';
-import { FileFault, sha256 } from '../src/file-policy.ts';
+import { filePolicy, FileFault, sha256, type Operation } from '../src/file-policy.ts';
 import { DeviceRegistry } from '../src/registry.ts';
 import { connectDevice, listenTransport } from '../src/transport.ts';
 import { directory, posix, openTestFiles as openFiles } from './file-fixture.ts';
@@ -147,6 +147,164 @@ test(
       return receiveFile(id, files, header, body, signal);
     });
     assert.equal(readFileSync(join(root, path), 'utf8'), 'before');
+  },
+);
+
+test(
+  'validate window, batch, search, log and output receipts before recording success',
+  posix,
+  async (t) => {
+    const { dir, root } = directory(t);
+    const id = { deviceId: randomUUID(), connectionId: randomUUID(), generation: 1 };
+    const grant = { deviceId: id.deviceId, subject: 'fixture', workspace: 'demo' };
+    const policy = filePolicy(
+      { ...grant, minSandbox: 'workspace', maxApprovalMode: 'auto', readRoots: [] },
+      {
+        ...grant,
+        sandbox: 'workspace',
+        approvalMode: 'auto',
+        rules: [{ action: 'read', paths: ['private'], decision: 'deny' }],
+      },
+      { workspace: root },
+      1,
+      {
+        exec: false,
+        tasks: {
+          test: {
+            workspace: 'demo',
+            program: '/usr/bin/true',
+            args: [],
+            cwd: '.',
+            outputs: ['report'],
+            isolation: 'required',
+            network: 'none',
+            timeoutSeconds: 3,
+            memoryMiB: 128,
+          },
+        },
+      },
+    );
+    const ledger = fileJournal(join(dir, 'history'), policy);
+    t.after(() => ledger.close());
+    const digest = sha256('test');
+    const window = { kind: 'window', text: 'test', sha256: digest, version: digest, offset: 0 };
+    const run = { action: 'run', task: 'test', logId: randomUUID() } as const;
+    const executed = {
+      kind: 'executed',
+      logId: run.logId,
+      exitCode: 0,
+      stdout: '',
+      stderr: '',
+      writes: [],
+      changes: [],
+    };
+    const read = { action: 'read', path: 'a', offset: 0 } as const;
+    const batch = { ...read, additional: ['b'] };
+    const search = { action: 'search', path: '.', query: 'test', context: 0 } as const;
+    const cases: [Operation, object][] = [
+      [{ ...read, version: sha256('new') }, window],
+      [{ ...read, offset: 1 }, window],
+      [read, { ...window, truncated: true, nextOffset: 0 }],
+      [
+        { ...read, limit: 1 },
+        { ...window, text: 'a\nb', sha256: sha256('a\nb') },
+      ],
+      [batch, { kind: 'batch', files: [{ path: 'a', window }] }],
+      [
+        batch,
+        {
+          kind: 'batch',
+          files: [
+            { path: 'b', window },
+            { path: 'a', window },
+          ],
+        },
+      ],
+      [
+        search,
+        {
+          kind: 'search',
+          matches: [{ path: 'private', line: 1 }],
+          blocks: [{ path: 'private', start: 1, lines: ['test'] }],
+        },
+      ],
+      [
+        search,
+        {
+          kind: 'search',
+          matches: [{ path: 'a', line: 1 }],
+          blocks: [{ path: 'a', start: 1, lines: ['test', 'extra'] }],
+        },
+      ],
+      [run, { ...executed, logId: randomUUID() }],
+      [
+        run,
+        { ...executed, changes: [{ action: 'create', path: 'report', version: digest, data: '' }] },
+      ],
+      [run, { ...executed, writes: [{ path: 'report' }] }],
+      // No partial writeback if a later entry is outside the task outputs.
+      [
+        { action: 'run', task: 'test' },
+        {
+          ...executed,
+          changes: ['report', 'other'].map((path) => ({
+            action: 'create',
+            path,
+            version: digest,
+            data: '',
+          })),
+        },
+      ],
+    ];
+    for (const [operation, reply] of cases) {
+      let requestId = '';
+      let calls = 0;
+      const dispatchedTask = operation.action === 'run' && !operation.logId;
+      await assert.rejects(
+        sendFile(id, ledger, operation, undefined, async (packet) => {
+          const { header } = splitFrame(packet);
+          const request = header as { requestId: string; action: string };
+          requestId = request.requestId;
+          calls++;
+          const review = request.action === 'file-review';
+          const body = Buffer.from(
+            JSON.stringify(
+              review
+                ? {
+                    ticket: randomUUID(),
+                    ask: false,
+                    command: policy.commandPlan(run).command,
+                    programVersion: digest,
+                    executorUid: 3,
+                    target: root,
+                    version: digest,
+                    treeCount: 1,
+                    reason: 'isolated-task',
+                  }
+                : dispatchedTask
+                  ? { ...reply, logId: requestId }
+                  : reply,
+            ),
+          );
+          return frame(
+            {
+              ...id,
+              requestId,
+              capability: policy.capability,
+              action: 'file-result',
+              format: review ? 'review' : 'metadata',
+              length: body.length,
+              sha256: sha256(body),
+            },
+            body,
+          );
+        }),
+        dispatchedTask ? /unknown/ : /invalid-output/,
+      );
+      assert.equal(calls, operation.action === 'run' ? 2 : 1);
+      assert.equal(ledger.status(requestId)?.state, dispatchedTask ? 'unknown' : 'failed');
+      assert.equal(ledger.status(requestId)?.reason, dispatchedTask ? 'unknown' : 'invalid-output');
+    }
   },
 );
 
@@ -547,3 +705,126 @@ test('a failed first write does not activate remembered permission', posix, asyn
   await assert.rejects(retry, /rejected/);
   assert.equal(readFileSync(join(root, 'concurrent'), 'utf8'), 'external change');
 });
+
+test(
+  'one lease multiplexes independent workspaces and refuses incomplete slot sets',
+  posix,
+  async (t) => {
+    const { filePolicy } = await import('../src/file-policy.ts');
+    const { dir, root, other } = directory(t);
+    const registry = new DeviceRegistry(join(dir, 'device'));
+    const device = registry.enroll('slots');
+    function policy(workspace: string, path: string) {
+      const binding = { subject: workspace, deviceId: device.deviceId, workspace };
+      return filePolicy(
+        { ...binding, minSandbox: 'workspace', maxApprovalMode: 'auto', readRoots: [] },
+        {
+          ...binding,
+          sandbox: 'workspace',
+          approvalMode: 'auto',
+          rules:
+            workspace === 'b' ? [{ action: 'read', paths: ['blocked'], decision: 'deny' }] : [],
+        },
+        { workspace: path },
+        1,
+      );
+    }
+    const a = policy('a', root),
+      b = policy('b', other);
+    const journalA = fileJournal(join(dir, 'a-service'), a);
+    const journalB = fileJournal(join(dir, 'b-service'), b);
+    const filesA = await openFiles(a, join(dir, 'a-device'));
+    const filesB = await openFiles(b, join(dir, 'b-device'));
+    const service = await listenTransport(registry, tls, journalA, undefined, 0, [
+      { files: journalB },
+    ]);
+    t.after(async () => {
+      await service.close();
+      await filesA.close();
+      await filesB.close();
+      journalA.close();
+      journalB.close();
+      registry.close();
+    });
+    const config = {
+      url: service.url,
+      fingerprint: new X509Certificate(tls.cert).fingerprint256,
+      network: { mode: 'direct' as const },
+    };
+    await assert.rejects(connectDevice(config, device, {}, filesA), /Incompatible file policy/);
+    await assert.rejects(
+      connectDevice(config, device, {}, filesA, undefined, [filesA]),
+      /workspace-binding/,
+    );
+    await assert.rejects(
+      connectDevice(config, device, {}, filesB, undefined, [filesA]),
+      /execution-account-required/,
+    );
+    // The stdio test workers run under this user. Linux standalone.py also
+    // exercises a real pair of kernel-authenticated, distinct worker UIDs.
+    const separate = { ...filesB, uid: filesA.uid + 100 };
+    for (const alias of [
+      filesA.locations[0],
+      { chain: [...filesA.locations[0].chain, '8:100'], origin: null },
+      { chain: ['8:5', '8:7'], origin: '8:/project/child' },
+    ]) {
+      const left = { ...filesA, locations: [{ ...filesA.locations[0], origin: '8:/project' }] };
+      await assert.rejects(
+        connectDevice(config, device, {}, { ...separate, locations: [alias] }, undefined, [left]),
+        /overlapping-workspaces/,
+      );
+    }
+    await assert.rejects(
+      connectDevice(
+        config,
+        device,
+        {},
+        { ...separate, privateRoots: [filesA.locations[0]] },
+        undefined,
+        [filesA],
+      ),
+      /state-under-root/,
+    );
+    const link = await connectDevice(config, device, {}, separate, undefined, [filesA]);
+    for (const [name, path] of [
+      ['a', root],
+      ['b', other],
+    ]) {
+      writeFileSync(join(path, 'shared'), name + '\nnext');
+      writeFileSync(join(path, 'blocked'), name);
+    }
+    const [one, two] = await Promise.all(
+      ['a', 'b'].map((name) =>
+        service.workspace(name, { action: 'read', path: 'shared', limit: 1 }),
+      ),
+    );
+    assert.equal(one.info.kind, 'window');
+    assert.equal(two.info.kind, 'window');
+    assert.equal(one.info.text, 'a\n');
+    assert.equal(two.info.text, 'b\n');
+    assert.equal(filesB.status(one.requestId), undefined);
+    assert.equal(journalA.status(two.requestId), undefined);
+    const { info } = await service.workspace('a', {
+      action: 'read',
+      path: 'shared',
+      additional: ['blocked'],
+    });
+    assert.equal(info.kind, 'batch');
+    await assert.rejects(
+      service.workspace('b', { action: 'read', path: 'shared', additional: ['blocked'] }),
+      /explicit-deny/,
+    );
+    await assert.rejects(
+      service.workspace('missing', { action: 'list', path: '.' }),
+      /workspace-binding/,
+    );
+    const found = (
+      await service.workspace('b', { action: 'search', path: '.', query: 'next', context: 1 })
+    ).info;
+    assert.equal(found.kind, 'search');
+    assert.deepEqual(found.blocks, [{ path: 'shared', start: 1, lines: ['b', 'next'] }]);
+    registry.revoke(device.deviceId);
+    if (!link.signal.aborted) await once(link.signal, 'abort');
+    await assert.rejects(service.workspace('a', { action: 'list', path: '.' }), /unavailable/);
+  },
+);

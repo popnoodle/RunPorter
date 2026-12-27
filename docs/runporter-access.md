@@ -2,7 +2,7 @@
 
 [实施计划](runporter-plan.md) · [文件操作](runporter-files.md) · [权限决策](runporter-permissions.md) · [Linux 多账号验收](../apps/runporter/test/isolated/accounts.py)
 
-当前每个实例提供一份绑定授权的本机接口、`runporter approvals` 和可选的 [Linux](runporter-linux.md) 和 [macOS](runporter-macos.md) 命令及登记任务。服务与设备由可信启动进程装配。仅在受控工作区启用这套接口。独立安装、无界面进程和受限 MCP 见[运行说明](runporter-headless.md)。
+每个[工作区](runporter-workspaces.md)提供一份绑定授权的本机接口、`runporter approvals` 和可选的 [Linux](runporter-linux.md) 和 [macOS](runporter-macos.md) 命令及登记任务。服务与设备由可信启动进程装配。仅在受控工作区启用这套接口。独立安装、无界面进程和受限 MCP 见[运行说明](runporter-headless.md)。
 
 ## 身份与入口
 
@@ -19,7 +19,7 @@
 
 [服务入口](../apps/runporter/src/local.ts)在读取请求前用[内核凭据](../apps/runporter/src/peer-id.py)确定对端 UID。Linux 使用 `SO_PEERCRED`，macOS 使用 `getpeereid`。客户端也应使用 [connectAccount](../apps/runporter/src/peer.ts) 核验套接字所有者和服务端实际 UID。套接字的可连接权限不授予任何角色。拒绝 root、未映射的默认 UID 65534、角色重叠及身份读取失败。请求体不能指定身份、设备、会话、审批模式或审批结果。
 
-每个实例绑定一份 `subject + deviceId + workspace` 授权。调用 UID 的所有会话使用同一份基础权限。需要不同权限时使用不同 UID。同 UID 未启用按挂载命名空间区分授权的功能。运维侧应只给这类会话配置共同的最小授权，不能把审批者的终端、套接字描述符或登录环境转交给调用者。
+每个本机请求入口绑定一份 `subject + deviceId + workspace` 授权。调用 UID 的所有会话使用同一份基础权限。需要不同权限时使用不同 UID。同 UID 未启用按挂载命名空间区分授权的功能。运维侧应只给这类会话配置共同的最小授权，不能把审批者的终端、套接字描述符或登录环境转交给调用者。
 
 ## 启动文件执行器
 
@@ -42,7 +42,7 @@ const files = await openFiles(policy, deviceState, {
 const link = await connectDevice(config, enrollment, {}, files);
 ```
 
-执行器只服务一个已验证的管理连接。连接关闭时退出并删除套接字。断开隧道后如需关闭执行器，调用 `await files.close()`。重建时先启动新的执行器。拒绝同 UID、错误属主、策略不一致和执行账号不可访问的目标，连接失败时不借用管理权限。匿名管道仅用于[同账号单元测试](../apps/runporter/test/file-fixture.ts)。
+执行器只服务一个已验证的管理连接。连接关闭时退出并删除套接字。断开隧道后如需关闭执行器，调用 `await files.close()`。重建时先启动新的执行器。拒绝同 UID、错误属主、策略不一致和执行账号不可访问的目标，连接失败时不借用管理权限。macOS 另有两端显式登记的[受限同账号工作树](runporter-workspaces.md#macos-工作树和工具链)入口，使用独立管道，禁止通用命令和持久写入。
 
 ## 启动服务并审批
 
@@ -97,4 +97,5 @@ node apps/runporter/bin/runporter.ts approvals 2100 /run/runporter/project-bot/a
 - 无在线审批者或 `onAsk: "deny"` 时只拒绝需要询问的动作。硬拒绝不能被批准。Bypass 不创建审批单。普通手动写入或上传只在同一调用连接、设备代次、授权版本、执行 UID、规范路径和动作下可复用，最长 5 分钟。首笔写入及两端记录均确认成功后才会记住决定。不复用删除、移动、补丁、带版本前提的写入、受保护路径、外部目标或显式 `ask`。
 - 人工等待最长 90 秒，设备预检暂存最长 120 秒，每个执行器最多暂存 16 个请求。审批者或调用者断开、设备连接失效、授权撤销后许可失效。断网时由设备租约和暂存期限清理。服务重启后未提交的待审请求标为取消，未确认的运行记录标为未知。
 - 两端以请求 ID 对照 SQLite 记录。服务端记录调用 UID、动作、相对路径、字节数、授权版本、模式、沙箱、决策原因和时间。人工决策附审批 UID 与执行 UID。内存中的预览、文件字节、一次性凭据均不写入审计。
+- 在记录完成和确认审批前，服务端核对窗口版本与游标、批量路径顺序与数量、搜索范围与上下文、日志 ID 和整份产物清单。只读查询收到与请求不符的结果时记为 `failed`。已经派发且可能发生变更的请求若无法确认则记为 `unknown`，用请求 ID 核对，避免重复执行。产物清单校验失败时不开始回写。
 - Linux 验收在独立用户、挂载和网络命名空间内进行。测试入口要求 UID、GID 各映射 16 个连续从属 ID，首个宿主 ID 至少为 65536，网络仅有回环。用命名空间内的 UID 0 运行 `python3 -I -B -S apps/runporter/test/isolated/accounts.py /绝对路径/node`，各进程切换为不同的非零身份。勿在宿主 root 环境执行。测试源和 Node 24 需可被这些身份读取，测试目录需支持 Unix 套接字和 `openat2`。

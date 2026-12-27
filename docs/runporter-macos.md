@@ -65,7 +65,7 @@ runporter run dev-mac demo check
 ## 容量和验收
 
 - 每个执行器同时管理一个进程组。普通命令默认 15 秒、256 MiB。任务可配置 1–120 秒和 64–1024 MiB。[系统资源限制](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/setrlimit.2.html)约束 CPU 时间、进程数、文件描述符、单文件大小和核心转储。监管进程约每 15 毫秒检查组内进程数和常驻内存之和，超过 32 个进程或内存预算时终止。采样间隔内可能超过预算，共享页可能重复计数。临时卷没有本任务专属的磁盘总量配额。
-- 快照最多遍历 256 项，文件合计最多 4 MiB，单个输入文件最多 1 MiB。标准输出和标准错误分别限制在 64 KiB。最多回写 32 项，产物 Base64 与路径合计预算 384 KiB。
+- 快照默认最多遍历 256 项，文件合计 4 MiB，单个输入文件 1 MiB。[登记任务](runporter-workspaces.md#构建快照和任务日志)可单独选择输入并设置更大的受限预算。普通命令标准输出和标准错误分别限制在 64 KiB，登记任务采用滚动日志。最多回写 32 项，产物 Base64 和路径预算合计 384 KiB。另见[同 UID 工作树和离线编译](runporter-workspaces.md#macos-工作树和工具链)。
 - 在 Mac 上运行 `node --test apps/runporter/test/commands.test.ts apps/runporter/test/darwin.test.ts`。覆盖审批配置、禁止降级、文件和网络隔离、回环对照、资源超限、后台进程回收以及[故障注入](../apps/runporter/test/darwin-boundaries.py)。测试使用系统 Perl 发起网络与进程检查。
 - [跨机验收](../apps/runporter/test/isolated/darwin.ts)要求两机已有相同的测试源码、依赖和 Node 24。Mac 上使用已核验主机密钥的 SSH 别名运行下方[控制脚本](../apps/runporter/test/isolated/darwin-bridge.py)。第二个参数为 Linux 测试目录的绝对路径，第三个参数可指定 Linux Node 路径。脚本只转发临时回环端口，通过私有管道传递一次性注册信息。它不会上传源码或安装服务。
 
@@ -73,11 +73,11 @@ runporter run dev-mac demo check
 /usr/bin/python3 -I -S -B apps/runporter/test/isolated/darwin-bridge.py test-linux /srv/runporter-test
 ```
 
-上述跨机用例的调用与审批角色由测试程序模拟。下面的外部宿主用例另行接入真实调用 UID。两种测试在 Mac 侧都通过测试专用匿名管道以同一 UID 运行设备和文件执行器，使用临时目录及合成样本。生产接口仍要求内核核验独立账号。当前结果未覆盖 macOS 多账号安装或公网部署。
+上述跨机用例的调用与审批角色由测试程序模拟。下面的外部宿主用例另行接入真实调用 UID。第一种测试在 Mac 侧使用同 UID 测试管道，外部宿主测试使用临时 Git 链接工作树及显式启用的同 UID 入口。默认生产入口仍要求内核核验独立账号。当前结果未覆盖 macOS 多账号安装或公网部署。
 
 ## 从 Linux 宿主操作 Mac
 
-[Mac 测试设备](../apps/runporter/test/isolated/darwin-host.ts)只登记临时目录 `demo` 和固定任务 `check`，禁用普通命令及结构化写入。每轮在 Mac 上生成一份新的 `proof.txt`。设备在本地确定授权与命令参数，经 SSH 私有管道与 [Linux 测试服务](../apps/runporter/test/isolated/darwin-service.py)交换配置和一次性登记信息。服务仅监听回环。Mac 通过临时 SSH 本地转发建立 WSS，校验证书指纹。
+[Mac 测试设备](../apps/runporter/test/isolated/darwin-host.ts)只登记临时目录 `demo` 和固定任务 `check`，禁用普通命令及结构化写入。每轮在 Mac 上创建临时仓库和 Git 链接工作树，生成 `proof.txt` 和合成的 `main.c`。需安装 Xcode 或 Command Line Tools。固定任务在断网副本内编译 C 源码并检查目标文件，再输出系统名、断网结果和样本。目标文件随副本清理。设备在本地确定授权与命令参数，经 SSH 私有管道与 [Linux 测试服务](../apps/runporter/test/isolated/darwin-service.py)交换配置和一次性登记信息。服务仅监听回环。Mac 通过临时 SSH 本地转发建立 WSS，校验证书指纹。
 
 ### 准备测试服务
 

@@ -23,6 +23,27 @@ def require(condition, code="missing-isolation"):
         raise Refusal(code)
 
 
+class Capture:
+    """Rotate the two task streams independently. Never write raw logs to disk."""
+    def __init__(self, job, pipes):
+        self.task = job["outputs"] is not None
+        self.streams = [fd for fd, _ in pipes[:2]]
+        self.totals = {fd: 0 for fd in self.streams}
+        self.truncated = False
+
+    def append(self, buffers, fd, data):
+        dest = buffers[fd]
+        dest.extend(data)
+        if not self.task or fd not in self.streams:
+            require(len(dest) <= MAX_STREAM, "output-limit")
+            return
+        self.totals[fd] += len(data)
+        require(self.totals[fd] <= 32 << 20, "output-limit")
+        if len(dest) > 256 << 10:
+            del dest[:len(dest) - (256 << 10)]
+            self.truncated = True
+
+
 def input_bytes(job):
     require(1 <= job["timeoutSeconds"] <= 120 and 64 <= job["memoryMiB"] <= 1024)
     raw = base64.b64decode(job["input"], validate=True)
@@ -49,6 +70,7 @@ def collect(job, root):
     old = {x["path"]: x["data"] for x in job["files"]}
     selected = job["outputs"]
     changes = []
+    max_entries = 12288 if job.get("snapshot") else 512
     total = count = 0
 
     def change(path, data):
@@ -64,14 +86,17 @@ def collect(job, root):
         with os.scandir(folder) as entries:
             names = []
             for entry in entries:
-                require(len(names) + count < 512, "output-limit")
+                require(len(names) + count < max_entries, "output-limit")
                 names.append(entry)
         for entry in sorted(names, key=lambda e: e.name):
             count += 1
-            require(count <= 512, "output-limit")
+            require(count <= max_entries, "output-limit")
             path = prefix + entry.name
             if sys.platform == "darwin":
                 path = unicodedata.normalize("NFC", path)
+            if selected is not None and not any(item == path or item.startswith(path + "/")
+                                                for item in selected):
+                continue
             require(len(path.split("/")) <= 64 and not any(ord(ch) < 32 or ch in "\\:*"
                     for ch in path), "unsafe-output")
             info = entry.stat(follow_symlinks=False)
@@ -169,7 +194,7 @@ class Jobs:
         self.current = None
         os.close(writer)
         try:
-            value = json.loads(os.pread(result, 1024 * 1024, 0))
+            value = json.loads(os.pread(result, 2 * 1024 * 1024, 0))
             if "error" in value:
                 raise Refusal(value["error"])
             return value["ok"]

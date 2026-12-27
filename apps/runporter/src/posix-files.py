@@ -126,12 +126,14 @@ def components(path):
     return parts
 
 
-def register(path, table):
+def register(path, table, chain=None):
     require(path.startswith("/") and path != "/", "root")
     check_mount(table, "/", True)
     fd = os.open("/", DIRECTORY)
     prefix = ""
     try:
+        if chain is not None:
+            chain.append(identity(os.fstat(fd)))
         for part in components(path[1:]):
             prefix += "/" + part
             check_mount(table, prefix, True)
@@ -139,10 +141,70 @@ def register(path, table):
             os.close(fd)
             fd = child
             check_spelling(fd, prefix)
+            if chain is not None:
+                chain.append(identity(os.fstat(fd)))
         return fd
     except BaseException:
         os.close(fd)
         raise
+
+
+def mount_origin(path, fd):
+    # A bind of a subtree hides the source ancestors from an fd walk. Recover
+    # the filesystem-relative path from the *opened* mount, not the longest
+    # textual mountpoint. Only the local broker receives these coordinates.
+    with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
+        ids = [line.split()[1] for line in info if line.startswith("mnt_id:")]
+    require(len(ids) == 1, "mount-table")
+    dev = os.fstat(fd).st_dev
+    with open("/proc/self/mountinfo", encoding="utf8") as info:
+        for line in info:
+            fields = line.split()
+            if fields[0] != ids[0]:
+                continue
+            require(fields[2] == f"{os.major(dev)}:{os.minor(dev)}", "mount-table")
+            origin, mount = [re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), value)
+                             for value in fields[3:5]]
+            require(mount.startswith("/") and origin.startswith("/") and
+                    (path == mount or path.startswith(mount.rstrip("/") + "/")), "mount-table")
+            relative = os.path.join(origin, path[len(mount):].lstrip("/"))
+            return str(dev) + ":" + relative.rstrip("/")
+    raise Refused("mount-table")
+
+
+def location(path, fd, chain):
+    return {"chain": [f"{dev}:{ino}" for dev, ino in chain],
+            "origin": None if DARWIN else mount_origin(path, fd)}
+
+
+def state_locations(paths):
+    # Inspect the broker's private directories as the broker. Never forward
+    # state paths to a less privileged worker or create a DB before checking.
+    table = mounts()
+    result = []
+    for path in paths:
+        chain = []
+        try:
+            fd = register(path, table, chain)
+        except FileNotFoundError:
+            # The journal directory is created only after this check.
+            parent, name = os.path.split(path)
+            chain = []
+            fd = register(parent, table, chain)
+            try:
+                entry = location(parent, fd, chain)
+                entry["chain"].append("missing")
+                if entry["origin"] is not None:
+                    entry["origin"] += "/" + name
+            finally:
+                os.close(fd)
+        else:
+            try:
+                entry = location(path, fd, chain)
+            finally:
+                os.close(fd)
+        result.append(entry)
+    return result
 
 
 class Target:
@@ -321,15 +383,25 @@ def execute(roots, req):
                 target.mutable()
             return target.metadata()
         require("version" in req["ref"], "missing-version")
+        if op == "chunk":
+            offset = req["offset"]
+            require(type(offset) is int and 0 <= offset <= 32 * LIMIT, "limit")
+            with target.opened() as fd:
+                data = os.pread(fd, 65536, offset)
+                require(len(data) == min(65536, max(0, target.stat.st_size - offset)))
+            check_again(roots, req["ref"])
+            return base64.b64encode(data).decode()
         if op == "read":
             data = read_file(target)
             check_again(roots, req["ref"])
             return data
         if op == "list":
             names = []
+            bound = req.get("maxEntries", 1024)
+            require(type(bound) is int and 1 <= bound <= 8192, "limit")
             with target.opened(True) as fd, os.scandir(fd) as entries:
                 for entry in entries:
-                    require(len(names) < 1024, "limit")
+                    require(len(names) < max(1024, bound), "limit")
                     names.append(name_key(entry.name))
             require(len(set(names)) == len(names), "alias")
             check_again(roots, req["ref"])
@@ -395,6 +467,60 @@ def command(roots, req, jobs):
         return {"version": version, "token": jobs.start(job, program, cwd)}
 
 
+def worktree_binding(base, root, table):
+    # Never invoke Git or evaluate repository configuration as the owner.
+    # Inspect only the small, owner-controlled linkage files via local dirfds.
+    def owned(info):
+        require(info.st_uid == os.getuid() and not info.st_mode & 0o022, "unsafe-worktree")
+
+    def line(parent, name):
+        before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        require(stat.S_ISREG(before.st_mode), "unsafe-worktree")
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            owned(info)
+            require(identity(info) == identity(before) and stat.S_ISREG(info.st_mode) and
+                    info.st_nlink == 1 and 0 < info.st_size <= 4096,
+                    "unsafe-worktree")
+            data = os.read(fd, 4097)
+            require(len(data) == info.st_size, "unsafe-worktree")
+            text = data.decode("utf8").removesuffix("\n")
+            require(text and not re.search(r"[\x00-\x1f]", text), "unsafe-worktree")
+            return name_key(text)
+        finally:
+            os.close(fd)
+
+    try:
+        owned(os.fstat(root))
+        marker = line(root, ".git")
+        require(marker.startswith("gitdir: /"), "unsafe-worktree")
+        target = marker[len("gitdir: "):]
+        worktrees = os.path.dirname(target)
+        common = os.path.dirname(worktrees)
+        require(os.path.basename(worktrees) == "worktrees" and os.path.basename(target),
+                "unsafe-worktree")
+        with ExitStack() as stack:
+            ids = []
+            for path in (common, worktrees, target):
+                fd = register(path, table)
+                stack.callback(os.close, fd)
+                info = os.fstat(fd)
+                owned(info)
+                ids.append(identity(info))
+                if path == common:
+                    line(fd, "HEAD")
+                    for name in ("objects", "refs"):
+                        entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                        require(stat.S_ISDIR(entry.st_mode), "unsafe-worktree")
+            require(line(fd, "gitdir") == base + "/.git" and
+                    line(fd, "commondir") in ("../..", common), "unsafe-worktree")
+            line(fd, "HEAD")
+            return (target, *ids)
+    except (OSError, UnicodeError, ValueError, Refused):
+        raise Refused("unsafe-worktree") from None
+
+
 def serve(source, output, expected=None, mode=None):
     def reply(result):
         data = json.dumps(result, ensure_ascii=True, separators=(",", ":"))
@@ -403,13 +529,20 @@ def serve(source, output, expected=None, mode=None):
 
     with ExitStack() as stack:
         roots = []
+        locations = []
         table = mounts()
         requested = json.loads(source.readline(65536))
         require(expected is None or expected == requested, "root-binding")
         for path in requested:
-            fd = register(path, table)
+            chain = []
+            fd = register(path, table, chain)
             stack.callback(os.close, fd)
             roots.append((path, fd))
+            locations.append(location(path, fd, chain))
+        if mode == "worktree":
+            require(DARWIN and len(roots) == 1, "unsafe-worktree")
+            base, fd = roots[0]
+            binding = worktree_binding(base, fd, table)
         jobs = None
         refusal = Refused
         if mode:
@@ -417,13 +550,22 @@ def serve(source, output, expected=None, mode=None):
             jobs = module["Jobs"](mode)
             refusal = module["Refusal"]
             stack.callback(jobs.close)
-        reply({"ok": os.getuid()})
+        reply({"ok": {"uid": os.getuid(), "locations": locations}})
         while True:
-            line = source.readline((10 if jobs else 2) * LIMIT)
+            line = source.readline((49 if jobs else 2) * LIMIT)
             if not line or not line.endswith(b"\n"):
                 return
             try:
                 req = json.loads(line)
+                if mode == "worktree":
+                    require(req["op"] in ("inspect", "read", "list", "chunk", "launch", "poll"),
+                            "read-only")
+                    # Always allow poll/cancel to reap an already running job.
+                    if req["op"] != "poll":
+                        require(worktree_binding(base, fd, mounts()) == binding, "unsafe-worktree")
+                    if req["op"] == "launch":
+                        require(req["job"]["outputs"] == [] and req["job"]["isolated"],
+                                "unsafe-worktree")
                 if req["op"] in ("launch", "poll"):
                     reply({"ok": command(roots, req, jobs)})
                 else:
@@ -502,6 +644,12 @@ def main():
         # Run the normal ExitStack and unlink the worker socket on shutdown.
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         listener(len(sys.argv) == 3)
+    elif sys.argv[1:] == ["--describe-state"]:
+        print(json.dumps(state_locations(json.load(sys.stdin))))
+    elif DARWIN and sys.argv[1:] == ["--darwin-worktree"]:
+        # A local pipe owned by the broker. Worker checks the registered
+        # descriptor too, before any command can be staged.
+        serve(sys.stdin.buffer, sys.stdout.buffer, mode="worktree")
     elif not sys.argv[1:]:
         serve(sys.stdin.buffer, sys.stdout.buffer)
     else:

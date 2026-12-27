@@ -10,10 +10,13 @@ import type { DeviceRegistry, Lease } from './registry.ts';
 import { connectSsh, ephemeralKey, publicKey, serveSsh } from './ssh.ts';
 import { binding, capability, checkBinding as check, type Binding } from './file-frames.ts';
 import type { FileJournal } from './file-journal.ts';
-import { listenLocal, type LocalAccess } from './local.ts';
+import { access as accessSchema, checkLocalRoles, listenLocal, type LocalAccess } from './local.ts';
+import { checkWorkerUids } from './peer.ts';
+import { overlaps } from './posix-store.ts';
 import type { Caller } from './approvals.ts';
 import {
   requireFile,
+  slotBinding,
   type Operation,
   type FileRequest,
   type CommandRequest,
@@ -108,9 +111,29 @@ export async function listenTransport(
   files?: FileJournal,
   access?: LocalAccess,
   port = 0,
+  additional: { files: FileJournal; access?: LocalAccess }[] = [],
 ) {
-  if (access && (!files || files.policy.identity.subject !== access.subject))
+  const slots = files
+    ? [{ files, access }, ...additional].map((slot) => ({
+        files: slot.files,
+        access: slot.access && accessSchema.parse(slot.access),
+      }))
+    : [];
+  if (
+    (!files && (access || additional.length)) ||
+    slots.some(
+      (slot) =>
+        !!slot.access !== !!access ||
+        (slot.access && slot.files.policy.identity.subject !== slot.access.subject),
+    )
+  )
     throw new Error('Local grant mismatch');
+  const binding = slotBinding(slots.map((slot) => slot.files.policy));
+  if (access)
+    checkLocalRoles(
+      slots.map(({ access }) => access!),
+      true,
+    );
   const links = new Map<string, Link>();
 
   function session(peer: Peer) {
@@ -161,8 +184,7 @@ export async function listenTransport(
       if (!request.success) return refuse('Expected runporter/1');
       const { token, deviceId } = request.data;
       const identity = registry.authenticate(token);
-      const capability =
-        files?.policy.identity.deviceId === deviceId ? files.policy.capability : undefined;
+      const capability = files?.policy.identity.deviceId === deviceId ? binding : undefined;
       if (identity?.deviceId === deviceId && request.data.files !== capability)
         return refuse('Incompatible file policy');
       const lease = identity && registry.claim(identity, deviceId);
@@ -195,18 +217,26 @@ export async function listenTransport(
     };
   }
   const gateway = await listenGateway({ session, tls, port });
-  let local: Awaited<ReturnType<typeof listenLocal>> | undefined;
-  async function fileStatus(deviceId: string, requestId: string) {
-    if (!files || files.policy.identity.deviceId !== deviceId) throw new Error('Files unavailable');
+  const locals: Awaited<ReturnType<typeof listenLocal>>[] = [];
+  async function fileStatus(deviceId: string, requestId: string, journal = files) {
+    if (!journal || journal.policy.identity.deviceId !== deviceId)
+      throw new Error('Files unavailable');
     const link = links.get(deviceId);
-    if (!link?.ssh || link.phase !== 'verified') return files.status(requestId);
-    return link.ssh.reconcile(files, requestId);
+    if (!link?.ssh || link.phase !== 'verified') return journal.status(requestId);
+    return link.ssh.reconcile(journal, requestId);
   }
-  async function file(deviceId: string, operation: Operation, bytes?: Uint8Array, caller?: Caller) {
+  async function file(
+    deviceId: string,
+    operation: Operation,
+    bytes?: Uint8Array,
+    caller?: Caller,
+    journal = files,
+  ) {
     const link = links.get(deviceId);
     if (!link?.ssh || link.phase !== 'verified') throw new Error('Device unavailable');
-    if (!files || files.policy.identity.deviceId !== deviceId) throw new Error('Files unavailable');
-    return link.ssh.file(files, operation, bytes, caller);
+    if (!journal || journal.policy.identity.deviceId !== deviceId)
+      throw new Error('Files unavailable');
+    return link.ssh.file(journal, operation, bytes, caller);
   }
   const service = {
     url: gateway.url,
@@ -224,7 +254,13 @@ export async function listenTransport(
         throw error;
       }
     },
-    async fileStatus(...args: Parameters<typeof fileStatus>) {
+    async workspace(workspace: string, operation: Operation, bytes?: Uint8Array, caller?: Caller) {
+      requireFile(!access, 'local-entry-required');
+      const slot = slots.find((s) => s.files.policy.identity.workspace === workspace);
+      requireFile(slot, 'workspace-binding');
+      return file(slot.files.policy.identity.deviceId, operation, bytes, caller, slot.files);
+    },
+    async fileStatus(...args: [string, string]) {
       requireFile(!access, 'local-entry-required');
       return fileStatus(...args);
     },
@@ -243,27 +279,30 @@ export async function listenTransport(
     },
     async close() {
       for (const link of links.values()) link.lease.release();
-      await local?.close();
+      await Promise.all(locals.map((local) => local.close()));
       await gateway.close();
     },
   };
-  if (access && files) {
+  for (const { files, access } of slots) {
+    if (!access) continue;
     const { deviceId } = files.policy.identity;
     try {
-      local = await listenLocal(access, {
-        binding: () => ({
-          deviceId,
-          workspace: files.policy.identity.workspace,
-          alias: registry.lookup(deviceId)?.alias,
-          phase: links.get(deviceId)?.phase ?? 'offline',
-          revision: files.policy.identity.revision,
-          generation: links.get(deviceId)?.lease.generation,
+      locals.push(
+        await listenLocal(access, {
+          binding: () => ({
+            deviceId,
+            workspace: files.policy.identity.workspace,
+            alias: registry.lookup(deviceId)?.alias,
+            phase: links.get(deviceId)?.phase ?? 'offline',
+            revision: files.policy.identity.revision,
+            generation: links.get(deviceId)?.lease.generation,
+          }),
+          file: (operation, data, caller) => file(deviceId, operation, data, caller, files),
+          status: (id) => fileStatus(deviceId, id, files),
+          device: () => service.status(deviceId),
+          revoke: () => registry.revoke(deviceId),
         }),
-        file: (operation, data, caller) => file(deviceId, operation, data, caller),
-        status: (id) => fileStatus(deviceId, id),
-        device: () => service.status(deviceId),
-        revoke: () => registry.revoke(deviceId),
-      });
+      );
     } catch (error) {
       await service.close();
       throw error;
@@ -301,8 +340,29 @@ export async function connectDevice(
   env = process.env,
   files?: FileExecutor,
   stop?: AbortSignal,
+  additional: FileExecutor[] = [],
 ) {
-  if (files && files.policy.identity.deviceId !== enrollment.deviceId)
+  const slots = files ? [files, ...additional] : [];
+  const binding = slotBinding(slots.map((slot) => slot.policy));
+  checkWorkerUids(slots.map((slot) => slot.uid));
+  // Compare the actual pinned roots before even dialing. Each worker may
+  // have a disjoint view of the host and cannot check the other slots alone.
+  for (const slot of slots) {
+    for (const other of slots) {
+      if (slot === other) continue;
+      for (const root of slot.locations) {
+        requireFile(!overlaps(root, other.locations[0]), 'overlapping-workspaces');
+        requireFile(!other.privateRoots.some((s) => overlaps(root, s)), 'state-under-root');
+      }
+    }
+  }
+  const executors = files
+    ? new Map(slots.map((slot) => [slot.policy.capability, slot]))
+    : undefined;
+  if (
+    (!files && additional.length) ||
+    (files && files.policy.identity.deviceId !== enrollment.deviceId)
+  )
     throw new Error('Unexpected file binding');
   const dial = serviceDialer(config, env);
   const lifetime = new AbortController();
@@ -347,11 +407,11 @@ export async function connectDevice(
       protocol,
       deviceId: enrollment.deviceId,
       token: enrollment.token,
-      files: files?.policy.capability,
+      files: binding,
     });
     const accepted = await receive(offer);
     if (accepted.deviceId !== enrollment.deviceId) throw new Error('Unexpected device');
-    if (accepted.files !== files?.policy.capability) throw new Error('Incompatible file policy');
+    if (accepted.files !== binding) throw new Error('Incompatible file policy');
     const id = reference(accepted);
     const key = ephemeralKey(signal);
     send(control, { type: 'host', ...id, hostPublicKey: key.public });
@@ -375,12 +435,19 @@ export async function connectDevice(
       stream.once('end', close);
       try {
         stream.respond({ ':status': 200 });
-        serveSsh(stream, key, accepted.loginPublicKey, id, signal, files);
+        serveSsh(stream, key, accepted.loginPublicKey, id, signal, executors);
       } catch {
         close();
       }
     });
     await receive(ready, id);
+    signal.addEventListener(
+      'abort',
+      () => {
+        for (const slot of slots) slot.clearLogs();
+      },
+      { once: true },
+    );
     signal.throwIfAborted();
     if (!attached) throw new Error('Missing SSH transport');
     control.on('message', close);

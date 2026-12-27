@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -295,5 +295,208 @@ test(
     await waitForChild(direct, path, new AbortController(), false);
     await direct.run(shell('rm pids'));
     await waitForChild(direct, path, new AbortController(), true);
+  },
+);
+
+test(
+  'registered task rotates logs, filters before tail and never executes during log lookup',
+  mac,
+  async (t) => {
+    const { open } = setup(t, {
+      verbose: task(
+        "yes '编译 progress' | head -n 30000; echo 'ERROR 1'; echo after; echo ERROR-2; echo last; echo marker >&2; echo made > report",
+        15,
+      ),
+    });
+    const files = await open();
+    const { info } = await files.run({ action: 'run', task: 'verbose', tail: 1 });
+    assert.equal(info.kind, 'executed');
+    assert.equal(info.truncated, true);
+    assert.equal(Buffer.from(info.stdout, 'base64').toString(), 'last\n');
+    assert(info.logId);
+    const lookup = {
+      action: 'run' as const,
+      task: 'verbose',
+      logId: info.logId,
+      tail: 1,
+      filter: 'ERROR',
+    };
+    const view = output(await files.run(lookup));
+    assert.equal(view.out, 'ERROR-2\n');
+    assert.deepEqual(view.changes, []);
+    await assert.rejects(files.run({ ...lookup, logId: randomUUID() }), /log-unavailable/);
+    await assert.rejects(
+      files.run(lookup, undefined, { requestId: randomUUID(), generation: 1 }),
+      /log-unavailable/,
+    );
+  },
+);
+
+test(
+  'registered Xcode task compiles a private large input snapshot with the macOS SDK',
+  {
+    skip:
+      mac.skip ||
+      !existsSync(
+        '/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang',
+      ),
+  },
+  async (t) => {
+    const { open, root } = setup(t, {
+      build: {
+        ...task(
+          'set -e; test ! -e src/cache; test ! -e omitted; "$CC" -fintegrated-cc1 -isysroot "$SDKROOT" -c src/main.c -o main.o; test -s main.o; "$LD" -arch "$(uname -m)" -platform_version macos 13.0 13.0 -syslibroot "$SDKROOT" main.o -lSystem -o sample; test -s sample; echo compiled > report',
+          20,
+        ),
+        memoryMiB: 512,
+        toolchain: 'xcode',
+        snapshot: { inputs: ['src'], exclude: ['src/cache'], maxEntries: 512, maxMiB: 8 },
+      },
+    });
+    mkdirSync(join(root, 'src'));
+    writeFileSync(
+      join(root, 'src/main.c'),
+      '#include <stdio.h>\nint main(void) { puts("hello"); return 0; }\n',
+    );
+    writeFileSync(join(root, 'src/cache'), Buffer.alloc(10 * 1024 * 1024));
+    writeFileSync(join(root, 'src/data'), Buffer.alloc(5 * 1024 * 1024));
+    writeFileSync(join(root, 'omitted'), 'omit');
+    for (let i = 0; i < 300; i++) writeFileSync(join(root, 'src', String(i)), 'x');
+    const files = await open();
+    const build = output(await files.run({ action: 'run', task: 'build' }));
+    assert.equal(Buffer.from(build.changes[0].data!, 'base64').toString(), 'compiled\n');
+    assert(!existsSync(join(root, 'main.o')));
+  },
+);
+
+test(
+  'opt-in worktree is a read-only linked checkout with no general execution, credentials or writeback',
+  mac,
+  async (t) => {
+    const { root, other, dir } = directory(t);
+    const git = (...args: string[]) =>
+      execFileSync('/usr/bin/git', args, {
+        cwd: root,
+        env: { PATH: '/usr/bin:/bin', HOME: dir, GIT_CONFIG_NOSYSTEM: '1' },
+        stdio: 'ignore',
+      });
+    git('init', '-q');
+    writeFileSync(join(root, 'source'), 'original');
+    git('add', 'source');
+    git(
+      '-c',
+      'user.name=test',
+      '-c',
+      'user.email=test@example.invalid',
+      'commit',
+      '-qm',
+      'fixture',
+    );
+    const copy = join(other, 'copy');
+    git('worktree', 'add', '--detach', copy);
+    const spec = {
+      ...task(
+        'test ! -e .git && test -z "$SSH_AUTH_SOCK" && echo temporary > source && cat source',
+      ),
+      outputs: [],
+    };
+    function policy(workspace: string, change: object = {}) {
+      return filePolicy(
+        { ...binding, maxApprovalMode: 'auto', minSandbox: 'workspace', readRoots: [] },
+        { ...binding, approvalMode: 'auto', sandbox: 'workspace' },
+        { workspace },
+        1,
+        {
+          platform: 'darwin',
+          darwinWorktree: true,
+          exec: false,
+          tasks: { build: spec },
+          ...change,
+        },
+      );
+    }
+    assert.throws(() => policy(copy, { exec: true }), /unsafe-worktree/);
+    const account = { mode: 'darwin-worktree' as const };
+    await assert.rejects(openFiles(policy(root), join(dir, 'wrong'), account));
+    const files = await openFiles(policy(copy), join(dir, 'ledger'), account);
+    t.after(() => files.close());
+    await assert.rejects(files.run({ action: 'read', path: '.git' }), /explicit-deny/);
+    await assert.rejects(
+      files.run({ action: 'create', path: 'bad' }, Buffer.from('test')),
+      /read-only/,
+    );
+    await assert.rejects(files.run(shell('ls')), /commands-disabled/);
+    assert.equal(output(await files.run({ action: 'run', task: 'build' })).out, 'temporary\n');
+    assert.equal(readFileSync(join(copy, 'source'), 'utf8'), 'original');
+    assert.equal(readFileSync(join(root, 'source'), 'utf8'), 'original');
+    const gitdir = readFileSync(join(copy, '.git'), 'utf8').trim().slice('gitdir: '.length);
+    const backlink = join(gitdir, 'gitdir');
+    const original = readFileSync(backlink);
+    writeFileSync(backlink, join(other, '.git') + '\n');
+    await assert.rejects(files.run({ action: 'read', path: 'source' }), /unsafe-worktree/);
+    writeFileSync(backlink, original);
+    const common = join(gitdir, 'commondir');
+    const commonData = readFileSync(common);
+    writeFileSync(common, '../wrong\n');
+    await assert.rejects(files.run({ action: 'run', task: 'build' }), /unsafe-worktree/);
+    writeFileSync(common, commonData);
+    assert.equal((await files.run({ action: 'read', path: 'source' })).data.toString(), 'original');
+    const objects = join(root, '.git', 'objects');
+    renameSync(objects, join(root, '.git', 'moved-objects'));
+    await assert.rejects(files.run({ action: 'read', path: 'source' }), /unsafe-worktree/);
+    renameSync(join(root, '.git', 'moved-objects'), objects);
+    renameSync(root, join(dir, 'moved'));
+    await assert.rejects(files.run({ action: 'read', path: 'source' }), /unsafe-worktree/);
+    await assert.rejects(openFiles(policy(copy), join(dir, 'stale'), account));
+    assert(!existsSync(join(dir, 'stale')));
+  },
+);
+
+test(
+  'Command Line Tools compile C offline without Xcode or the caller PATH',
+  { skip: mac.skip || !existsSync('/Library/Developer/CommandLineTools/usr/bin/clang') },
+  async (t) => {
+    const { open, root } = setup(t, {
+      build: {
+        ...task(
+          'set -e; test -z "$SSH_AUTH_SOCK"; "$CC" -fintegrated-cc1 -isysroot "$SDKROOT" -c main.c -o main.o; test -s main.o; echo ok',
+          20,
+        ),
+        memoryMiB: 512,
+        toolchain: 'command-line-tools',
+      },
+    });
+    writeFileSync(
+      join(root, 'main.c'),
+      '#include <stdio.h>\nint main(void) { puts("hello"); return 0; }\n',
+    );
+    assert.equal(output(await (await open()).run({ action: 'run', task: 'build' })).out, 'ok\n');
+  },
+);
+
+test(
+  'pending builds share a bounded snapshot budget and release it on disconnect or denial',
+  mac,
+  async (t) => {
+    const { open } = setup(t, { build: { ...task('echo ok'), snapshot: { maxMiB: 32 } } });
+    const files = await open();
+    const lease = new AbortController();
+    const id = {
+      generation: 11,
+      connectionId: randomUUID(),
+      requestId: randomUUID(),
+      signal: lease.signal,
+    };
+    const run = { action: 'run' as const, task: 'build' };
+    const first = await files.stage(run, undefined, id);
+    await files.stage(run, undefined, { ...id, requestId: randomUUID() });
+    await assert.rejects(files.run(run), /busy/);
+    await assert.rejects(
+      files.decide(id, id.requestId, first.ticket, { choice: 'deny' }),
+      /rejected/,
+    );
+    assert.equal(output(await files.run(run)).out, 'ok\n');
+    lease.abort();
+    assert.equal(output(await files.run(run)).out, 'ok\n');
   },
 );

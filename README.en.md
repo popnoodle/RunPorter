@@ -9,7 +9,7 @@ RunPorter is a headless remote execution service. For example, Codex on a Linux 
 Terminals and CI can use the CLI without a model account. When you connect Codex, it manages its own login, conversations and tool confirmations.
 
 > [!IMPORTANT]
-> This build is for controlled testing. Each service instance binds one caller identity, one device and one workspace. The service listens on loopback. Set up trusted forwarding for cross-machine use and verify access with synthetic data in a temporary directory first.
+> This build is for controlled testing. Each service instance binds one device and up to 16 independently authorized workspaces. Use [profiles](docs/runporter-workspaces.md) to switch projects. The service listens on loopback. Set up trusted forwarding for cross-machine use and verify access with synthetic data in a temporary directory first.
 
 ## How it works
 
@@ -26,9 +26,9 @@ Target device   Device manager ── separate execution account ── workspac
 
 | Interface | Operations |
 | --- | --- |
-| File CLI | List, inspect, search, read, download, create, write, upload, patch a single file, move and delete. Files are limited to 1 MiB each. |
-| Command CLI | Use `run` for registered tasks. When ordinary commands are explicitly enabled, use `exec` with a program and arguments. |
-| MCP | Discover the device, list entries, inspect metadata, search and read UTF-8 text up to 64 KiB per read. Optionally expose one named task. |
+| File CLI | List, inspect, search, read, download, create, write, upload, patch a single file, move and delete. Whole-file transfers are limited to 1 MiB. Larger text files support line windows and batch reads. |
+| Command CLI | Use `run` for registered tasks and `task-log` to filter or tail their logs. When ordinary commands are explicitly enabled, use `exec` with a program and arguments. |
+| MCP | Discover the device, list entries, inspect metadata, search with context and read UTF-8 windows or batches. Responses are capped at 64 KiB. Optionally expose one task and its logs. |
 | Approvals and administration | Separate accounts handle one-time approvals, limited session grants, denials and revocations. Check a request ID after a disconnect. Reconnecting never replays dispatched operations. |
 
 ## Quick start
@@ -75,7 +75,7 @@ For Codex, configure the [stdio MCP adapter](docs/runporter-headless.md#宿主�
 | Environment | Coverage |
 | --- | --- |
 | [Linux x86_64](docs/runporter-linux.md) | Standalone installation, separate accounts, files, isolated tasks, approvals, reconnection, permission reduction and revocation. |
-| [macOS arm64](docs/runporter-macos.md) | Working copies, process cleanup and offline tasks. The test device and worker shared a UID. A production deployment with separate accounts still needs testing. |
+| [macOS arm64](docs/runporter-macos.md) | Isolated snapshots, opt-in same-UID Git worktrees, offline Clang compilation and linking, and process cleanup. A production deployment with separate accounts still needs testing. |
 | [Codex from Linux to macOS](docs/runporter-headless.md#google-cloud-到本机-mac) | Codex read a synthetic sample on the Mac and ran one offline task after a one-time approval. The server denied a protected path. Both journals agreed on the dispatched requests. |
 
 The Windows execution backend, file writes from a live Codex session and public deployment remain unverified. See the [implementation plan](docs/runporter-plan.md), [file interface](docs/runporter-files.md) and [permission matrix](docs/runporter-permissions.md).

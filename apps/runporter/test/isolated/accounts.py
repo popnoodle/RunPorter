@@ -80,6 +80,43 @@ def executor_test():
             stop(broker)
 
 
+def mounts_test():
+    # Only this disposable mount namespace may contain these test aliases.
+    assert [n for _, n in socket.if_nameindex()] == ["lo"]
+    for case in ("equal", "subdir", "read-root", "state"):
+        with fixture() as root:
+            work, alias = root / "workspace", root / "mount alias"
+            child = (root / "device" if case == "state" else work) / "nested"
+            work.chmod(0o755)
+            for d in (child, alias, root / "other", root / "worker7"):
+                d.mkdir()
+                d.chmod(0o755)
+            os.chown(root / "worker7", 7, 7)
+            source = work if case == "equal" else child
+            sp.run(["/usr/bin/mount", "--no-mtab", "--bind", source, alias], check=True)
+            try:
+                assert os.path.samefile(source, alias)
+                roots = [str(alias)]
+                if case == "read-root":
+                    roots.insert(0, str(root / "other"))
+                second = launch(7, "/usr/bin/python3", "-I", "-S", "-B", "-X", "utf8",
+                                HERE.parent.parent / "src/posix-files.py", "--listen")
+                try:
+                    send(second, dict(socket=str(root / "worker7/worker.sock"), brokerUid=2, roots=roots))
+                    assert second.stdout.readline() == "ready\n"
+                    broker = launch(2, NODE, HERE / "mounts.ts", root, case)
+                    try:
+                        assert broker.wait(timeout=15) == 0, case
+                    finally:
+                        stop(broker)
+                    assert second.wait(timeout=5) == 0
+                finally:
+                    stop(second)
+            finally:
+                sp.run(["/usr/bin/umount", "--no-mtab", alias], check=True)
+    print("PASS bind aliases of workspace, subtree, read root and private state refused before dialing", flush=True)
+
+
 def client(path):
     # Each child makes its own connection after dropping all other identities.
     # Its only inherited channels are the fixture's control pipes.
@@ -338,6 +375,7 @@ if __name__ == "__main__":
         client(sys.argv[2])
     else:
         executor_test()
+        mounts_test()
         for mode in ("workspace", "off", "bypass"):
             with fixture("workspace" if mode == "bypass" else mode) as root:
                 broker = launch(2, NODE, HERE / "modes.ts", root, mode)

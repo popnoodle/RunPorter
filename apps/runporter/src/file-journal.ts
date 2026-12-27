@@ -115,7 +115,7 @@ export function fileJournal(directory: string, policy: FilePolicy) {
             identity.workspace,
             identity.revision,
             generation,
-            plan.request.action,
+            plan.request.action === 'run' && plan.request.logId ? 'task-log' : plan.request.action,
             plan.source.path,
             plan.destination?.path ?? null,
             bytes,
@@ -124,6 +124,13 @@ export function fileJournal(directory: string, policy: FilePolicy) {
             JSON.stringify({
               callerUid: options.callerUid,
               executorUid: options.executorUid,
+              additional:
+                plan.request.action === 'read'
+                  ? plan.request.additional?.map(
+                      (path) => policy.plan({ action: 'read', path }).source,
+                    )
+                  : undefined,
+              logId: plan.request.action === 'run' ? plan.request.logId : undefined,
               ...('command' in plan
                 ? {
                     isolated: plan.command.isolated,

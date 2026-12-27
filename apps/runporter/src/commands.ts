@@ -23,10 +23,12 @@ const streams = {
   exitCode: z.int().min(-127).max(255),
   stdout: base64,
   stderr: base64,
+  truncated: z.boolean().optional(),
 };
 const execution = z.strictObject({ ...streams, changes: z.array(change).max(32) });
 export const executed = z.strictObject({
   kind: z.literal('executed'),
+  logId: z.uuid().optional(),
   ...streams,
   changes: z
     .array(change.extend({ version: digest, action: z.enum(['write', 'create', 'delete']) }))
@@ -46,7 +48,21 @@ type Copy = { path: string; data: string | null; executable: boolean };
 
 // Always walk with the existing descriptor store. No path in the device's live
 // workspace is ever mounted into an isolated process.
-async function capture(policy: FilePolicy, store: Store, signal: AbortSignal) {
+async function capture(
+  policy: FilePolicy,
+  store: Store,
+  signal: AbortSignal,
+  spec: CommandPlan['command'],
+) {
+  const opts = spec.snapshot;
+  const inside = (base: string, path: string) =>
+    base === '.' || path === base || path.startsWith(base + '/');
+  const selected = (path: string) =>
+    !opts?.exclude?.some((p) => inside(p, path)) &&
+    (!opts?.inputs ||
+      opts.inputs.some((p) => inside(p, path) || inside(path, p)) ||
+      inside(path, spec.cwd) ||
+      spec.outputs?.some((p) => inside(path, p)));
   const entries = new Map<string, Entry>();
   const files: Copy[] = [];
   let bytes = 0,
@@ -71,17 +87,26 @@ async function capture(policy: FilePolicy, store: Store, signal: AbortSignal) {
     if (metadata.kind === 'directory') {
       policy.plan({ action: 'list', path });
       if (path !== '.') files.push({ path, data: null, executable: false });
-      for (const name of await store.list(ref)) {
-        requireFile(++visited <= 256, 'snapshot-limit');
-        await walk((path === '.' ? '' : path + '/') + name);
+      for (const name of await store.list(ref, opts?.maxEntries)) {
+        const child = (path === '.' ? '' : path + '/') + name;
+        if (!selected(child)) continue;
+        requireFile(++visited <= (opts?.maxEntries ?? 256), 'snapshot-limit');
+        await walk(child);
       }
     } else {
       requireFile(metadata.kind === 'file' && metadata.links === 1, 'unsafe-snapshot');
       bytes += metadata.size;
-      requireFile(bytes <= 4 * maxBytes, 'snapshot-limit');
+      requireFile(bytes <= (opts?.maxMiB ?? 4) * maxBytes, 'snapshot-limit');
+      const chunks: Buffer[] = [];
+      if (metadata.size > maxBytes && opts) {
+        for (let i = 0; i < metadata.size; i += 65536) {
+          requireFile(!signal.aborted, 'cancelled');
+          chunks.push(await store.chunk(ref, i));
+        }
+      }
       files.push({
         path,
-        data: (await store.read(ref)).toString('base64'),
+        data: (chunks.length ? Buffer.concat(chunks) : await store.read(ref)).toString('base64'),
         executable: metadata.executable,
       });
     }
@@ -103,7 +128,7 @@ export async function commandPreflight(
   requireFile(directory.kind === 'directory', 'cwd');
   const ref = { ...plan.source, version: directory.version };
   const { entries, files } = spec.isolated
-    ? await capture(policy, store, signal)
+    ? await capture(policy, store, signal, spec)
     : { entries: new Map<string, Entry>(), files: [] };
   if (spec.isolated) requireFile(entries.get(ref.path)?.ref.version === ref.version, 'cwd');
   const job = {
@@ -113,7 +138,10 @@ export async function commandPreflight(
     input: frozen.toString('base64'),
     sha256: sha256(frozen),
   };
-  requireFile(Buffer.byteLength(JSON.stringify(job)) < 9 * maxBytes, 'snapshot-limit');
+  requireFile(
+    Buffer.byteLength(JSON.stringify(job)) < (spec.snapshot ? 48 : 9) * maxBytes,
+    'snapshot-limit',
+  );
   const probe = await store.launch(ref, { ...job, probe: true }, signal);
   requireFile(
     probe.result === true && digest.safeParse(probe.version).success,

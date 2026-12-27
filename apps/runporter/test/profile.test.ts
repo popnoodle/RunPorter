@@ -154,3 +154,100 @@ test('legacy drafts require an explicit binding, preserve restrictions and never
     assert.throws(() => migrateProfile({ ...legacy, ...change }));
   }
 });
+
+test('workspace groups enforce disjoint roots, coherent revisions, independent sockets and local roles', async () => {
+  const { profiles, serverConfig } = await import('../src/profile.ts');
+  const policy = {
+    revision: 7,
+    scope: { maxApprovalMode: 'auto', minSandbox: 'workspace', readRoots: [] },
+    grant: {
+      subject: 'dev',
+      workspace: 'one',
+      deviceId: randomUUID(),
+      approvalMode: 'auto',
+      sandbox: 'workspace',
+    },
+    roots: { workspace: '/srv/one' },
+  };
+  const second = {
+    ...policy,
+    grant: { ...policy.grant, workspace: 'two' },
+    roots: { workspace: '/srv/two' },
+  };
+  const access = { callerUid: 4, adminUid: 6, directory: '/run/app' };
+  function group(mod: object = {}, roles: object = {}) {
+    return profiles(
+      serverConfig.parse({
+        policy,
+        access,
+        tls: { cert: '/cert', key: '/key' },
+        workspaces: [
+          { policy: { ...second, ...mod }, access: { ...access, directory: '/run/doc', ...roles } },
+        ],
+      }),
+    );
+  }
+  assert.equal(group().length, 2);
+  assert.throws(() => group({ revision: 6 }), /workspace-binding/);
+  assert.throws(() => group({ roots: { workspace: '/srv/one/sub' } }), /overlapping-workspaces/);
+  assert.throws(() => group({ grant: { ...second.grant, subject: 'wrong' } }), /caller-binding/);
+  assert.throws(() => group({}, { directory: access.directory }), /duplicate-entry/);
+  assert.throws(() => group({}, { approverUid: 4 }), /separate-uid-required/);
+  assert.throws(() => group({}, { adminUid: 7, approverUid: 6 }), /separate-uid-required/);
+  const entry = { uid: 3, socket: '/tmp/one' };
+  const device = (account: typeof entry) =>
+    profiles(
+      deviceConfig.parse({
+        service: { url: 'wss://127.0.0.1/ws', network: { mode: 'direct' } },
+        policy,
+        account: entry,
+        workspaces: [{ policy: second, account }],
+      }),
+    );
+  assert.throws(() => device({ ...entry, socket: '/tmp/two' }), /execution-account-required/);
+  assert.equal(device({ uid: 8, socket: '/tmp/two' }).length, 2);
+  assert.throws(
+    () =>
+      profiles(
+        deviceConfig.parse({
+          service: { url: 'wss://127.0.0.1/ws', network: { mode: 'direct' } },
+          policy,
+          account: entry,
+          workspaces: [{ policy: second, account: entry }],
+        }),
+      ),
+    /execution-account-required/,
+  );
+});
+
+test(
+  'profile selection uses the nearest trusted directory and pins the device across default changes',
+  posix,
+  async (t) => {
+    const { root, dir, other } = directory(t);
+    const { profilesCli, selectProfile, selectedProfile } = await import('../bin/profiles.ts');
+    const cwd = process.cwd();
+    const env = process.env;
+    process.env = { ...env, RUNPORTER_HOME: other };
+    delete process.env.RUNPORTER_SOCKET;
+    delete process.env.RUNPORTER_PROFILE;
+    t.after(() => {
+      process.chdir(cwd);
+      process.env = env;
+    });
+    const deviceId = randomUUID();
+    const binding = async () => ({ deviceId, workspace: 'demo' });
+    await profilesCli(['add', 'outer', '123', '/tmp/a', dir], binding);
+    await profilesCli(['add', 'inner', '123', '/tmp/b', root], binding);
+    await profilesCli(['use', 'outer'], binding);
+    process.chdir(root);
+    selectProfile();
+    assert.equal(selectedProfile()?.name, 'inner');
+    assert.equal(process.env.RUNPORTER_SOCKET, '/tmp/b');
+    await profilesCli(['remove', 'inner'], binding);
+    assert.equal(selectedProfile()?.deviceId, deviceId);
+    assert.equal(process.env.RUNPORTER_SOCKET, '/tmp/b');
+    assert.throws(() => selectProfile('inner'), /unknown-profile/);
+    assert.equal(statSync(join(other, 'profiles.json')).mode & 0o777, 0o600);
+  },
+);

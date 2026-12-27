@@ -13,6 +13,13 @@ export function validUid(uid: number) {
   return Number.isSafeInteger(uid) && uid > 0 && uid < 0xffffffff && uid !== 65534;
 }
 
+export function checkWorkerUids(uids: number[]) {
+  requireFile(
+    uids.every(validUid) && new Set(uids).size === uids.length,
+    'execution-account-required',
+  );
+}
+
 // Only pass a duplicate of the actual accepted/connected fd to the kernel
 // credential reader. It never consumes data or relies on a client-supplied PID.
 export async function peerUid(socket: Socket) {

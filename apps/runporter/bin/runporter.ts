@@ -1,15 +1,50 @@
 #!/usr/bin/env node
+import { profilesCli, profilesUsage, selectProfile } from './profiles.ts';
 import { mcp, mcpUsage } from './mcp.ts';
 import { migrateProfile } from '../src/profile.ts';
 import { ownerCli, ownerUsage } from './owner.ts';
 import { FileFault } from '../src/file-policy.ts';
 import { DeviceRefusal } from '../src/transport.ts';
-import { display, fileCli, fileUsage, readInput } from './request.ts';
+import { display, fileCli, fileUsage, readInput, entry } from './request.ts';
 import { execute, commandUsage } from './command.ts';
 import { createInterface } from 'node:readline';
 import { connectAccount } from '../src/peer.ts';
 
+const named = process.argv[2] === '--profile' ? (process.argv.splice(2, 2)[1] ?? '') : undefined;
 const [, , command, uid, path, ...extra] = process.argv;
+const caller =
+  [
+    'mcp',
+    'devices',
+    'read',
+    'batch-read',
+    'list',
+    'stat',
+    'search',
+    'exec',
+    'run',
+    'task-log',
+    'download',
+    'upload',
+    'create',
+    'write',
+    'delete',
+    'patch',
+    'move',
+  ].includes(command) ||
+  (command === 'status' && !!uid);
+if (named !== undefined && !caller) {
+  console.error(profilesUsage);
+  process.exit(2);
+}
+if (caller) {
+  try {
+    selectProfile(named);
+  } catch {
+    console.error('项目配置或权限无效，请检查 runporter profile list。');
+    process.exit(2);
+  }
+}
 const usage = 'runporter approvals <service-uid> <absolute-path-to-approvals.sock>';
 const help =
   'list | show <request-id> | once <request-id> | session <request-id> | deny <request-id> | quit';
@@ -59,6 +94,22 @@ async function approvals() {
 }
 if (command === '--help' || command === 'help' || !command) {
   displayHelp();
+} else if (command === 'profile') {
+  try {
+    display(
+      await profilesCli(process.argv.slice(3), async (uid, socket) => {
+        const channel = await entry('request', uid, socket);
+        try {
+          return (await channel.call({ type: 'binding' })).result;
+        } finally {
+          channel.close();
+        }
+      }),
+    );
+  } catch {
+    console.error(profilesUsage);
+    process.exitCode = 2;
+  }
 } else if (command === 'migrate') {
   try {
     if (process.argv.length !== 3 || process.stdin.isTTY) throw new Error();
@@ -85,7 +136,7 @@ if (command === '--help' || command === 'help' || !command) {
     console.error(JSON.stringify({ command, error: code }));
     process.exitCode = 1;
   }
-} else if (command === 'exec' || command === 'run') {
+} else if (command === 'exec' || command === 'run' || command === 'task-log') {
   try {
     process.exitCode = await execute(process.argv.slice(2));
   } catch {
@@ -114,6 +165,7 @@ function displayHelp() {
   console.log(
     [
       ownerUsage,
+      profilesUsage,
       fileUsage,
       commandUsage,
       usage,

@@ -1,4 +1,4 @@
-import { PROTOCOL_VERSION } from '@cc-desk-tunnel/protocol';
+import { PROTOCOL_VERSION, addRange, type Range } from '@cc-desk-tunnel/protocol';
 import type { SessionEvent } from '@cc-desk-tunnel/protocol';
 
 // The history read from the service, kept in this browser profile (one per connection on the desktop) so that a
@@ -13,7 +13,7 @@ import type { SessionEvent } from '@cc-desk-tunnel/protocol';
 // numbered above `after` up to `through`. A write says what it covers itself, from what the service sent, so it
 // holds whatever was written before it, and IndexedDB runs the transactions in the order they were made.
 
-export type Range = [after: number, through: number];
+export { addRange, type Range };
 type Held = { id: string; ranges: Range[] };
 type Kept = { sessionId: string; sequence: number; size: number; event: SessionEvent };
 export type HeldPage = { events: SessionEvent[]; hasEarlier: boolean };
@@ -22,16 +22,6 @@ export type HeldPage = { events: SessionEvent[]; hasEarlier: boolean };
 const pageEvents = 1000;
 const pageSize = 512 * 1024;
 
-export function addRange(ranges: Range[], range: Range): Range[] {
-  const joined: Range[] = [];
-  for (const [after, through] of [...ranges, range].sort((a, b) => a[0] - b[0])) {
-    if (through <= after) continue;
-    const last = joined.at(-1);
-    if (last && after <= last[1]) last[1] = Math.max(last[1], through);
-    else joined.push([after, through]);
-  }
-  return joined;
-}
 // The stretch held right below `before`, if there is any to read.
 export function heldBelow(ranges: Range[], before: number) {
   return ranges.find(([after, through]) => after < before - 1 && through >= before - 1);

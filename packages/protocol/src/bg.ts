@@ -1,5 +1,20 @@
 import { z } from 'zod';
 import { phraseSchema } from './phrase.ts';
+import {
+  MAX_BG_LOG_BYTES,
+  MAX_BG_LOG_LINES,
+  MAX_BG_COMMAND_PREVIEW_LENGTH,
+  jsonByteLength,
+} from './views.ts';
+export {
+  MAX_BG_LOG_BYTES,
+  MAX_BG_LOG_LINES,
+  MAX_BG_COMMAND_PREVIEW_LENGTH,
+  jsonByteLength,
+  truncateBgLogTail,
+  logTail,
+  truncateBgCommandPreview,
+} from './views.ts';
 
 // Client-held background services on a user's computer (dev servers, watchers, long-running agents).
 // They live outside the SSH execution channel's connection teardown so disconnects, session turns, and
@@ -10,67 +25,11 @@ export const MAX_BG_SERVICES = 50;
 // broadcast `bg.offer` / `devices[].bg` summaries carry at most a 256-character preview so 16 concurrent
 // running services always fit comfortably within `MAX_BG_OFFER_BYTES`.
 export const MAX_BG_COMMAND_LENGTH = 16 * 1024;
-export const MAX_BG_COMMAND_PREVIEW_LENGTH = 256;
 export const MAX_BG_CWD_LENGTH = 1024;
-export const MAX_BG_LOG_LINES = 1000;
-// Combined UTF-8 byte budget for JSON-encoded `log`/`content` plus optional full `command`, keeping
-// `bg.answer` and `bg.log` frames well under `MAX_FRAME_BYTES` (256 KiB).
-export const MAX_BG_LOG_BYTES = 96 * 1024;
 // UTF-8 byte budget for a serialized `bg.offer` frame (`JSON.stringify(offer)`). Exited records are evicted
 // oldest-first when needed to stay within this budget.
 export const MAX_BG_OFFER_BYTES = 160 * 1024;
 export const BG_LOG_FILE_LIMIT = 8 * 1024 * 1024;
-
-const utf8 = new TextEncoder();
-
-export function jsonByteLength(value: unknown): number {
-  return utf8.encode(JSON.stringify(value)).byteLength;
-}
-
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
-
-// Truncates a command preview to at most `maxChars` UTF-16 code units without splitting surrogate pairs.
-export function truncateBgCommandPreview(
-  command: string,
-  maxChars: number = MAX_BG_COMMAND_PREVIEW_LENGTH,
-): { command: string; truncated: boolean } {
-  if (command.length <= maxChars) return { command, truncated: false };
-  if (maxChars <= 0) return { command: '', truncated: command.length > 0 };
-  let end = maxChars;
-  if (isHighSurrogate(command.charCodeAt(end - 1)) && isLowSurrogate(command.charCodeAt(end))) {
-    end -= 1;
-  }
-  return { command: command.slice(0, end), truncated: true };
-}
-
-// Truncates `text` from the front (keeping the newest tail) so `JSON.stringify(result.text)` fits within
-// `maxJsonBytes` UTF-8 bytes without splitting surrogate pairs or multibyte code points.
-export function truncateBgLogTail(
-  text: string,
-  maxJsonBytes: number = MAX_BG_LOG_BYTES,
-): { text: string; truncated: boolean } {
-  if (jsonByteLength(text) <= maxJsonBytes) return { text, truncated: false };
-  if (maxJsonBytes <= 2) return { text: '', truncated: text.length > 0 };
-  let lo = 0;
-  let hi = text.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    const safe = mid < text.length && isLowSurrogate(text.charCodeAt(mid)) ? mid + 1 : mid;
-    if (jsonByteLength(text.slice(safe)) <= maxJsonBytes) {
-      hi = mid;
-    } else {
-      lo = mid + 1;
-    }
-  }
-  const start = lo < text.length && isLowSurrogate(text.charCodeAt(lo)) ? lo + 1 : lo;
-  return { text: text.slice(start), truncated: start > 0 };
-}
 
 // Service names double as log filenames under the client's data directory: forbid `..` as well as path
 // separators so a name can never escape that directory.

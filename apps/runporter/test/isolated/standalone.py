@@ -115,7 +115,7 @@ def check(stack):
             env["RUNPORTER_HOME"] = str(service if uid == 1 else broker)
         if uid == CALLER:
             env.update(RUNPORTER_SERVICE_UID="1", RUNPORTER_SOCKET=str(access / "request.sock"),
-                       CODEX_HOME=str(host), RUNPORTER_FIXTURE_SECRET="host-credential-only")
+                       RUNPORTER_HOME=str(host), CODEX_HOME=str(host), RUNPORTER_FIXTURE_SECRET="host-credential-only")
         return sp.Popen(argv, cwd="/", user=uid, group=uid, extra_groups=[], umask=0o077,
                         env=env, stdin=sp.PIPE, stdout=sp.PIPE, **kwargs)
 
@@ -139,9 +139,14 @@ def check(stack):
 
     def install(config, rev):
         config["policy"]["revision"] = rev
+        device_config = {"service": address, "policy": config["policy"],
+                         "account": {"uid": 3, "socket": str(sock)}}
+        if not BRIDGE:
+            config["workspaces"][0]["policy"]["revision"] = rev
+            device_config["workspaces"] = [{"policy": config["workspaces"][0]["policy"],
+                                             "account": {"uid": 7, "socket": str(second_sock)}}]
         write(1, service / "server.json", config)
-        write(2, broker / "device.json", {"service": address, "policy": config["policy"],
-                                         "account": {"uid": 3, "socket": str(sock)}})
+        write(2, broker / "device.json", device_config)
 
     write(4, host / "auth.json", b"host-credential-only")
     value = secrets.token_hex(12)
@@ -180,6 +185,36 @@ def check(stack):
                    "commands": {"exec": False, "tasks": {"check": task}}},
         "access": {"callerUid": CALLER, "adminUid": 6, "directory": str(access)},
     }
+    if not BRIDGE:
+        write(3, workspace / "large.txt", b"0123456789abcdef\n" * 80000 + b"MATCH\nend\n")
+        task["snapshot"] = {"inputs": ["proof.txt"]}
+        config["policy"]["commands"]["tasks"]["verbose"] = dict(task, args=[
+            "-c", "yes progress | head -n 40000; echo ERROR-1; echo ERROR-2; echo last"])
+        project = root / "second"
+        project.mkdir(mode=0o700)
+        os.chown(project, 7, 7)
+        write(7, project / "proof.txt", b"other\n")
+        second_worker = root / "second-worker"
+        second_worker.mkdir()
+        second_worker.chmod(0o711)
+        os.chown(second_worker, 7, 7)
+        second_sock = second_worker / "second.sock"
+        listener = background(7, ["/usr/bin/python3", "-I", "-S", "-B", "-X", "utf8",
+                                  INSTALL + "/src/posix-files.py", "--listen", "--persistent"])
+        listener.stdin.write(json.dumps(dict(socket=str(second_sock), brokerUid=2,
+                                              roots=[str(project)])).encode() + b"\n")
+        listener.stdin.flush()
+        assert listener.stdout.readline() == b"ready\n"
+        for uid, foreign in [(3, project), (7, workspace)]:
+            check_access = launch(uid, ["/usr/bin/test", "-r", str(foreign / "proof.txt")])
+            assert check_access.wait(timeout=3) == 1
+        print("PASS distinct kernel worker UIDs with no access to each other's files", flush=True)
+        extra = temporary()
+        extra.chmod(0o711)
+        os.chown(extra, 1, 1)
+        second = dict(config["policy"], grant=dict(grant, workspace="second", sandbox="read-only"),
+                      roots={"workspace": str(project)}, commands={"exec": False})
+        config["workspaces"] = [dict(policy=second, access=dict(config["access"], directory=str(extra)))]
     write(1, service / "server.json", config)
     server = background(1, [*CLI, "serve"])
     ready = message(server)
@@ -207,6 +242,19 @@ def check(stack):
                                         NODE, INSTALL, "1", str(access / "request.sock"), value])
         assert host_proc.wait(timeout=25) == 0
         print(host_proc.stdout.readline().decode().strip(), flush=True)
+        assert client("read", "large.txt", "--offset", "80000", "--limit", "1") == b"MATCH\n"
+        assert json.loads(client("batch-read", "proof.txt", "large.txt", "--limit", "1"))["info"]["kind"] == "batch"
+        assert json.loads(client("search", "large.txt", "MATCH", "--context", "1"))["info"]["blocks"][0]["start"] == 80000
+        assert client("run", "verbose", "--tail", "1", "--filter", "ERROR") == b"ERROR-2\n"
+        call(CALLER, "profile", "add", "first", "1", str(access / "request.sock"))
+        call(CALLER, "profile", "add", "second", "1", str(extra / "request.sock"))
+        call(CALLER, "profile", "use", "second")
+        assert len(json.loads(call(CALLER, "profile", "list"))["profiles"]) == 2
+        assert call(CALLER, "--profile", "second", "read", "test-linux", "second", "proof.txt") == b"other\n"
+        call(CALLER, "--profile", "second", "read", "test-linux", "demo", "proof.txt", success=False)
+        assert b"read-only" in call(CALLER, "--profile", "second", "delete", "test-linux", "second",
+                                    "proof.txt", success=False)
+        print("PASS isolated slots, profile binding, large MCP + CLI windows, search, batch, task logs", flush=True)
         filename = "样本 01.bin"
         binary = bytes(range(256)) * 2049
         uploaded = json.loads(client("upload", filename, "--input", "-", content=binary))
@@ -253,6 +301,10 @@ def check(stack):
     call(2, "logout")
     stop(server)
     assert not list(access.glob("*.sock"))
+    if not BRIDGE:
+        assert not list(extra.glob("*.sock"))
+        stop(listener)
+        assert listener.returncode == 0 and not second_sock.exists()
     stop(daemon)
     assert daemon.returncode == 0 and not sock.exists()
     print("PASS offline, self-revoke, stale credential refusal, logout and cleanup", flush=True)

@@ -4,7 +4,8 @@ import { commandRequest, type CommandRequest } from '../src/file-policy.ts';
 
 export const commandUsage = [
   'runporter exec <device> <workspace> [--cwd <dir>] [--stdin] -- <program> [args...]',
-  'runporter run <device> <workspace> <task>',
+  'runporter run <device> <workspace> <task> [--tail N --filter TEXT]',
+  'runporter task-log <device> <workspace> <task> <log-id> [--tail N --filter TEXT]',
   '使用 RUNPORTER_SERVICE_UID 和 RUNPORTER_SOCKET 指定服务账号和请求套接字。',
 ].join('\n');
 
@@ -29,8 +30,24 @@ export async function execute([action, device, workspace, ...rest]: string[]) {
         input: values.stdin ? 'snapshot' : 'none',
       });
     } else {
-      if (rest.length !== 1) throw new Error();
-      operation = commandRequest.parse({ action, task: rest[0] });
+      const { values, positionals, tokens } = parseArgs({
+        args: rest,
+        allowPositionals: true,
+        tokens: true,
+        options: { tail: { type: 'string' }, filter: { type: 'string' } },
+      });
+      if (
+        positionals.length !== (action === 'task-log' ? 2 : 1) ||
+        tokens.filter((t) => t.kind === 'option').length !== Object.keys(values).length
+      )
+        throw new Error();
+      operation = commandRequest.parse({
+        action: 'run',
+        task: positionals[0],
+        logId: positionals[1],
+        tail: values.tail === undefined ? undefined : Number(values.tail),
+        filter: values.filter,
+      });
     }
   } catch {
     console.error(commandUsage);

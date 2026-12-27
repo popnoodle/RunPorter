@@ -5,11 +5,11 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { X509Certificate } from 'node:crypto';
 import { fileJournal } from './file-journal.ts';
-import { requireFile } from './file-policy.ts';
+import { requireFile, sha256 } from './file-policy.ts';
 import { openFiles } from './files.ts';
 import { peerUid } from './peer.ts';
 import {
-  compileProfile,
+  profiles,
   credential,
   deviceProfile,
   load,
@@ -31,7 +31,8 @@ type Owner = ReturnType<typeof runtimeLock>;
 
 async function serve(home: string, owner: Owner, signal: AbortSignal, report: Ready) {
   const config = load(home, 'server.json', serverConfig);
-  const policy = compileProfile(config.policy);
+  const all = profiles(config);
+  const policy = all[0];
   const { subject, deviceId, revision } = policy.identity;
   const tls = { cert: privateBytes(config.tls.cert), key: privateBytes(config.tls.key) };
   const fingerprint = new X509Certificate(tls.cert).fingerprint256;
@@ -40,13 +41,24 @@ async function serve(home: string, owner: Owner, signal: AbortSignal, report: Re
     requireFile(registry.lookup(deviceId), 'unregistered');
     owner.accept('server', config);
     const files = fileJournal(join(home, 'history'), policy);
+    const extra: ReturnType<typeof fileJournal>[] = [];
     try {
+      const slots = (config.workspaces ?? []).map(({ access }, i) => {
+        const current = all[i + 1];
+        const files = fileJournal(
+          join(home, 'history-' + sha256(current.identity.workspace)),
+          current,
+        );
+        extra.push(files);
+        return { files, access: { ...access, subject: current.identity.subject } };
+      });
       const service = await listenTransport(
         registry,
         tls,
         files,
         { ...config.access, subject },
         config.port,
+        slots,
       );
       try {
         report({ phase: 'listening', url: service.url, deviceId, revision, fingerprint });
@@ -55,6 +67,7 @@ async function serve(home: string, owner: Owner, signal: AbortSignal, report: Re
         await service.close();
       }
     } finally {
+      for (const journal of extra) journal.close();
       files.close();
     }
   } finally {
@@ -146,19 +159,38 @@ async function online(
   stop: () => void,
   report: Ready,
 ) {
-  const { enrollment, config, policy } = deviceProfile(home);
+  const { enrollment, config, policy, all } = deviceProfile(home);
   owner.accept('device', config);
   const { deviceId, revision } = policy.identity;
   let state: Phase = { deviceId, revision, phase: 'connecting' };
   const closeControl = await control(home, () => state, stop);
   try {
-    const files = await openFiles(policy, join(home, 'history'), config.account);
+    const files = await openFiles(policy, join(home, 'history'), config.account, home);
+    const extra: Awaited<ReturnType<typeof openFiles>>[] = [];
     try {
+      for (const [i, slot] of (config.workspaces ?? []).entries()) {
+        const current = all[i + 1];
+        extra.push(
+          await openFiles(
+            current,
+            join(home, 'history-' + sha256(current.identity.workspace)),
+            slot.account,
+            home,
+          ),
+        );
+      }
       let retry = 250;
       while (!signal.aborted) {
         state = { deviceId, revision, phase: 'connecting' };
         try {
-          const link = await connectDevice(config.service, enrollment, process.env, files, signal);
+          const link = await connectDevice(
+            config.service,
+            enrollment,
+            process.env,
+            files,
+            signal,
+            extra,
+          );
           retry = 250;
           state = { deviceId, revision, phase: 'verified', generation: link.generation };
           report(state);
@@ -174,7 +206,7 @@ async function online(
         retry = Math.min(15000, retry * 2);
       }
     } finally {
-      await files.close();
+      await Promise.all([files, ...extra].map((f) => f.close()));
     }
   } finally {
     await closeControl();

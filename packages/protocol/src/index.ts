@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isWindowsPath, pathKey } from './views.ts';
 import { webCommandSchemas, webSettingsStateSchema, webTotpSetupSchema } from './web.ts';
 import { webCertificateStateSchema } from './web-certificate.ts';
 import { pluginCommandSchemas, pluginMessageSchemas } from './plugins.ts';
@@ -61,22 +62,7 @@ export const INSTRUCTIONS_LIMIT = 64_000;
 // The longest plan the user may hand back edited, or feedback on one, in characters; within MAX_FRAME_BYTES too.
 export const PLAN_LIMIT = 60_000;
 const id = z.uuid();
-// A path tells its own system: a Windows one begins with a drive letter or two backslashes, anything else is
-// a POSIX one. Sessions of both kinds can be in one list, each from the computer it is on.
-export const isWindowsPath = (path: string) => /^[a-z]:[\\/]|^\\\\/i.test(path);
-// Windows paths compare case-insensitively and may arrive with either separator; a POSIX path is taken as
-// written, where a backslash is a character of a name like any other.
-export const pathKey = (path: string) =>
-  isWindowsPath(path)
-    ? withoutTrailing(path.replaceAll('/', '\\'), '\\').toLowerCase()
-    : withoutTrailing(path, '/') || '/';
-// Counted off the end rather than matched: a pattern anchored at the end backtracks over every run of
-// separators in a long path.
-function withoutTrailing(path: string, separator: string) {
-  let end = path.length;
-  while (end && path[end - 1] === separator) end--;
-  return path.slice(0, end);
-}
+export { isWindowsPath, pathKey, addRange, type Range } from './views.ts';
 const timestamp = z.iso.datetime();
 // `bypassPermissions` asks about nothing at all; the client offers it only once the user allowed that.
 export const permissionModeSchema = z.enum([

@@ -7,6 +7,8 @@ import { test } from 'node:test';
 import { defaultCertificate as tls } from '../../server/test/fixtures/web-certificates.ts';
 import { listenLocal } from '../src/local.ts';
 import { DeviceRegistry } from '../src/registry.ts';
+import { filePolicy } from '../src/file-policy.ts';
+import { fileJournal } from '../src/file-journal.ts';
 import { listenTransport } from '../src/transport.ts';
 import { directory, posix } from './file-fixture.ts';
 
@@ -17,6 +19,62 @@ const backend = {
   device: () => assert.fail('unexpected management operation'),
   revoke: () => assert.fail('unexpected revocation'),
 };
+
+test(
+  'direct service API rejects cross-slot role conflicts before binding sockets',
+  posix,
+  async (t) => {
+    const { root, other, dir } = directory(t);
+    const registry = new DeviceRegistry(join(dir, 'registry'));
+    t.after(() => registry.close());
+    const { deviceId } = registry.enroll('roles');
+    function ledger(workspace: string) {
+      const identity = { subject: workspace, workspace, deviceId };
+      const policy = filePolicy(
+        { ...identity, minSandbox: 'workspace', maxApprovalMode: 'auto', readRoots: [] },
+        { ...identity, approvalMode: 'auto', sandbox: 'workspace' },
+        { workspace: join(dir, workspace) },
+        1,
+      );
+      const journal = fileJournal(join(dir, 'history-' + workspace), policy);
+      t.after(() => journal.close());
+      return journal;
+    }
+    const a = ledger('a'),
+      b = ledger('b');
+    const uid = process.getuid!() + 100;
+    const first = {
+      directory: root,
+      subject: 'a',
+      callerUid: uid,
+      approverUid: uid + 1,
+      adminUid: uid + 2,
+    };
+    const second = {
+      directory: other,
+      subject: 'b',
+      callerUid: uid + 3,
+      approverUid: uid + 4,
+      adminUid: uid + 5,
+    };
+    for (const change of [
+      { approverUid: uid },
+      { adminUid: uid },
+      { callerUid: uid },
+      { adminUid: uid + 1 },
+      { approverUid: uid + 2 },
+      { directory: root },
+    ]) {
+      await assert.rejects(async () => {
+        const service = await listenTransport(registry, tls, a, first, 0, [
+          { files: b, access: { ...second, ...change } },
+        ]);
+        await service.close();
+      }, /separate-uid-required|caller-binding|duplicate-entry/);
+      assert(!existsSync(join(root, 'request.sock')));
+    }
+  },
+);
 
 test(
   'refuse overlapping UIDs, unbound subjects and service directories writable by callers',

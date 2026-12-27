@@ -47,10 +47,47 @@ OFF = b"""
 """
 
 
-def confine(library, isolated, base):
+# Owner opt-in only. Never source a login profile, inherit signing identities,
+# or trust DEVELOPER_DIR / PATH from the invoking client.
+XCODE = "/Applications/Xcode.app/Contents/Developer"
+CLT = "/Library/Developer/CommandLineTools"
+DEVELOPER = b"""
+(allow file-read* file-map-executable (subpath (param "DEVELOPER")))
+(allow process-exec (subpath (param "TOOLS")))
+"""
+
+
+def toolchain(job, temp):
+    require(job["isolated"] and job["outputs"] is not None)
+    if job["toolchain"] == "xcode":
+        root = XCODE
+        tools = root + "/Toolchains/XcodeDefault.xctoolchain/usr/bin"
+        sdk = root + "/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+    else:
+        require(job["toolchain"] == "command-line-tools")
+        root = CLT
+        tools = root + "/usr/bin"
+        sdk = root + "/SDKs/MacOSX.sdk"
+    for path in (tools + "/clang", os.path.realpath(sdk)):
+        require(path.startswith(root + "/") and os.path.realpath(path) == path)
+        while path not in ("/Applications", "/Library"):
+            st = os.lstat(path)
+            require(st.st_uid == 0 and not st.st_mode & 0o022)
+            path = os.path.dirname(path)
+    return {"DEVELOPER_DIR": root, "SDKROOT": os.path.realpath(sdk), "CC": tools + "/clang",
+            "CXX": tools + "/clang++", "LD": tools + "/ld",
+            "CLANG_MODULE_CACHE_PATH": temp + "/modules", "PATH": tools + ":/usr/bin:/bin"}
+
+
+def confine(library, isolated, base, developer=None):
     profile = BASE + (ISOLATED if isolated else OFF)
-    params = (c.c_char_p * 7)(b"BASE", os.fsencode(base), b"WORK", os.fsencode(base + "/work"),
-                              b"TEMP", os.fsencode(base + "/tmp"), None)
+    values = [b"BASE", os.fsencode(base), b"WORK", os.fsencode(base + "/work"),
+              b"TEMP", os.fsencode(base + "/tmp")]
+    if developer:
+        profile += DEVELOPER
+        values.extend([b"DEVELOPER", os.fsencode(developer["DEVELOPER_DIR"]),
+                       b"TOOLS", os.fsencode(os.path.dirname(developer["CC"]))])
+    params = (c.c_char_p * (len(values) + 1))(*values, None)
     error = c.c_char_p()
     initialize = library.sandbox_init_with_parameters
     initialize.argtypes = (c.c_char_p, c.c_uint64, c.POINTER(c.c_char_p), c.POINTER(c.c_char_p))
@@ -124,7 +161,10 @@ def launch(job, program, cwd, status, library, base, nproc):
     for sig in (signal.SIGPIPE, signal.SIGXFSZ):
         signal.signal(sig, signal.SIG_DFL)
     env = {"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8", "HOME": temp, "TMPDIR": temp}
-    confine(library, job["isolated"], base)
+    developer = toolchain(job, temp) if job.get("toolchain") else None
+    if developer:
+        env.update(developer)
+    confine(library, job["isolated"], base, developer)
     # The reviewed probe and the final process are different sandbox instances.
     # Require enforcement in this specific instance before either execve.
     probe(job["isolated"], base)
@@ -157,14 +197,14 @@ def teardown(pid):
 
 def monitor(job, pid, cancel, gate, pipes):
     buffers = {r: bytearray() for r, _ in pipes}
+    capture = common["Capture"](job, pipes)
     opened = list(buffers)
 
     def consume(fd):
         data = os.read(fd, 65536)
         if not data:
             opened.remove(fd)
-        buffers[fd].extend(data)
-        require(len(buffers[fd]) <= common["MAX_STREAM"], "output-limit")
+        capture.append(buffers, fd, data)
 
     try:
         for _, writer in pipes:
@@ -201,7 +241,7 @@ def monitor(job, pid, cancel, gate, pipes):
     if job["probe"]:
         require(code == 0)
         return True
-    return {"exitCode": code, "stdout": base64.b64encode(stdout).decode(),
+    return {"exitCode": code, "truncated": capture.truncated, "stdout": base64.b64encode(stdout).decode(),
             "stderr": base64.b64encode(stderr).decode(), "changes": []}
 
 

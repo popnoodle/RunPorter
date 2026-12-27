@@ -13,7 +13,7 @@ npm ci
 npm run package:runporter
 ```
 
-[打包脚本](../scripts/package-runporter.mjs)生成 `dist/runporter-0.0.0.tar.gz` 和同名的 `.sha256` 文件。包内包含编译后的 JS、POSIX 执行器、两份共享服务模块、精简锁文件、LICENSE 和 NOTICE。构建过程中会在仓库外全新安装并检查 CLI。运行时不加载桌面应用、模型 SDK 或协议 38。Node 24 与系统 Python 3 由运行环境提供。
+[打包脚本](../scripts/package-runporter.mjs)生成 `dist/runporter-0.0.0.tar.gz` 和同名的 `.sha256` 文件。包内包含编译后的 JS、POSIX 执行器、共享服务与文本处理模块、精简锁文件、LICENSE 和 NOTICE。构建过程中会在仓库外全新安装并检查 CLI。运行时不加载桌面应用、模型 SDK 或协议 38。Node 24 与系统 Python 3 由运行环境提供。
 
 将归档和可信校验值交给安装账号，在新的受控目录内解压。例如在 Linux 上运行以下命令。执行账号不得修改安装目录。
 
@@ -129,9 +129,11 @@ runporter status dev-linux demo REQUEST_ID
 - 更换授权、角色或执行账号时递增 `revision`。分别向受信任进程发送 `SIGHUP`，旧连接、审批与任务先失效，随后读取新配置。新配置无效时停机。两端发布不同步造成握手拒绝时，确认两端配置后重新启动已退出的一端。执行账号的根或权限范围变化时也要重启独立执行器。
 - `runporter migrate < old-policy.json` 仅转换上述完整 `policy` 对象中使用旧字段 `grant.mode` 的草案，输出复核用 JSON，版本加一。保留规则和根映射。混用新旧字段、缺少绑定、旧工作区包含外部根或普通命令、超出权限上限时拒绝。不会写入或启用配置。
 
+更多示例见[项目配置、工作区、文本窗口和任务日志](runporter-workspaces.md)。第 4 版文件能力要求服务端、设备端和独立执行器同步升级。多工作区还需核对执行 UID 和角色是否混用。旧文件能力摘要会被拒绝。
+
 ## 宿主与 Codex
 
-[stdio MCP 入口](../apps/runporter/bin/mcp.ts)复用同一个请求套接字和内核身份。默认支持查询设备、列目录、元数据、搜索和读取最多 64 KiB 的 UTF-8 文本。只有显式指定 `--task check` 时才提供该任务，不能覆盖参数或请求任意 Shell。任务的实际权限由两端授权决定，宿主工具列表只用于进一步缩小可见范围。禁止把管理和审批套接字交给宿主。工具返回的数据和仓库内容都应视为不可信输入。
+[stdio MCP 入口](../apps/runporter/bin/mcp.ts)复用同一个请求套接字和内核身份。默认支持查询设备、列目录、元数据、上下文搜索、UTF-8 文本窗口和批量读取。每条响应含 JSON 编码及换行最多 64 KiB。只有显式指定 `--task check` 时才提供该任务和日志查询，不能覆盖参数或请求任意 Shell。任务的实际权限由两端授权决定，宿主工具列表只用于进一步缩小可见范围。禁止把管理和审批套接字交给宿主。工具返回的数据和仓库内容都应视为不可信输入。
 
 下例遵循 [Codex 的 stdio MCP 配置](https://developers.openai.com/codex/mcp/)。仅把本地请求入口交给客户端，设备令牌、审批身份和模型登录材料均不进入工具参数。
 

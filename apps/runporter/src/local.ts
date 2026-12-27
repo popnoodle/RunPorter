@@ -23,6 +23,36 @@ export const access = z.strictObject({
   adminUid: z.int(),
 });
 export type LocalAccess = z.infer<typeof access>;
+
+// Each UID may hold only one role across the entire device. Repeating the
+// same caller on multiple sockets also requires the same subject.
+export function checkLocalRoles(entries: LocalAccess[], live = false) {
+  const roles = new Map<number, string>();
+  const subjects = new Map<number, string>();
+  const directories = new Set<string>();
+  const own = process.getuid?.();
+  function assign(uid: number, role: string) {
+    requireFile(
+      validUid(uid) && (!roles.has(uid) || roles.get(uid) === role),
+      'separate-uid-required',
+    );
+    roles.set(uid, role);
+  }
+  if (live) {
+    requireFile(own !== undefined && own === process.geteuid?.(), 'separate-uid-required');
+    assign(own, 'service');
+  }
+  for (const { directory, subject, callerUid, adminUid, approverUid } of entries) {
+    requireFile(!directories.has(directory), 'duplicate-entry');
+    directories.add(directory);
+    assign(callerUid, 'request');
+    assign(adminUid, 'management');
+    if (approverUid !== undefined) assign(approverUid, 'approvals');
+    requireFile(!subjects.has(callerUid) || subjects.get(callerUid) === subject, 'caller-binding');
+    subjects.set(callerUid, subject);
+  }
+  if (live) for (const directory of directories) checkDirectory(directory, own!);
+}
 type Backend = {
   binding: () => unknown;
   file: (
@@ -62,22 +92,14 @@ function parse<T>(schema: z.ZodType<T>, message: unknown) {
 // One trusted UID -> one grant. All connections by this UID have the same base
 // grant. Only the optional, short-lived remembered decisions are per socket.
 export async function listenLocal(options: LocalAccess, backend: Backend) {
-  const { directory, callerUid, approverUid, adminUid } = access.parse(options);
-  const own = process.getuid?.();
+  const entry = access.parse(options);
+  checkLocalRoles([entry], true);
+  const { directory, callerUid, approverUid, adminUid } = entry;
   const roles = new Map<Role, number>([
     ['request', callerUid],
     ['management', adminUid],
   ]);
   if (approverUid !== undefined) roles.set('approvals', approverUid);
-  const uids = [own, ...roles.values()];
-  requireFile(
-    own !== undefined &&
-      own === process.geteuid?.() &&
-      uids.every((uid) => uid !== undefined && validUid(uid)) &&
-      new Set(uids).size === uids.length,
-    'separate-uid-required',
-  );
-  checkDirectory(directory, own);
   const desk = approvalDesk();
   const listeners: Server[] = [];
   const clients = new Set<Socket>();

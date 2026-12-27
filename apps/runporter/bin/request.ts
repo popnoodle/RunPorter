@@ -1,3 +1,4 @@
+import { selectedProfile } from './profiles.ts';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
@@ -16,9 +17,11 @@ import {
 export const fileUsage = [
   'runporter devices',
   'runporter status <device> <workspace> <request-id>',
-  'runporter list <device> <workspace> [path]',
+  'runporter list <device> <workspace> [path] [--offset N --limit N]',
   'runporter stat|read|download <device> <workspace> <path> [--json]',
-  'runporter search <device> <workspace> <path> <literal>',
+  'runporter read <device> <workspace> <path> [--offset N --limit N --column N --version HEX --json]',
+  'runporter batch-read <device> <workspace> <path...> [--offset N --limit N]',
+  'runporter search <device> <workspace> <path> <literal> [--context N --offset N --limit N]',
   'runporter create|write|upload|patch <device> <workspace> <path> --input <file|-> [--if-match <sha256>]',
   'runporter move <device> <workspace> <path> <to>',
   'runporter delete <device> <workspace> <path> [--recursive]',
@@ -113,8 +116,11 @@ export async function request(device?: string, workspace?: string) {
   );
   try {
     const { result: bound } = await channel.call({ type: 'binding' });
+    const selected = selectedProfile();
     if (
       !bound ||
+      (selected &&
+        (bound.deviceId !== selected.deviceId || bound.workspace !== selected.workspace)) ||
       (device !== undefined &&
         (!(device === bound.deviceId || device === bound.alias) || workspace !== bound.workspace))
     ) {
@@ -144,6 +150,11 @@ export function parseFile([action, device, workspace, ...args]: string[]) {
       recursive: { type: 'boolean' },
       'if-match': { type: 'string' },
       json: { type: 'boolean' },
+      offset: { type: 'string' },
+      limit: { type: 'string' },
+      column: { type: 'string' },
+      context: { type: 'string' },
+      version: { type: 'string' },
     },
   });
   if (tokens.filter((t) => t.kind === 'option').length !== Object.keys(values).length)
@@ -151,11 +162,23 @@ export function parseFile([action, device, workspace, ...args]: string[]) {
   const [path, extra] = positionals;
   if (
     positionals.length !== (action === 'move' || action === 'search' ? 2 : 1) &&
-    !(action === 'list' && !positionals.length)
+    !(action === 'list' && !positionals.length) &&
+    !(action === 'batch-read' && positionals.length)
   )
     throw new Error('arguments');
+  const view: Record<string, number> = {};
+  for (const key of ['offset', 'limit', 'column', 'context'] as const) {
+    const value = values[key];
+    if (value !== undefined) {
+      if (!/^\d+$/.test(value)) throw new Error('arguments');
+      view[key] = Number(value);
+    }
+  }
   const operation = (action === 'patch' ? patchDraft : fileRequest).parse({
-    action,
+    action: action === 'batch-read' ? 'read' : action,
+    ...view,
+    ...(values.version !== undefined ? { version: values.version } : {}),
+    ...(action === 'batch-read' ? { additional: positionals.slice(1) } : {}),
     path: path ?? '.',
     ...(action === 'move' ? { to: extra } : action === 'search' ? { query: extra } : {}),
     ...(values.recursive ? { recursive: true } : {}),
@@ -212,6 +235,8 @@ export async function submit(
     const { info } = packet.result;
     if (type === 'command') {
       if (info.kind !== 'executed') throw new Error('wrong-reply');
+      if (info.logId)
+        console.error(JSON.stringify({ logId: info.logId, truncated: info.truncated }));
       output(process.stdout, info.stdout);
       output(process.stderr, info.stderr);
       for (const write of info.writes)
@@ -220,6 +245,19 @@ export async function submit(
           return 1;
         }
       return info.exitCode < 0 ? 128 - info.exitCode : info.exitCode;
+    }
+    if (info.kind === 'window' && !json) {
+      if (sha256(info.text) !== info.sha256) throw new Error('digest');
+      output(process.stdout, Buffer.from(info.text).toString('base64'));
+      if (info.truncated)
+        console.error(
+          JSON.stringify({
+            nextOffset: info.nextOffset,
+            nextColumn: info.nextColumn,
+            version: info.version,
+          }),
+        );
+      return 0;
     }
     if (info.kind === 'content') {
       const bytes = Buffer.from(packet.result.data, 'base64');

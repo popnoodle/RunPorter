@@ -1,3 +1,5 @@
+import { windowed } from './text.ts';
+import { checkReceipt } from './receipts.ts';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { review, type Caller } from './approvals.ts';
@@ -267,6 +269,7 @@ export async function sendFile(
   });
   let decision: Awaited<ReturnType<Caller['approve']>> | undefined;
   let dispatched = false;
+  let received = false;
   let ticket: string | undefined;
   let authorization: Authorization = { choice: 'allow' };
   function decisionFrame(answer: Authorization, reason?: string) {
@@ -358,24 +361,39 @@ export async function sendFile(
     const { message, body } = await replyPromise.finally(() =>
       caller?.signal.removeEventListener('abort', cancelCommand),
     );
+    received = true;
     requireFile(message.format !== 'review', 'reply-type');
+    if (message.format === 'metadata' && !commandPlan)
+      requireFile(body.length <= 65536, 'invalid-output');
     const info =
       message.format === 'metadata'
         ? fileInfo.parse(decode(body))
         : { kind: 'content' as const, sha256: message.sha256, length: body.length };
     requireFile(
-      info.kind === expectedKind[plan.request.action] &&
+      info.kind ===
+        (plan.request.action === 'read' && plan.request.additional
+          ? 'batch'
+          : plan.request.action === 'read' && windowed(plan.request)
+            ? 'window'
+            : expectedKind[plan.request.action]) &&
         (info.kind !== 'content' || message.format === 'content'),
       'reply-type',
     );
     if (info.kind === 'written' && plan.request.action !== 'patch')
       requireFile(info.length === input.length && info.sha256 === source.sha256, 'write-receipt');
+    checkReceipt(policy, plan, info, requestId);
     outcome = { info, data: info.kind === 'content' ? body : Buffer.alloc(0) };
   } catch (error) {
     decision?.complete(false);
     // An unconfirmed commit may already have taken effect. Never resend it.
     const fault = error instanceof FileFault ? error : new FileFault('preflight-failed');
-    const code = dispatched && fault.requestId !== requestId ? 'unknown' : fault.code;
+    const canMutate = plan.mutation && !(plan.request.action === 'run' && plan.request.logId);
+    const code =
+      dispatched && fault.requestId !== requestId
+        ? canMutate || !received
+          ? 'unknown'
+          : 'invalid-output'
+        : fault.code;
     const state =
       code === 'unknown'
         ? 'unknown'
@@ -407,23 +425,10 @@ export async function sendFile(
     // normal two-peer file path with a separate receipt and the original
     // object version for each change, including missing names.
     const info = outcome.info;
-    requireFile(
-      commandPlan &&
-        !info.writes.length &&
-        (!info.changes.length || (commandPlan.command.isolated && !exit)),
-      'invalid-output',
-    );
     const changes = info.changes.splice(0);
     for (const change of changes) {
       const { action, path, version, data } = change;
       try {
-        requireFile(
-          !path.startsWith('/') &&
-            path !== '.' &&
-            (!commandPlan.command.outputs || commandPlan.command.outputs.includes(path)) &&
-            (action === 'delete') === (data === null),
-          'unsafe-output',
-        );
         requireFile(!lease.aborted && !caller?.signal.aborted, 'cancelled');
         const receipt = await sendFile(
           id,

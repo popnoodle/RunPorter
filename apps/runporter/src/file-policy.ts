@@ -1,3 +1,4 @@
+import { MAX_BG_LOG_LINES } from '../../../packages/protocol/src/views.ts';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { compilePolicy, grant, type Effect, type PolicyScope } from './policy.ts';
@@ -37,6 +38,14 @@ const path = z
     );
   });
 const absolute = path.refine((value) => value.startsWith('/'));
+export const pagination = {
+  offset: z
+    .int()
+    .min(0)
+    .max(32 * maxBytes)
+    .optional(),
+  limit: z.int().min(1).max(65536).optional(),
+};
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 export const patchDraft = z.strictObject({
   action: z.literal('patch'),
@@ -44,9 +53,27 @@ export const patchDraft = z.strictObject({
   ifMatch: digest.optional(),
 });
 export const fileRequest = z.discriminatedUnion('action', [
-  z.strictObject({ action: z.enum(['list', 'stat', 'read', 'download', 'create']), path }),
+  z.strictObject({ action: z.enum(['stat', 'download', 'create']), path }),
+  z.strictObject({ action: z.literal('list'), path, ...pagination }),
+  z
+    .strictObject({
+      action: z.literal('read'),
+      path,
+      ...pagination,
+      version: digest.optional(),
+      column: pagination.offset,
+      additional: z.array(path).max(15).optional(),
+    })
+    .refine(
+      (v) =>
+        !v.additional ||
+        (!v.version && !v.column && Buffer.byteLength(JSON.stringify(v.additional)) <= 16384),
+    ),
+
   z.strictObject({
     action: z.literal('search'),
+    ...pagination,
+    context: z.int().min(0).max(20).optional(),
     path,
     query: z
       .string()
@@ -71,6 +98,15 @@ const args = z
   .max(64)
   .refine((values) => Buffer.byteLength(JSON.stringify(values)) <= 16384);
 const taskId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/);
+export const logView = {
+  tail: z.int().min(1).max(MAX_BG_LOG_LINES).optional(),
+  filter: z
+    .string()
+    .min(1)
+    .max(512)
+    .regex(/^[^\n\r\0]+$/)
+    .optional(),
+};
 export const commandRequest = z.discriminatedUnion('action', [
   z.strictObject({
     action: z.literal('exec'),
@@ -79,7 +115,12 @@ export const commandRequest = z.discriminatedUnion('action', [
     cwd: path.optional(),
     input: z.enum(['none', 'snapshot']).optional(),
   }),
-  z.strictObject({ action: z.literal('run'), task: taskId }),
+  z.strictObject({
+    action: z.literal('run'),
+    task: taskId,
+    ...logView,
+    logId: z.uuid().optional(),
+  }),
 ]);
 export const operationRequest = z.union([fileRequest, commandRequest]);
 export type CommandRequest = z.infer<typeof commandRequest>;
@@ -95,14 +136,27 @@ const darwinBin = new Set(
     'mkdir mv pax ps pwd realpath rm rmdir sh sleep stty sync tcsh test unlink wait4path zsh'
   ).split(' '),
 );
+const buildOptions = {
+  snapshot: z
+    .strictObject({
+      inputs: z.array(relative).min(1).max(64).optional(),
+      exclude: z.array(relative).max(64).optional(),
+      maxEntries: z.int().min(1).max(8192).optional(),
+      maxMiB: z.int().min(1).max(32).optional(),
+    })
+    .optional(),
+  toolchain: z.enum(['xcode', 'command-line-tools']).optional(),
+};
 export const commands = z.strictObject({
   platform: z.enum(['linux', 'darwin']).optional(),
+  darwinWorktree: z.literal(true).optional(),
   exec: z.boolean(),
   tasks: z
     .record(
       taskId,
       z.strictObject({
         workspace: z.string().min(1),
+        ...buildOptions,
         program: program.refine((value) => value.startsWith('/')),
         args,
         cwd: relative,
@@ -122,6 +176,7 @@ export const commandSpec = z.strictObject({
   args,
   cwd: path,
   isolated: z.boolean(),
+  ...buildOptions,
   outputs: z.array(relative).max(32).nullable(),
   timeoutSeconds: z.int().min(1).max(120),
   memoryMiB: z.int().min(64).max(1024),
@@ -169,10 +224,22 @@ export function filePolicy(
   const commandPlatform = enabled?.platform ?? 'linux';
   if (commandPlatform === 'linux') {
     for (const task of Object.values(enabled?.tasks ?? {}))
-      requireFile(task.program.startsWith('/usr/bin/'), 'invalid-task');
+      requireFile(!task.toolchain && task.program.startsWith('/usr/bin/'), 'invalid-task');
   }
   const policy = grant.parse(configuration);
   const decide = compilePolicy(scope, policy);
+  const worktree = enabled?.darwinWorktree === true;
+  if (worktree)
+    requireFile(
+      commandPlatform === 'darwin' &&
+        !enabled?.exec &&
+        policy.sandbox === 'workspace' &&
+        policy.approvalMode !== 'bypass' &&
+        !policy.readRoots.length &&
+        !roots.outside?.length &&
+        Object.values(enabled?.tasks ?? {}).every((task) => !task.outputs.length),
+      'unsafe-worktree',
+    );
   requireFile(Number.isSafeInteger(revision) && revision > 0, 'revision');
   const workspace = absolute.parse(roots.workspace);
   const readRoots = Object.entries(roots.readRoots ?? {}).map(([id, root]) => ({
@@ -201,9 +268,9 @@ export function filePolicy(
     workspace: scope.workspace,
     revision,
   };
-  // Old same-UID file peers must not negotiate the current file binding.
+  // Require the same generation of role, physical root and receipt checks.
   const capability = sha256(
-    JSON.stringify({ version: 2, identity, policy, workspace, readRoots, enrolled, enabled }),
+    JSON.stringify({ version: 4, identity, policy, workspace, readRoots, enrolled, enabled }),
   );
   function locate(value: string) {
     const full = value.startsWith('/') ? value : workspace + '/' + value;
@@ -214,6 +281,7 @@ export function filePolicy(
     requireFile(root >= 0, 'outside-workspace');
     const ref = { root, path: full.slice(enrolled[root].length + 1) || '.' };
     const common = { path: relative, protected: sensitive.test(full), network: false };
+    if (worktree) requireFile(!common.protected, 'explicit-deny');
     const targets = matching.length
       ? matching.map((r) => ({ ...common, readRoot: r.id }))
       : [common];
@@ -228,6 +296,7 @@ export function filePolicy(
     const request = parsed.data;
     const { action } = request;
     const mutation = !readActions.has(action);
+    if (worktree) requireFile(!mutation, 'read-only');
     const source = locate(request.path);
     const destination = request.action === 'move' ? locate(request.to) : undefined;
     const effects: Effect[] = [];
@@ -243,6 +312,8 @@ export function filePolicy(
       check(source, request.recursive ? 'tree.delete' : 'file.delete');
     } else {
       check(source, request.action);
+      if (request.action === 'read')
+        for (const extra of request.additional ?? []) check(locate(extra), 'read');
       if (
         action === 'search' ||
         action === 'download' ||
@@ -254,6 +325,8 @@ export function filePolicy(
     }
     const result = decide(effects, approverAvailable);
     requireFile(result.decision !== 'deny', result.reason);
+    if (request.action === 'read' && request.additional)
+      requireFile(result.decision === 'allow', 'batch-needs-individual-approval');
     if (mutation) requireFile(source.ref.path !== '.' && destination?.ref.path !== '.', 'root');
     return {
       request,
@@ -286,6 +359,8 @@ export function filePolicy(
         args: [...task.args],
         cwd: task.cwd,
         isolated: true,
+        ...(task.snapshot ? { snapshot: task.snapshot } : {}),
+        ...(task.toolchain ? { toolchain: task.toolchain } : {}),
         outputs: [...task.outputs],
         timeoutSeconds: task.timeoutSeconds,
         memoryMiB: task.memoryMiB,
@@ -339,6 +414,7 @@ export function filePolicy(
   return Object.freeze({
     commandPlan,
     commandPlatform,
+    worktree,
     operation,
     identity: Object.freeze(identity),
     capability,
@@ -350,3 +426,37 @@ export function filePolicy(
   });
 }
 export type FilePolicy = ReturnType<typeof filePolicy>;
+
+// Both ends commit to the entire slot set before the first SSH channel.
+// A channel still carries exactly one workspace's independently checked grant.
+export function slotBinding(policies: FilePolicy[]) {
+  if (!policies.length) return;
+  const first = policies[0].identity;
+  requireFile(policies.length <= 16, 'workspace-binding');
+  const names = new Set<string>();
+  for (const policy of policies) {
+    const { workspace, deviceId, revision } = policy.identity;
+    requireFile(
+      deviceId === first.deviceId && revision === first.revision && !names.has(workspace),
+      'workspace-binding',
+    );
+    names.add(workspace);
+    if (policies.length > 1) {
+      requireFile(policy.sandbox !== 'off', 'unsafe-workspaces');
+      for (const other of policies)
+        if (other !== policy) {
+          const base = other.roots[0];
+          requireFile(
+            policy.roots.every(
+              (root) =>
+                root !== base && !root.startsWith(base + '/') && !base.startsWith(root + '/'),
+            ),
+            'overlapping-workspaces',
+          );
+        }
+    }
+  }
+  return policies.length === 1
+    ? policies[0].capability
+    : sha256(JSON.stringify(['workspaces', ...policies.map((p) => p.capability).sort()]));
+}

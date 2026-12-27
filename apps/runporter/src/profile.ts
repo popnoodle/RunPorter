@@ -13,9 +13,9 @@ import { isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { serviceDialer } from './connection.ts';
-import { commands, filePolicy, requireFile, sha256 } from './file-policy.ts';
-import { access } from './local.ts';
-import { checkDirectory, validUid } from './peer.ts';
+import { commands, filePolicy, requireFile, sha256, slotBinding } from './file-policy.ts';
+import { access, checkLocalRoles } from './local.ts';
+import { checkDirectory, checkWorkerUids, validUid } from './peer.ts';
 import { grant, scope } from './policy.ts';
 import { privateDatabase } from './registry.ts';
 
@@ -65,16 +65,29 @@ const endpoint = z.strictObject({
     z.strictObject({ mode: z.literal('proxy'), url: z.string().optional() }),
   ]),
 });
+const role = access.omit({ subject: true });
+const worker = z.union([
+  z.strictObject({ uid: z.int().refine(validUid), socket: absolute }),
+  z.strictObject({ mode: z.literal('darwin-worktree') }),
+]);
 export const serverConfig = z.strictObject({
   policy: permission,
   tls: z.strictObject({ cert: absolute, key: absolute }),
   port: z.int().min(0).max(65535).default(0),
-  access: access.omit({ subject: true }),
+  access: role,
+  workspaces: z
+    .array(z.strictObject({ policy: permission, access: role }))
+    .max(15)
+    .optional(),
 });
 export const deviceConfig = z.strictObject({
   policy: permission,
   service: endpoint,
-  account: z.strictObject({ uid: z.int().refine(validUid), socket: absolute }),
+  account: worker,
+  workspaces: z
+    .array(z.strictObject({ policy: permission, account: worker }))
+    .max(15)
+    .optional(),
 });
 export const credential = z.strictObject({
   deviceId: z.uuid(),
@@ -90,6 +103,28 @@ export function compileProfile({
 }: z.infer<typeof permission>) {
   const { subject, workspace, deviceId } = grant;
   return filePolicy({ ...scope, subject, workspace, deviceId }, grant, roots, revision, commands);
+}
+
+type Config = z.infer<typeof serverConfig> | z.infer<typeof deviceConfig>;
+export function profiles(config: Config) {
+  const policies = [config, ...(config.workspaces ?? [])].map((slot) =>
+    compileProfile(slot.policy),
+  );
+  slotBinding(policies);
+  if ('access' in config) {
+    const roles = [config.access, ...(config.workspaces ?? []).map((slot) => slot.access)];
+    checkLocalRoles(roles.map((entry, i) => ({ ...entry, subject: policies[i].identity.subject })));
+  } else {
+    const workers = [config.account, ...(config.workspaces ?? []).map((slot) => slot.account)];
+    checkWorkerUids(workers.map((w) => ('uid' in w ? w.uid : (process.getuid?.() ?? 0))));
+    const sockets = workers.flatMap((w) => ('socket' in w ? [w.socket] : []));
+    requireFile(
+      new Set(sockets).size === sockets.length &&
+        workers.every((w, i) => 'mode' in w === policies[i].worktree),
+      'execution-account-required',
+    );
+  }
+  return policies;
 }
 
 export function stateDirectory() {
@@ -150,16 +185,17 @@ export function register(home: string, packet: unknown) {
 export function deviceProfile(home: string) {
   const enrollment = load(home, 'credential.json', credential);
   const config = load(home, 'device.json', deviceConfig);
-  const policy = compileProfile(config.policy);
+  const all = profiles(config);
+  const policy = all[0];
   requireFile(enrollment.deviceId === policy.identity.deviceId, 'binding');
   requireFile(
-    !policy.roots.some(
-      (root) => home === root || home.startsWith(root + '/') || root.startsWith(home + '/'),
-    ),
+    !all
+      .flatMap((p) => p.roots)
+      .some((root) => home === root || home.startsWith(root + '/') || root.startsWith(home + '/')),
     'state-under-root',
   );
   serviceDialer(config.service);
-  return { config, enrollment, policy };
+  return { config, enrollment, policy, all };
 }
 
 // Pin each approved revision across restarts. An owner must publish a newer
@@ -180,7 +216,11 @@ export function runtimeLock(home: string) {
           grant: { deviceId },
         } = config.policy;
         const digest = sha256(
-          JSON.stringify([config.policy, 'account' in config ? config.account : config.access]),
+          JSON.stringify([
+            config.policy,
+            'account' in config ? config.account : config.access,
+            ...(config.workspaces ?? []),
+          ]),
         );
         const prior = db
           .prepare('SELECT revision,digest FROM active WHERE role=? AND device=?')

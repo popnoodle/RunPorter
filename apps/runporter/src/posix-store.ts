@@ -1,3 +1,6 @@
+import { execFileSync, spawn } from 'node:child_process';
+import { z } from 'zod';
+import { fileURLToPath } from 'node:url';
 import type { Readable, Writable } from 'node:stream';
 import { connectAccount, type AccountSocket } from './peer.ts';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -15,6 +18,51 @@ export type Metadata = {
 };
 export type CheckedRef = FileRef & { version: string };
 
+const workerScript = fileURLToPath(new URL('./posix-files.py', import.meta.url));
+const location = z.strictObject({
+  // Preserve kernel IDs as strings, including 64-bit APFS inode numbers.
+  chain: z
+    .array(z.string().regex(/^-?\d+:\d+$/))
+    .min(2)
+    .max(65),
+  origin: process.platform === 'linux' ? z.string().regex(/^\d+:(?:\/.*)?$/u) : z.null(),
+});
+export type RootLocation = z.infer<typeof location>;
+export function stateLocations(paths: string[]): RootLocation[] {
+  const output = execFileSync(
+    '/usr/bin/python3',
+    ['-I', '-S', '-B', '-X', 'utf8', workerScript, '--describe-state'],
+    {
+      input: JSON.stringify(paths),
+      encoding: 'utf8',
+      cwd: '/',
+      env: { PATH: '/usr/bin:/bin' },
+      timeout: 5000,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    },
+  );
+  return z
+    .array(
+      location.extend({
+        chain: z
+          .array(z.string().regex(/^(?:-?\d+:\d+|missing)$/))
+          .min(2)
+          .max(65),
+      }),
+    )
+    .length(paths.length)
+    .parse(JSON.parse(output));
+}
+
+export function overlaps(a: RootLocation, b: RootLocation) {
+  const inside = (parent: RootLocation, child: RootLocation) =>
+    child.chain.includes(parent.chain.at(-1)!) ||
+    (parent.origin !== null &&
+      child.origin !== null &&
+      (child.origin === parent.origin || child.origin.startsWith(parent.origin + '/')));
+  return inside(a, b) || inside(b, a);
+}
+
 export async function openStore(roots: readonly string[], account: AccountSocket) {
   requireFile(
     account && (process.platform === 'darwin' || process.platform === 'linux'),
@@ -31,8 +79,34 @@ export async function openStore(roots: readonly string[], account: AccountSocket
   );
 }
 
-// Only the fixture uses anonymous process pipes. A live broker connects to a
-// separately launched worker and checks its OS identity before sending roots.
+// This explicit mode has no listener or shared socket. The owner and worker
+// trust one another. The remote caller gets a read-only linked worktree and
+// registered sandbox jobs. A failed account connection never falls back here.
+export function openWorktree(roots: readonly string[]) {
+  const uid = process.getuid?.();
+  requireFile(
+    process.platform === 'darwin' && uid && uid === process.geteuid?.(),
+    'unsafe-worktree',
+  );
+  const worker = spawn(
+    '/usr/bin/python3',
+    ['-I', '-S', '-B', '-X', 'utf8', workerScript, '--darwin-worktree'],
+    { cwd: '/', env: { PATH: '/usr/bin:/bin' }, stdio: ['pipe', 'pipe', 'ignore'] },
+  );
+  worker.on('error', () => worker.stdin.destroy());
+  return attachStore(
+    roots,
+    uid,
+    worker.stdin,
+    worker.stdout,
+    () => {
+      worker.stdin.destroy();
+      worker.kill();
+    },
+    once(worker, 'close').catch(() => {}),
+  );
+}
+
 export async function attachStore(
   roots: readonly string[],
   uid: number,
@@ -85,15 +159,23 @@ export async function attachStore(
       input.write(JSON.stringify(message) + '\n');
     });
   }
+  let locations: RootLocation[];
   try {
-    const reported = await send<number>(roots);
-    requireFile(uid !== 0 && reported === uid, 'executor-identity');
+    const reported = z
+      .strictObject({
+        uid: z.literal(uid),
+        locations: z.array(location).length(roots.length),
+      })
+      .safeParse(await send(roots));
+    requireFile(uid !== 0 && reported.success, 'executor-identity');
+    locations = reported.data.locations;
   } catch (error) {
     stop();
     throw error;
   }
   return {
     uid,
+    locations,
     async launch(ref: CheckedRef, job: object, signal: AbortSignal) {
       requireFile(!signal.aborted, 'cancelled');
       const { token, version } = await send<{ token: string; version: string }>({
@@ -108,7 +190,10 @@ export async function attachStore(
       }
     },
     inspect: (ref: FileRef, mutation: boolean) => send<Metadata>({ op: 'inspect', ref, mutation }),
-    list: (ref: CheckedRef) => send<string[]>({ op: 'list', ref }),
+    list: (ref: CheckedRef, maxEntries?: number) => send<string[]>({ op: 'list', ref, maxEntries }),
+    async chunk(ref: CheckedRef, offset: number) {
+      return Buffer.from(await send<string>({ op: 'chunk', ref, offset }), 'base64');
+    },
     async read(ref: CheckedRef) {
       return Buffer.from(await send<string>({ op: 'read', ref }), 'base64');
     },

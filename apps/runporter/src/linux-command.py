@@ -53,7 +53,7 @@ def namespaces(isolated):
 
 def view(files):
     # Private mount namespace. Nothing is built under a caller-provided path.
-    mount(b"tmpfs", "/tmp", b"tmpfs", NO_SUID | NO_DEV, b"size=32m,nr_inodes=4096,mode=0755")
+    mount(b"tmpfs", "/tmp", b"tmpfs", NO_SUID | NO_DEV, b"size=64m,nr_inodes=12288,mode=0755")
     for path in ("usr", "tmp", "work", "dev"):
         os.mkdir("/tmp/" + path)
     for path in ("bin", "lib", "lib64"):
@@ -197,6 +197,7 @@ def supervise(job, program, cwd, cancel):
     os.lseek(stdin, 0, os.SEEK_SET)
     pipes = [os.pipe() for _ in range(3)]
     buffers = {r: bytearray() for r, _ in pipes}
+    capture = common["Capture"](job, pipes)
     pid = os.fork()
     if not pid:
         try:
@@ -223,8 +224,7 @@ def supervise(job, program, cwd, cancel):
                 data = os.read(fd, 65536)
                 if not data:
                     opened.remove(fd)
-                buffers[fd].extend(data)
-                require(len(buffers[fd]) <= common["MAX_STREAM"], "output-limit")
+                capture.append(buffers, fd, data)
             if running:
                 finished, status = os.waitpid(pid, os.WNOHANG)
                 if finished:
@@ -234,7 +234,7 @@ def supervise(job, program, cwd, cancel):
         require(check_pipe == (b"ready" if job["probe"] else b""))
         if job["probe"]:
             return True
-        return {"exitCode": code, "stdout": base64.b64encode(stdout).decode(),
+        return {"exitCode": code, "truncated": capture.truncated, "stdout": base64.b64encode(stdout).decode(),
                 "stderr": base64.b64encode(stderr).decode(),
                 "changes": common["collect"](job, "/tmp/work") if job["isolated"] and code == 0 else []}
     finally:

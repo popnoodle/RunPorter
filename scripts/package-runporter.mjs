@@ -61,14 +61,19 @@ try {
     mkdirSync(join(stage, folder));
     const shared = folder === 'shared';
     const dir = shared ? join(root, 'apps/server/src') : join(source, folder);
-    const files = shared ? ['throttle.ts', 'ssh2-hardening.ts'] : readdirSync(dir);
+    const files = shared
+      ? ['throttle.ts', 'ssh2-hardening.ts', 'views.ts', 'hosts.ts']
+      : readdirSync(dir);
     for (const file of files) {
       if (file.endsWith('.py')) copyFileSync(join(dir, file), join(stage, folder, file));
       if (!file.endsWith('.ts')) continue;
-      const input = readFileSync(join(dir, file), 'utf8').replaceAll(
-        '../../server/src/',
-        '../shared/',
-      );
+      const parent =
+        shared && ['views.ts', 'hosts.ts'].includes(file)
+          ? join(root, 'packages/protocol/src')
+          : dir;
+      const input = readFileSync(join(parent, file), 'utf8')
+        .replaceAll('../../../packages/protocol/src/', '../shared/')
+        .replaceAll('../../server/src/', '../shared/');
       const { outputText } = ts.transpileModule(input, {
         fileName: file,
         compilerOptions: {

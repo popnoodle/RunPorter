@@ -24,6 +24,7 @@ def exercise(node, install, uid, path, proof=None, *, report=False, mac=False):
         if not notice:
             assert select.select([proc.stdout], [], [], 15)[0]
             line = proc.stdout.readline()
+            assert len(line) <= 65536
             assert b"not-for-the-device" not in line
             reply = json.loads(line)
             assert reply["id"] == seq
@@ -41,7 +42,7 @@ def exercise(node, install, uid, path, proof=None, *, report=False, mac=False):
         request("notifications/initialized", {}, True)
         catalog = request("tools/list", {})["result"]["tools"]
         assert {t["name"] for t in catalog} == {
-            "runporter_" + name for name in ("devices", "read", "list", "stat", "search", "run")}
+            "runporter_" + name for name in ("devices", "read", "list", "stat", "search", "batch_read", "run", "task_log")}
         device, = tool("devices", {})["devices"]
         assert device["alias"] == ("test-mac" if mac else "test-linux") and device["phase"] == "verified"
         target = {"device": device["alias"], "workspace": device["workspace"]}
@@ -57,6 +58,18 @@ def exercise(node, install, uid, path, proof=None, *, report=False, mac=False):
         prefix = "Darwin\noffline\n" if mac else "Linux\n"
         assert task["exitCode"] == 0 and task["stdout"] == prefix + sample
         assert not task["stderr"] and task["writes"] == []
+        if not report:
+            page = tool("read", dict(target, path="large.txt", offset=80000, limit=1))
+            assert page["text"] == "MATCH\n" and page["nextOffset"] == 80001
+            more = tool("read", dict(target, path="large.txt", offset=page["nextOffset"],
+                                      version=page["version"]))
+            assert more["text"] == "end\n"
+            found = tool("search", dict(target, path="large.txt", query="MATCH", context=1))
+            assert found["info"]["blocks"][0]["lines"] == ["0123456789abcdef", "MATCH", "end"]
+            batch = tool("batch_read", dict(target, paths=["proof.txt", "large.txt"], limit=1))
+            assert batch["info"]["files"][0]["window"]["text"] == sample
+            log = tool("task_log", dict(target, task="check", logId=task["logId"], tail=1))
+            assert log["stdout"] == sample and not log["writes"]
         wrong = request("tools/call", {"name": "runporter_run", "arguments": dict(target, task="other")})
         assert wrong["error"]["code"] == -32602
         if report:

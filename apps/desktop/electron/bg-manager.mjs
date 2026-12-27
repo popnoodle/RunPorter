@@ -28,7 +28,7 @@ import {
   bgServiceNameSchema,
   jsonByteLength,
   truncateBgCommandPreview,
-  truncateBgLogTail,
+  logTail,
 } from '@cc-desk-tunnel/protocol';
 import { findGitBash } from './git-bash.mjs';
 import { ProcessSupervisor } from './process-supervisor.mjs';
@@ -281,13 +281,7 @@ async function readServiceLogTail(logPath, tailLines, maxJsonBytes = MAX_BG_LOG_
     }
   }
   if (combined.length === 0) return { content: '', truncated: false };
-  const decoded = combined.toString('utf8');
-  const hasTrailingNewline = decoded.endsWith('\n');
-  const rawLines = decoded.split(/\r?\n/);
-  if (hasTrailingNewline) rawLines.pop();
-  const sliced = rawLines.length > tailLines ? rawLines.slice(-tailLines) : rawLines;
-  const joined = sliced.length === 0 ? '' : `${sliced.join('\n')}${hasTrailingNewline ? '\n' : ''}`;
-  const bounded = truncateBgLogTail(joined, maxJsonBytes);
+  const bounded = logTail(combined.toString('utf8'), tailLines, maxJsonBytes);
   return {
     content: bounded.text,
     truncated: bounded.truncated,

@@ -25,7 +25,14 @@ test('MCP exposes only structured reads and never accepts caller identity, sourc
   const { tools } = await client.listTools();
   assert.deepEqual(
     tools.map((tool) => tool.name),
-    ['runporter_devices', 'runporter_list', 'runporter_stat', 'runporter_read', 'runporter_search'],
+    [
+      'runporter_devices',
+      'runporter_list',
+      'runporter_stat',
+      'runporter_read',
+      'runporter_search',
+      'runporter_batch_read',
+    ],
   );
   assert(tools.every((tool) => tool.annotations?.readOnlyHint));
   const target = { device: 'test-linux', workspace: 'demo', path: 'proof.txt' };
