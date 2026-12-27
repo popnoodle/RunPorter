@@ -40,6 +40,42 @@ def check(home, report):
         return
     with closing(sqlite3.connect((home / "history/files.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
         rows = db.execute("SELECT id,action,path,state,reason,audit FROM requests").fetchall()
+    if "patch" in report:
+        expected = {
+            report["read"]: ("read", "main.c", "completed", None),
+            report["patch"]: ("apply_patch", "main.c", "completed", None),
+            report["unpinned"]: ("run", ".", "failed", "draft-revision-required"),
+            report["stale"]: ("run", ".", "failed", "conflict"),
+            report["failed"]: ("run", ".", "failed", "exit"),
+            report["log"]: ("task-log", ".", "completed", None),
+            report["fix"]: ("apply_patch", "main.c", "completed", None),
+            report["run"]: ("run", ".", "completed", None),
+            report["denied"]: ("read", None, "denied", "explicit-deny"),
+            report["blocked"]: ("apply_patch", None, "denied", "patch-disabled"),
+        }
+        assert len(expected) == len(rows) == 10
+        audits = {rid: json.loads(raw) for rid, _, _, _, _, raw in rows}
+        first, last = [audits[report[key]]["draftRevision"] for key in ("patch", "fix")]
+        assert first != last
+        assert audits[report["failed"]]["manifest"] == audits[report["log"]]["manifest"]
+        assert audits[report["failed"]]["manifest"] != audits[report["run"]]["manifest"]
+        for rid, action, path, state, reason, raw in rows:
+            assert expected.pop(rid) == (action, path, state, reason)
+            audit = json.loads(raw)
+            assert audit["callerUid"] == 16 and audit["sandbox"] == "workspace"
+            if action in ("run", "task-log"):
+                assert audit["task"] == "check" and audit["isolated"] and audit["network"] == "none"
+                if rid in (report["unpinned"], report["stale"]):
+                    assert "exitCode" not in audit
+                    continue
+                assert audit["exitCode"] == (0 if rid == report["run"] else 1)
+                assert audit["draftRevision"] == (last if rid == report["run"] else first)
+                assert re.fullmatch("[a-f0-9]{64}", audit["manifest"])
+            if action == "apply_patch" and state == "completed":
+                assert all(re.fullmatch("[a-f0-9]{64}", audit[k]) for k in ("baseVersion", "patchSha256", "resultSha256"))
+            if action == "task-log":
+                assert audit["logId"] == report["failed"]
+        return
     assert len(rows) == 3
     expected = {report["read"]: ("read", "proof.txt", "completed", None),
                 report["run"]: ("run", ".", "completed", None),

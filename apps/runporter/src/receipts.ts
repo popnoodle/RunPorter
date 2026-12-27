@@ -101,10 +101,22 @@ export function checkReceipt(
   id: string,
 ) {
   const r = plan.request;
+  if (info.kind === 'stat') valid(!!info.draftRevision === policy.isolatedPatches);
+  if (info.kind === 'discarded')
+    valid(r.action === 'discard_draft' && info.draftRevision !== r.draftRevision);
   if (info.kind === 'executed') {
     valid('command' in plan && !info.writes.length);
+    valid(
+      r.action === 'run'
+        ? !!info.manifest &&
+            !!info.draftRevision === policy.isolatedPatches &&
+            (!info.viewError || (!!r.filter && !!plan.command.diskLogs && !!info.truncated))
+        : !info.manifest && !info.draftRevision && !info.viewError,
+    );
     const logId = r.action === 'run' ? r.logId : undefined;
     valid(info.logId === (r.action === 'run' ? (logId ?? id) : undefined));
+    if (info.failure)
+      valid(r.action === 'run' && info.exitCode === 125 && info.truncated && !info.changes.length);
     valid(!info.changes.length || (!logId && plan.command.isolated && !info.exitCode));
     const seen = new Set<string>();
     for (const { action, path, data } of info.changes) {

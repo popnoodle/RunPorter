@@ -76,7 +76,12 @@ const request = z.discriminatedUnion('type', [
 ]);
 const approval = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('list') }),
-  z.strictObject({ type: z.enum(['show', 'once', 'session', 'deny']), requestId: z.uuid() }),
+  z.strictObject({
+    type: z.literal('show'),
+    requestId: z.uuid(),
+    page: z.int().positive().optional(),
+  }),
+  z.strictObject({ type: z.enum(['once', 'session', 'deny']), requestId: z.uuid() }),
 ]);
 const management = z.strictObject({ type: z.enum(['status', 'revoke']) });
 const cancel = z.strictObject({ type: z.literal('cancel'), requestId: z.uuid() });
@@ -159,7 +164,7 @@ export async function listenLocal(options: LocalAccess, backend: Backend) {
       if (owner) {
         const command = parse(approval, message);
         if (command.type === 'list') return owner.list();
-        if (command.type === 'show') return owner.show(command.requestId);
+        if (command.type === 'show') return owner.show(command.requestId, command.page);
         owner.decide(command.requestId, command.type);
         return { requestId: command.requestId, choice: command.type };
       }

@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import runpy
+import select
 import signal
 import socket
 import re
@@ -337,9 +338,36 @@ def read_file(target):
     return base64.b64encode(data).decode()
 
 
+def patched(target, req):
+    # Only the compact, already matched edits cross the private worker pipe.
+    # Recheck the original and the broker's final digest before publication.
+    maximum = 8 * LIMIT
+    with target.opened() as fd:
+        size = target.stat.st_size
+        require(size <= maximum and 0 <= req["length"] <= maximum, "limit")
+        data = os.pread(fd, size, 0)
+        require(len(data) == size and hashlib.sha256(data).hexdigest() == req["before"])
+    parts = []
+    cursor = added = 0
+    for edit in req["edits"]:
+        start, end = edit["start"], edit["end"]
+        require(type(start) is int and type(end) is int and cursor <= start <= end <= size, "input")
+        change = base64.b64decode(edit["data"], validate=True)
+        added += len(change)
+        require(added <= 65536, "limit")
+        parts.extend((memoryview(data)[cursor:start], change))
+        cursor = end
+    parts.append(memoryview(data)[cursor:])
+    return b"".join(parts)
+
+
 def replace(roots, target, req):
-    data = base64.b64decode(req["data"], validate=True)
-    require(len(data) <= LIMIT and len(data) == req["length"] and
+    if req["op"] == "patch":
+        data = patched(target, req)
+    else:
+        data = base64.b64decode(req["data"], validate=True)
+        require(len(data) <= LIMIT, "input")
+    require(len(data) == req["length"] and
             hashlib.sha256(data).hexdigest() == req["sha256"], "input")
     old = target.stat
     require(not old or stat.S_ISREG(old.st_mode), "type")
@@ -407,7 +435,7 @@ def execute(roots, req):
             check_again(roots, req["ref"])
             return sorted(names)
         target.mutable()
-        if op == "put":
+        if op in ("put", "patch"):
             replace(roots, target, req)
         elif op == "move":
             with resolve(roots, req["dest"], table) as dest:
@@ -427,6 +455,15 @@ def execute(roots, req):
 
 def command(roots, req, jobs):
     require(jobs is not None, "commands-disabled")
+    if req["op"] == "forget-logs":
+        tokens = req["tokens"]
+        require(isinstance(tokens, list) and len(tokens) <= 16 and
+                all(isinstance(t, str) for t in tokens), "invalid-request")
+        for token in tokens:
+            jobs.forget(token)
+        return None
+    if req["op"] == "filter-log":
+        return jobs.filtered(req["token"], req["filter"])
     if req["op"] == "poll":
         return jobs.poll(req["token"], req["cancel"])
     job = req["job"]
@@ -521,6 +558,33 @@ def worktree_binding(base, root, table):
         raise Refused("unsafe-worktree") from None
 
 
+def requests(source, jobs):
+    # A single reader owns all buffering after the handshake. Poll the next
+    # expiry even between fragments, without a timer thread racing fork().
+    data = bytearray()
+    limit = (49 if jobs else 2) * LIMIT
+    while True:
+        wait = jobs.prune() if jobs else None
+        if wait is not None and not select.select([source], [], [], wait)[0]:
+            continue
+        chunk = os.read(source.fileno(), 65536)
+        if not chunk:
+            return
+        start = 0
+        while True:
+            end = chunk.find(b"\n", start)
+            data.extend(chunk[start:] if end == -1 else chunk[start:end])
+            if len(data) >= limit:
+                return
+            if end == -1:
+                break
+            if jobs:
+                jobs.prune()
+            yield data
+            data = bytearray()
+            start = end + 1
+
+
 def serve(source, output, expected=None, mode=None):
     def reply(result):
         data = json.dumps(result, ensure_ascii=True, separators=(",", ":"))
@@ -550,23 +614,21 @@ def serve(source, output, expected=None, mode=None):
             jobs = module["Jobs"](mode)
             refusal = module["Refusal"]
             stack.callback(jobs.close)
-        reply({"ok": {"uid": os.getuid(), "locations": locations}})
-        while True:
-            line = source.readline((49 if jobs else 2) * LIMIT)
-            if not line or not line.endswith(b"\n"):
-                return
+        reply({"ok": {"protocol": 6, "uid": os.getuid(), "locations": locations}})
+        for line in requests(source, jobs):
             try:
                 req = json.loads(line)
                 if mode == "worktree":
-                    require(req["op"] in ("inspect", "read", "list", "chunk", "launch", "poll"),
+                    require(req["op"] in ("inspect", "read", "list", "chunk", "launch", "poll",
+                                          "filter-log", "forget-logs"),
                             "read-only")
                     # Always allow poll/cancel to reap an already running job.
-                    if req["op"] != "poll":
+                    if req["op"] not in ("poll", "forget-logs"):
                         require(worktree_binding(base, fd, mounts()) == binding, "unsafe-worktree")
                     if req["op"] == "launch":
                         require(req["job"]["outputs"] == [] and req["job"]["isolated"],
                                 "unsafe-worktree")
-                if req["op"] in ("launch", "poll"):
+                if req["op"] in ("launch", "poll", "filter-log", "forget-logs"):
                     reply({"ok": command(roots, req, jobs)})
                 else:
                     reply({"ok": execute(roots, req)})

@@ -4,6 +4,8 @@ import { z } from 'zod';
 import { compilePolicy, grant, type Effect, type PolicyScope } from './policy.ts';
 
 export const maxBytes = 1024 * 1024;
+export const maxPatchedBytes = 8 * maxBytes;
+export const maxDiffBytes = 65536;
 export const sha256 = (data: Uint8Array | string) =>
   createHash('sha256').update(data).digest('hex');
 
@@ -54,6 +56,13 @@ export const patchDraft = z.strictObject({
 });
 export const fileRequest = z.discriminatedUnion('action', [
   z.strictObject({ action: z.enum(['stat', 'download', 'create']), path }),
+  z.strictObject({ action: z.literal('digest'), path }),
+  z.strictObject({ action: z.literal('apply_patch'), path, version: digest }),
+  z.strictObject({
+    action: z.literal('discard_draft'),
+    path: z.literal('.'),
+    draftRevision: z.uuid(),
+  }),
   z.strictObject({ action: z.literal('list'), path, ...pagination }),
   z
     .strictObject({
@@ -105,6 +114,7 @@ export const logView = {
     .min(1)
     .max(512)
     .regex(/^[^\n\r\0]+$/)
+    .refine((value) => !/[\uD800-\uDFFF]/u.test(value))
     .optional(),
 };
 export const commandRequest = z.discriminatedUnion('action', [
@@ -118,6 +128,7 @@ export const commandRequest = z.discriminatedUnion('action', [
   z.strictObject({
     action: z.literal('run'),
     task: taskId,
+    draftRevision: z.uuid().optional(),
     ...logView,
     logId: z.uuid().optional(),
   }),
@@ -137,6 +148,7 @@ const darwinBin = new Set(
   ).split(' '),
 );
 const buildOptions = {
+  diskLogs: z.literal(true).optional(),
   snapshot: z
     .strictObject({
       inputs: z.array(relative).min(1).max(64).optional(),
@@ -150,6 +162,11 @@ const buildOptions = {
 export const commands = z.strictObject({
   platform: z.enum(['linux', 'darwin']).optional(),
   darwinWorktree: z.literal(true).optional(),
+  patchPaths: z
+    .array(relative.refine((p) => p !== '.'))
+    .min(1)
+    .max(64)
+    .optional(),
   exec: z.boolean(),
   tasks: z
     .record(
@@ -204,11 +221,17 @@ export type FileRoots = {
 const inside = (base: string, value: string) => value === base || value.startsWith(base + '/');
 const sensitive =
   /(^|\/)(\.git|\.hg|\.svn|\.husky|\.github\/workflows|\.vscode|\.codex|\.claude|\.cursor|\.ssh)(\/|$)/i;
-const readActions = new Set(['list', 'stat', 'read', 'search', 'download']);
+const readActions = new Set(['list', 'stat', 'read', 'search', 'download', 'digest']);
 export function takesInput(request: Operation) {
   const { action } = request;
   if (request.action === 'exec') return request.input === 'snapshot';
-  return action === 'create' || action === 'write' || action === 'upload' || action === 'patch';
+  return (
+    action === 'create' ||
+    action === 'write' ||
+    action === 'upload' ||
+    action === 'patch' ||
+    action === 'apply_patch'
+  );
 }
 
 // Each peer compiles its own trusted binding. No filesystem calls or host path
@@ -229,9 +252,11 @@ export function filePolicy(
   const policy = grant.parse(configuration);
   const decide = compilePolicy(scope, policy);
   const worktree = enabled?.darwinWorktree === true;
-  if (worktree)
+  const patches = enabled?.patchPaths;
+  if (worktree || patches)
     requireFile(
-      commandPlatform === 'darwin' &&
+      (!worktree || commandPlatform === 'darwin') &&
+        (!patches || patches.every((p) => !sensitive.test(p))) &&
         !enabled?.exec &&
         policy.sandbox === 'workspace' &&
         policy.approvalMode !== 'bypass' &&
@@ -270,7 +295,7 @@ export function filePolicy(
   };
   // Require the same generation of role, physical root and receipt checks.
   const capability = sha256(
-    JSON.stringify({ version: 4, identity, policy, workspace, readRoots, enrolled, enabled }),
+    JSON.stringify({ version: 6, identity, policy, workspace, readRoots, enrolled, enabled }),
   );
   function locate(value: string) {
     const full = value.startsWith('/') ? value : workspace + '/' + value;
@@ -281,7 +306,7 @@ export function filePolicy(
     requireFile(root >= 0, 'outside-workspace');
     const ref = { root, path: full.slice(enrolled[root].length + 1) || '.' };
     const common = { path: relative, protected: sensitive.test(full), network: false };
-    if (worktree) requireFile(!common.protected, 'explicit-deny');
+    if (worktree || patches) requireFile(!common.protected, 'explicit-deny');
     const targets = matching.length
       ? matching.map((r) => ({ ...common, readRoot: r.id }))
       : [common];
@@ -296,7 +321,11 @@ export function filePolicy(
     const request = parsed.data;
     const { action } = request;
     const mutation = !readActions.has(action);
-    if (worktree) requireFile(!mutation, 'read-only');
+    if (action === 'apply_patch') {
+      requireFile(patches?.includes(request.path), 'patch-disabled');
+    } else if (action === 'discard_draft') {
+      requireFile(patches, 'patch-disabled');
+    } else if (worktree || patches) requireFile(!mutation, 'read-only');
     const source = locate(request.path);
     const destination = request.action === 'move' ? locate(request.to) : undefined;
     const effects: Effect[] = [];
@@ -304,7 +333,22 @@ export function filePolicy(
     function check(target: ReturnType<typeof locate>, kind: FileAction) {
       for (const facts of target.targets) effects.push({ ...facts, action: kind });
     }
-    if (request.action === 'move') {
+    if (request.action === 'discard_draft') {
+      // This clears a shared view. Require the same rights on every configured
+      // target, even if only a subset currently has edits.
+      for (const name of patches!) {
+        const target = locate(name);
+        check(target, 'patch');
+        check(target, 'write');
+        check(target, 'read');
+      }
+    } else if (request.action === 'apply_patch') {
+      check(source, 'patch');
+      check(source, 'write');
+      check(source, 'read');
+    } else if (request.action === 'digest') {
+      check(source, 'read');
+    } else if (request.action === 'move') {
       check(source, 'file.delete');
       check(source, 'read');
       check(destination!, 'write');
@@ -327,7 +371,8 @@ export function filePolicy(
     requireFile(result.decision !== 'deny', result.reason);
     if (request.action === 'read' && request.additional)
       requireFile(result.decision === 'allow', 'batch-needs-individual-approval');
-    if (mutation) requireFile(source.ref.path !== '.' && destination?.ref.path !== '.', 'root');
+    if (mutation && action !== 'discard_draft')
+      requireFile(source.ref.path !== '.' && destination?.ref.path !== '.', 'root');
     return {
       request,
       source: source.ref,
@@ -349,6 +394,7 @@ export function filePolicy(
     requireFile(enabled, 'commands-disabled');
     let config: z.infer<typeof commandSpec>;
     if (request.action === 'run') {
+      requireFile(!request.draftRevision || (patches && !request.logId), 'invalid-request');
       const task =
         enabled.tasks && Object.hasOwn(enabled.tasks, request.task)
           ? enabled.tasks[request.task]
@@ -360,6 +406,7 @@ export function filePolicy(
         cwd: task.cwd,
         isolated: true,
         ...(task.snapshot ? { snapshot: task.snapshot } : {}),
+        ...(task.diskLogs ? { diskLogs: true as const } : {}),
         ...(task.toolchain ? { toolchain: task.toolchain } : {}),
         outputs: [...task.outputs],
         timeoutSeconds: task.timeoutSeconds,
@@ -399,7 +446,8 @@ export function filePolicy(
     return {
       request,
       source: source.ref,
-      command: config,
+      // Canonical schema order on both sides of the signed-off preflight.
+      command: commandSpec.parse(config),
       ask: result.decision === 'ask',
       reason: result.reason,
       mutation: true,
@@ -415,6 +463,7 @@ export function filePolicy(
     commandPlan,
     commandPlatform,
     worktree,
+    isolatedPatches: !!patches,
     operation,
     identity: Object.freeze(identity),
     capability,

@@ -14,14 +14,26 @@ import { DeviceRegistry } from '../src/registry.ts';
 import { connectDevice, listenTransport } from '../src/transport.ts';
 import { directory, posix, openTestFiles as openFiles } from './file-fixture.ts';
 
-async function setup(t: TestContext, settings: object = {}) {
+async function setup(t: TestContext, settings: object = {}, patches = false) {
   const { dir: state } = directory(t);
   const registry = new DeviceRegistry(join(state, 'db'));
   const device = registry.enroll('test');
   const { dir, root, policy } = directory(t, device.deviceId);
   const grant = { rules: [{ action: '*', paths: ['private/**'], decision: 'deny' }], ...settings };
-  const serviceLedger = fileJournal(join(state, 'history'), policy(grant));
-  const files = await openFiles(policy(grant), join(dir, 'journal'));
+  const configured = () => {
+    if (!patches) return policy(grant);
+    const { subject, workspace, deviceId } = policy(grant).identity;
+    const id = { subject, workspace, deviceId };
+    return filePolicy(
+      { ...id, maxApprovalMode: 'auto', minSandbox: 'workspace', readRoots: [] },
+      { ...id, sandbox: 'workspace', approvalMode: 'manual', ...grant },
+      { workspace: root },
+      1,
+      { exec: false, patchPaths: ['main.c'] },
+    );
+  };
+  const serviceLedger = fileJournal(join(state, 'history'), configured());
+  const files = await openFiles(configured(), join(dir, 'journal'));
   const service = await listenTransport(registry, tls, serviceLedger);
   const config = {
     url: service.url,
@@ -192,6 +204,7 @@ test(
     const executed = {
       kind: 'executed',
       logId: run.logId,
+      manifest: digest,
       exitCode: 0,
       stdout: '',
       stderr: '',
@@ -237,6 +250,9 @@ test(
         },
       ],
       [run, { ...executed, logId: randomUUID() }],
+      [run, { ...executed, manifest: sha256('other build') }],
+      [run, { ...executed, draftRevision: randomUUID() }],
+      [run, { ...executed, viewError: 'archive-unavailable', truncated: true }],
       [
         run,
         { ...executed, changes: [{ action: 'create', path: 'report', version: digest, data: '' }] },
@@ -275,6 +291,7 @@ test(
                     ask: false,
                     command: policy.commandPlan(run).command,
                     programVersion: digest,
+                    manifest: digest,
                     executorUid: 3,
                     target: root,
                     version: digest,
@@ -368,8 +385,14 @@ test('an unavailable caller ledger blocks writes before dispatch', posix, async 
   assert.equal(existsSync(join(root, 'missing')), false);
 });
 
-async function approvalSetup(t: TestContext, grant: object = {}, timeout = 3000, remember = 10000) {
-  const ctx = await setup(t, { approvalMode: 'manual', ...grant });
+async function approvalSetup(
+  t: TestContext,
+  grant: object = {},
+  timeout = 3000,
+  remember = 10000,
+  patches = false,
+) {
+  const ctx = await setup(t, { approvalMode: 'manual', ...grant }, patches);
   const link = await ctx.dial();
   const desk = approvalDesk(timeout, remember);
   const connection = new AbortController();
@@ -451,7 +474,7 @@ test(
     await write(join(root, 'a'), 'second');
     assert.deepEqual(approver.list(), []);
     assert.equal(readFileSync(join(root, 'a'), 'utf8'), 'second');
-    mkdirSync(join(root, '.git'));
+    mkdirSync(join(root, '.git'), { mode: 0o700 });
     const other = desk.caller(caller.uid, new AbortController().signal);
     for (const [start, reusable] of [
       [() => write('a', 'other', other), true],
@@ -552,7 +575,7 @@ test(
         { action: 'file.delete', paths: ['tree/keep'], decision: 'deny' },
       ],
     });
-    mkdirSync(join(root, 'tree'));
+    mkdirSync(join(root, 'tree'), { mode: 0o700 });
     writeFileSync(join(root, 'tree/review'), 'file');
     const remove = () =>
       service.file(
@@ -826,5 +849,161 @@ test(
     registry.revoke(device.deviceId);
     if (!link.signal.aborted) await once(link.signal, 'abort');
     await assert.rejects(service.workspace('a', { action: 'list', path: '.' }), /unavailable/);
+  },
+);
+
+test(
+  'isolated patch approval binds both peers, never persists or survives reconnection',
+  posix,
+  async (t) => {
+    const { link, caller, approver, root, service, files, dial, serviceLedger } =
+      await approvalSetup(t, {}, 3000, 10000, true);
+    const { deviceId } = link;
+    const path = 'main.c';
+    writeFileSync(join(root, path), 'zero\n');
+    const read = { action: 'read' as const, path, offset: 0 };
+    const initial = (await service.file(deviceId, read)).info;
+    assert.equal(initial.kind, 'window');
+    const request = { action: 'apply_patch' as const, path, version: initial.version };
+    const bytes = Buffer.from('@@ -1 +1 @@\n-zero\n+one\n');
+    const denied = service.file(deviceId, request, bytes, caller);
+    const first = await next(approver);
+    assert(!first.reusable);
+    approver.decide(first.requestId, 'deny');
+    await assert.rejects(denied, /rejected/);
+    assert.deepEqual((await service.file(deviceId, read)).info, initial);
+    const pending = service.file(deviceId, request, bytes, caller);
+    const item = await next(approver);
+    assert.equal(item.before?.text, 'zero\n');
+    assert.equal(item.after?.text, 'one\n');
+    assert.equal(item.sha256, sha256(bytes));
+    assert.equal(item.operation.action, 'apply_patch');
+    approver.decide(item.requestId, 'once');
+    const { info, requestId } = await pending;
+    assert.equal(info.kind, 'patched');
+    assert.equal(serviceLedger.status(requestId)?.state, 'completed');
+    assert.equal(files.status(requestId)?.state, 'completed');
+    const view = (await service.file(deviceId, read)).info;
+    assert.equal(view.kind, 'window');
+    assert.equal(view.text, 'one\n');
+    assert.equal(view.version, info.version);
+    assert.equal(readFileSync(join(root, path), 'utf8'), 'zero\n');
+    await assert.rejects(service.file(deviceId, request, bytes, caller), /conflict/);
+    link.close();
+    await delay(100);
+    const again = await dial();
+    assert.deepEqual((await service.file(deviceId, read)).info, initial);
+    again.close();
+  },
+);
+
+test(
+  'approver sees exact distant hunks, and must open every UTF-16 safe page before once',
+  posix,
+  async (t) => {
+    const { caller, approver, root, service, link } = await approvalSetup(
+      t,
+      {},
+      10000,
+      10000,
+      true,
+    );
+    const path = 'main.c';
+    const base = 'start\n' + 'middle\n'.repeat(1000) + 'end\n';
+    writeFileSync(join(root, path), base);
+    const { info } = await service.file(link.deviceId, { action: 'stat', path });
+    assert.equal(info.kind, 'stat');
+    const patch = { action: 'apply_patch' as const, path, version: info.version };
+    const small = '@@ -1 +1 @@\n-start\n+first-edit\n@@ -1002 +1002 @@\n-end\n+last-edit\n';
+    const first = service.file(link.deviceId, patch, Buffer.from(small), caller);
+    const one = await next(approver);
+    assert.deepEqual(one.patch, { hunks: 2, additions: 2, deletions: 2 });
+    assert(one.change?.truncated);
+    assert.equal(one.diff?.text, small);
+    approver.decide(one.requestId, 'deny');
+    await assert.rejects(first, /rejected/);
+    const large = small.replace('first-edit', '🌿'.repeat(6000));
+    const body = Buffer.from(large);
+    const second = service.file(link.deviceId, patch, body, caller);
+    body.fill(0);
+    const item = await next(approver);
+    assert(item.diff && item.diff.pages > 2);
+    assert.throws(() => approver.decide(item.requestId, 'once'), /incomplete-review/);
+    assert.throws(() => approver.show(item.requestId, 0), /invalid-page/);
+    let text = '';
+    for (let i = 1; i <= item.diff.pages; i++) {
+      const page = approver.show(item.requestId, i);
+      assert.equal(page.sha256, sha256(large));
+      assert(
+        page.diff &&
+          page.diff.text.length <= 4096 &&
+          Buffer.from(page.diff.text).toString() === page.diff.text,
+      );
+      text += page.diff.text;
+    }
+    assert.equal(text, large);
+    approver.decide(item.requestId, 'once');
+    assert.equal((await second).info.kind, 'patched');
+    assert.throws(() => approver.show(item.requestId), /not-pending/);
+    assert.equal(readFileSync(join(root, path), 'utf8'), base);
+  },
+);
+
+test(
+  'explicit patch read is a separate version-bound decision before any preview',
+  posix,
+  async (t) => {
+    const path = 'main.c';
+    const { caller, approver, root, service, link } = await approvalSetup(
+      t,
+      { rules: [{ action: 'read', paths: [path], decision: 'ask' }] },
+      8000,
+      10000,
+      true,
+    );
+    const file = join(root, path);
+    writeFileSync(file, 'before\n');
+    const { info } = await service.file(link.deviceId, { action: 'stat', path });
+    assert.equal(info.kind, 'stat');
+    const apply = () =>
+      service.file(
+        link.deviceId,
+        { action: 'apply_patch', path, version: info.version },
+        Buffer.from('@@ -1 +1 @@\n-before\n+after\n'),
+        caller,
+      );
+    const denied = apply();
+    const gate = await next(approver);
+    assert(
+      gate.readGate && !gate.reusable && !gate.before && !gate.after && !gate.change && !gate.diff,
+    );
+    assert.equal(gate.operation.action, 'read');
+    assert.throws(() => approver.decide(gate.requestId, 'session'), /invalid-choice/);
+    approver.decide(gate.requestId, 'deny');
+    await assert.rejects(denied, /rejected/);
+    const pending = apply();
+    const first = await next(approver);
+    approver.decide(first.requestId, 'once');
+    const write = await next(approver);
+    assert.notEqual(first.requestId, write.requestId);
+    assert.throws(() => approver.decide(first.requestId, 'once'), /not-pending/);
+    assert.equal(write.version, first.version);
+    assert.equal(write.before?.text, 'before\n');
+    assert.equal(write.after?.text, 'after\n');
+    approver.decide(write.requestId, 'once');
+    const patched = (await pending).info;
+    assert.equal(patched.kind, 'patched');
+    const changed = service.file(
+      link.deviceId,
+      { action: 'apply_patch', path, version: patched.version },
+      Buffer.from('@@ -1 +1 @@\n-after\n+more\n'),
+      caller,
+    );
+    const stale = await next(approver);
+    writeFileSync(file, 'external\n');
+    approver.decide(stale.requestId, 'once');
+    await assert.rejects(changed, /conflict/);
+    assert.deepEqual(approver.list(), []);
+    assert.equal(readFileSync(file, 'utf8'), 'external\n');
   },
 );

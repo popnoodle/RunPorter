@@ -1,5 +1,6 @@
 """From the Mac checkout: darwin-bridge.py SSH_ALIAS REMOTE_CHECKOUT [REMOTE_NODE]
 or darwin-bridge.py --host SSH_ALIAS ABSOLUTE_LINUX_LAUNCHER.
+Use --build instead of --host for the opt-in patch/compile/log/repair test.
 """
 import json
 import os
@@ -61,7 +62,7 @@ def tunnel(stack, ssh, host, remote):
     raise RuntimeError("SSH loopback forward unavailable")
 
 
-def host_check(service, device, registered):
+def host_check(service, device, registered, build):
     # The external process sees only the request socket, never the registration.
     if (not re.fullmatch(r"/tmp/rp-cli-[a-zA-Z0-9_-]+/request\.sock", registered["socket"])
             or not isinstance(registered["uid"], int) or registered["uid"] < 65536):
@@ -74,10 +75,13 @@ def host_check(service, device, registered):
             line = sys.stdin.buffer.readline(1025)
             if line.strip():
                 candidate = json.loads(line)
-                if (set(candidate) != {"proof", "read", "run", "denied"} or
+                keys = {"read", "run", "denied"}
+                if build:
+                    keys.update(("patch", "failed", "log", "fix", "blocked", "unpinned", "stale"))
+                if (set(candidate) != keys | {"proof"} or
                         not re.fullmatch("[0-9a-f]{24}", candidate["proof"]) or
                         not all(re.fullmatch("[0-9a-f-]{36}", candidate[k])
-                                for k in ("read", "run", "denied"))):
+                                for k in keys)):
                     raise ValueError("invalid test receipts")
                 report = candidate
     finally:
@@ -90,7 +94,7 @@ def host_check(service, device, registered):
     return report is not None
 
 
-def run(host, directory, node="node", *, external=False):
+def run(host, directory, node="node", *, external=False, build=False):
     if (sys.platform != "darwin" or not os.getuid() or not os.path.isabs(directory) or
             not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", host)):
         raise SystemExit(__doc__)
@@ -107,7 +111,8 @@ def run(host, directory, node="node", *, external=False):
 
         service = start([*ssh, host, remote])
         if external:
-            device = start(["node", ENTRY.replace("darwin.ts", "darwin-host.ts")])
+            device = start(["node", ENTRY.replace("darwin.ts", "darwin-host.ts")] +
+                           (["--build"] if build else []))
             device.stdin.write(receive(service))
         else:
             device = start(["node", ENTRY, "device"])
@@ -123,7 +128,7 @@ def run(host, directory, node="node", *, external=False):
             device.stdin.write(json.dumps(endpoint).encode() + b"\n")
             if receive(device) != b"verified\n":
                 raise RuntimeError("device did not pair")
-            checked = host_check(service, device, registered)
+            checked = host_check(service, device, registered, build)
         else:
             device.stdin.write(json.dumps(registered).encode() + b"\n")
             service.stdin.write(receive(device))
@@ -136,7 +141,10 @@ def run(host, directory, node="node", *, external=False):
     if external:
         if not checked:
             raise SystemExit("cleaned up without a host report")
-        print("PASS matching macOS and Linux receipts, one offline task, denied read not dispatched")
+        if build:
+            print("PASS matching receipts, isolated patches, rejected missing/stale revisions, failed Clang, filtered log, repaired build, denied read and patch")
+        else:
+            print("PASS matching macOS and Linux receipts, one offline task, denied read not dispatched")
         print("PASS revoked registration, stale credential refused, SSH forward closed")
     else:
         print("PASS macOS files, device receipts and SSH tunnel")
@@ -145,7 +153,7 @@ def run(host, directory, node="node", *, external=False):
 if __name__ == "__main__":
     if len(sys.argv) not in (3, 4):
         raise SystemExit(__doc__)
-    if sys.argv[1] == "--host" and len(sys.argv) == 4:
-        run(*sys.argv[2:], external=True)
+    if sys.argv[1] in ("--host", "--build") and len(sys.argv) == 4:
+        run(*sys.argv[2:], external=True, build=sys.argv[1] == "--build")
     else:
         run(*sys.argv[1:])

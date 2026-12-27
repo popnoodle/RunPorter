@@ -19,7 +19,7 @@ refusal = module["Refusal"]
 runtime = os.path.realpath("/usr/bin/python3")
 
 
-def run(code, isolated=True, timeout=4, cancel=False, expect=None, outputs=None):
+def run(code, isolated=True, timeout=4, cancel=False, expect=None, outputs=None, logs=False):
     cmd = os.open(runtime, os.O_RDONLY)
     cwd = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -27,13 +27,27 @@ def run(code, isolated=True, timeout=4, cancel=False, expect=None, outputs=None)
                    input="QUJD", sha256=hashlib.sha256(b"ABC").hexdigest(),
                    files=[dict(path="sample", data="b2s=", executable=False)], outputs=outputs,
                    memoryMiB=192, timeoutSeconds=timeout, probe=False, isolated=isolated)
+        if logs:
+            job.update(diskLogs=True, logBytes=8 << 20)
         token = jobs.start(job, cmd, cwd)
         if cancel:
             time.sleep(.15)
         while (result := jobs.poll(token, cancel)) is None:
             time.sleep(.02)
         assert not expect, (result, expect)
-        assert result["exitCode"] == 0, base64.b64decode(result["stderr"]).decode()
+        if logs:
+            assert result["exitCode"] == 125 and result["failure"] == "output-limit"
+            assert result["truncated"] and not result["changes"]
+            assert base64.b64decode(result["stdout"]).endswith(b"last\n")
+            log = jobs.filtered(token, "diagnostic")
+            assert base64.b64decode(log["stdout"]) == b"diagnostic\n"
+            archive = jobs.archives[token]
+            for fd in archive.fds:
+                assert os.fstat(fd).st_nlink == 0 and os.fstat(fd).st_size <= 8 << 20
+            jobs.forget(token)
+            assert jobs.filtered(token, "diagnostic") is None
+        else:
+            assert result["exitCode"] == 0, base64.b64decode(result["stderr"]).decode()
         return result
     except refusal as error:
         assert str(error) == expect, error
@@ -88,6 +102,9 @@ print('isolated')
     run("import os;os.link('sample','alias')", expect="unsafe-output")
     run("import os;os.mkdir('new')", expect="output-directory")
     run("print('a'*100000)", expect="output-limit")
+    run("import sys; out=sys.stdout.buffer; out.write(b'a'*((31<<20)-12)+b'\\ndiagnostic\\n'); "
+        "out.write(b'b'*((1<<20)-6)+b'\\nlast\\n'+b'x'*65536)", outputs=[], logs=True, timeout=12)
+    print("PASS bounded private task archive and replayable output-limit failure")
     run("import os,time\nif os.fork()==0:\n os.setsid();time.sleep(60)")
     run("import time;time.sleep(60)", timeout=1, expect="timeout")
     run("import time;time.sleep(60)", cancel=True, expect="cancelled")

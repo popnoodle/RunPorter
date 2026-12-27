@@ -2,6 +2,7 @@
 // Combined UTF-8 byte budget for JSON-encoded `log`/`content` plus optional full `command`, keeping
 // `bg.answer` and `bg.log` frames well under `MAX_FRAME_BYTES` (256 KiB).
 export const MAX_BG_LOG_BYTES = 96 * 1024;
+export const BG_LOG_FILE_LIMIT = 8 * 1024 * 1024;
 export const MAX_BG_LOG_LINES = 1000;
 export const MAX_BG_COMMAND_PREVIEW_LENGTH = 256;
 const utf8 = new TextEncoder();

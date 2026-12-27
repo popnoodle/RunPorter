@@ -6,6 +6,7 @@ import { connectAccount, type AccountSocket } from './peer.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
+import type { Edit } from './file-patch.ts';
 import { FileFault, requireFile, sha256, type FileRef } from './file-policy.ts';
 
 export type Metadata = {
@@ -163,6 +164,7 @@ export async function attachStore(
   try {
     const reported = z
       .strictObject({
+        protocol: z.literal(6),
         uid: z.literal(uid),
         locations: z.array(location).length(roots.length),
       })
@@ -186,8 +188,14 @@ export async function attachStore(
       for (;;) {
         if (!signal.aborted) await delay(30);
         const result = await send<unknown>({ op: 'poll', token, cancel: signal.aborted });
-        if (result !== null) return { result, version };
+        if (result !== null) return { result, version, token };
       }
+    },
+    async forgetLogs(tokens: string[]) {
+      await send<void>({ op: 'forget-logs', tokens });
+    },
+    async filterLog(token: string, filter: string) {
+      return send<unknown>({ op: 'filter-log', token, filter });
     },
     inspect: (ref: FileRef, mutation: boolean) => send<Metadata>({ op: 'inspect', ref, mutation }),
     list: (ref: CheckedRef, maxEntries?: number) => send<string[]>({ op: 'list', ref, maxEntries }),
@@ -205,6 +213,8 @@ export async function attachStore(
         length: data.length,
         sha256: sha256(data),
       }),
+    patch: (ref: CheckedRef, edits: Edit[], before: string, data: Buffer) =>
+      send<void>({ op: 'patch', ref, edits, before, length: data.length, sha256: sha256(data) }),
     move: (ref: CheckedRef, dest: CheckedRef) => send<void>({ op: 'move', ref, dest }),
     remove: (ref: CheckedRef, directory: boolean) =>
       send<void>({ op: directory ? 'rmdir' : 'unlink', ref }),

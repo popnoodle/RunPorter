@@ -19,7 +19,7 @@
 | 阶段 2 Linux 命令 | [命令预检](../apps/runporter/src/commands.ts)核对固定任务、工作副本和执行版本。[Linux 执行器](../apps/runporter/src/linux-command.py)使用 Landlock、命名空间和 seccomp，支持按请求取消、超时回收和逐文件审批回写。 | 验收覆盖 Debian x86_64。仅支持有界输入快照、系统运行时和已有目录内的文件产物。Linux arm64 与实时输入仍待验收。 |
 | 阶段 2 macOS 命令 | [macOS 执行器](../apps/runporter/src/darwin-command.py)使用独立工作副本、Seatbelt 和进程组监管。预检和实际启动均验证隔离。普通命令与固定任务复用审批、取消和产物回写流程。 | 已验证 macOS 26.6.2 arm64。依赖私有接口，内存按组采样。同 UID 测试夹具未覆盖生产多账号，Intel Mac、Windows 和实时输入尚未验收。 |
 | 阶段 3 无界面运行 | [服务与设备](../apps/runporter/src/runtime.ts)使用独立配置和凭据目录。[打包脚本](../scripts/package-runporter.mjs)生成可脱离仓库安装的 POSIX 包，已在 Linux 完成多账号端到端测试。 | 尚未验收 Windows 后端和全部架构。保留原仓库的 Desktop 与兼容测试，独立包不依赖 Desktop。 |
-| 阶段 4 CLI 与宿主 | [文件 CLI](../apps/runporter/bin/request.ts)和[受限 MCP](../apps/runporter/bin/mcp.ts)复用请求入口。模拟宿主及[真实 Codex 交互验收](runporter-headless.md#codex-交互验收记录)均通过。 | 真实调用覆盖 Linux 同机和 Linux 到 Mac 跨机读取、单次批准的固定任务及路径拒绝。宿主主动拒绝和 macOS 多账号仍待验收。 |
+| 阶段 4 CLI 与宿主 | [文件 CLI](../apps/runporter/bin/request.ts)和[受限 MCP](../apps/runporter/bin/mcp.ts)复用请求入口。模拟宿主及[真实 Codex 交互验收](runporter-headless.md#codex-交互验收记录)均通过。 | 真实调用覆盖 Linux 同机和 Linux 到 Mac 跨机读取、单次批准的固定任务及路径拒绝。本机和 Google VPS 上的 Codex 另已通过[隔离写入、Clang 编译与诊断修复](runporter-macos.md#隔离补丁与编译验收)。macOS 多账号仍待验收。 |
 
 ### 跨机验收记录
 

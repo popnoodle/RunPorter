@@ -23,25 +23,103 @@ def require(condition, code="missing-isolation"):
         raise Refusal(code)
 
 
+class OutputLimit(Refusal):
+    """Only a registered task's stdout/stderr can have a replayable failure."""
+    def __init__(self, buffers):
+        stdout, stderr = list(buffers.values())[:2]
+        self.result = dict(exitCode=125, truncated=True, failure="output-limit", changes=[],
+                           stdout=base64.b64encode(stdout).decode(),
+                           stderr=base64.b64encode(stderr).decode())
+
+
+class Archive:
+    """Two private circular streams, opened outside the job's filesystem.
+
+    Like CCDT, read across the rotation boundary. One unlinked fd per stream
+    avoids named logs or inherited access, and splits writes at the exact cap.
+    The shared open-file offset survives supervisor exit.
+    """
+    def __init__(self, limit):
+        require(type(limit) is int and 0 < limit <= 8 << 20, "limit")
+        self.limit = limit
+        self.expires = 0.0
+        self.fds = []
+        try:
+            for _ in range(2):
+                fd, path = tempfile.mkstemp(dir="/private/tmp" if sys.platform == "darwin" else "/tmp")
+                self.fds.append(fd)
+                os.unlink(path)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        while self.fds:
+            os.close(self.fds.pop())
+
+    def append(self, stream, data):
+        fd = self.fds[stream]
+        while data:
+            pos = os.lseek(fd, 0, os.SEEK_CUR)
+            if pos == self.limit:
+                pos = os.lseek(fd, 0, os.SEEK_SET)
+            n = os.write(fd, data[:self.limit - pos])
+            require(n > 0, "log-write")
+            data = data[n:]
+
+    def filtered(self, needle):
+        # Search backwards in bounded byte strings. Never turn millions of
+        # empty lines into objects or ship an entire archive over worker IPC.
+        require(isinstance(needle, str) and 0 < len(needle) <= 512 and "\n" not in needle, "filter")
+        needle = needle.encode()
+        def read(fd):
+            cursor = os.lseek(fd, 0, os.SEEK_CUR)
+            data = os.pread(fd, self.limit - cursor, cursor) + os.pread(fd, cursor, 0)
+            remaining = 256 << 10
+            end = len(data)
+            parts = []
+            while remaining > 0:
+                match = data.rfind(needle, 0, end)
+                if match < 0:
+                    break
+                start = data.rfind(b"\n", 0, match) + 1
+                stop = data.find(b"\n", match, end)
+                stop = end if stop < 0 else stop + 1
+                line = data[max(start, stop - remaining):stop]
+                parts.append(line)
+                remaining -= len(line)
+                end = start
+            return base64.b64encode(b"".join(reversed(parts))).decode()
+        return dict(stdout=read(self.fds[0]), stderr=read(self.fds[1]))
+
+
 class Capture:
-    """Rotate the two task streams independently. Never write raw logs to disk."""
+    """Rotate the two task streams independently. Disk retention is opt-in."""
     def __init__(self, job, pipes):
         self.task = job["outputs"] is not None
         self.streams = [fd for fd, _ in pipes[:2]]
         self.totals = {fd: 0 for fd in self.streams}
         self.truncated = False
+        self.archive = job.get("_archive")
 
     def append(self, buffers, fd, data):
         dest = buffers[fd]
-        dest.extend(data)
         if not self.task or fd not in self.streams:
+            dest.extend(data)
             require(len(dest) <= MAX_STREAM, "output-limit")
             return
+        room = (32 << 20) - self.totals[fd]
+        overflow = len(data) > room
+        data = data[:room]
+        dest.extend(data)
+        if self.archive:
+            self.archive.append(self.streams.index(fd), data)
         self.totals[fd] += len(data)
-        require(self.totals[fd] <= 32 << 20, "output-limit")
         if len(dest) > 256 << 10:
             del dest[:len(dest) - (256 << 10)]
             self.truncated = True
+        if overflow:
+            raise OutputLimit(buffers)
 
 
 def input_bytes(job):
@@ -148,13 +226,42 @@ class Jobs:
     def __init__(self, mode, supervise):
         self.supervise = supervise
         self.mode = mode
+        self.archives = {}
+
+    def forget(self, token):
+        archive = self.archives.pop(token, None)
+        if archive:
+            archive.close()
+
+    def prune(self):
+        # Bound retention even with an idle broker or a lost cleanup request.
+        now = time.monotonic()
+        for token, archive in list(self.archives.items()):
+            if archive.expires <= now:
+                self.forget(token)
+        if self.archives:
+            return min(a.expires for a in self.archives.values()) - now
+        return None
+
+    def filtered(self, token, needle):
+        self.prune()
+        archive = self.archives.get(token)
+        return archive.filtered(needle) if archive else None
 
     def start(self, job, program, cwd):
         require(self.current is None, "busy")
         require(job["isolated"] or self.mode == "off", "missing-isolation")
         token = os.urandom(16).hex()
         result = temporary_fd("result")
+        archive = None
         try:
+            if job.get("diskLogs") and not job["probe"]:
+                require(job["isolated"] and job["outputs"] is not None)
+                # Reserve the whole job before starting. At most two retained
+                # pairs including the active writer per workspace worker.
+                while len(self.archives) >= 2:
+                    self.forget(next(iter(self.archives)))
+                archive = Archive(job["logBytes"])
             cancel, writer = os.pipe()
             try:
                 pid = os.fork()
@@ -162,14 +269,24 @@ class Jobs:
                 os.close(cancel)
                 os.close(writer)
                 raise
-        except OSError:
+        except (OSError, Refusal):
             os.close(result)
+            if archive:
+                archive.close()
             raise
         if not pid:
             try:
-                close_except({0, 1, 2, program, cwd, cancel, result})
+                keep = {0, 1, 2, program, cwd, cancel, result}
+                if archive:
+                    keep.update(archive.fds)
+                    job["_archive"] = archive
+                close_except(keep)
                 try:
                     data = {"ok": self.supervise(job, program, cwd, cancel)}
+                except OutputLimit as error:
+                    # Both platform supervisors tear down their process tree
+                    # before this point. Never collect outputs on overflow.
+                    data = {"ok": error.result}
                 except Refusal as error:
                     data = {"error": str(error)}
                 except BaseException:
@@ -178,12 +295,12 @@ class Jobs:
             finally:
                 os._exit(0)
         os.close(cancel)
-        self.current = (token, pid, writer, result, time.monotonic() + job["timeoutSeconds"] + 5)
+        self.current = (token, pid, writer, result, time.monotonic() + job["timeoutSeconds"] + 5, archive)
         return token
 
     def poll(self, token, stop=False):
         require(self.current and self.current[0] == token, "stale-job")
-        _, pid, writer, result, deadline = self.current
+        _, pid, writer, result, deadline, archive = self.current
         if stop or time.monotonic() > deadline:
             try:
                 os.write(writer, b"x")
@@ -197,14 +314,23 @@ class Jobs:
             value = json.loads(os.pread(result, 2 * 1024 * 1024, 0))
             if "error" in value:
                 raise Refusal(value["error"])
-            return value["ok"]
+            response = value["ok"]
+            if archive and not stop:
+                archive.expires = time.monotonic() + 600
+                self.archives[token] = archive
+                archive = None
+            return response
         except (ValueError, KeyError, TypeError):
             # A lost supervisor cannot vouch for completion or for an exit code.
             raise Refusal("executor-unavailable") from None
         finally:
             os.close(result)
+            if archive:
+                archive.close()
 
     def close(self):
+        for token in list(self.archives):
+            self.forget(token)
         if self.current:
             try:
                 self.poll(self.current[0], True)

@@ -1,3 +1,5 @@
+import type { FileInfo } from './files.ts';
+import type { Operation } from './file-policy.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { privateDatabase } from './registry.ts';
@@ -35,6 +37,25 @@ export type Authorization = {
   choice: 'once' | 'session' | 'reuse' | 'deny' | 'allow';
   approverUid?: number;
 };
+
+export function resultAudit(request: Operation, info: FileInfo, inputDigest: string) {
+  if (info.kind === 'executed' && request.action === 'run')
+    return {
+      manifest: info.manifest,
+      draftRevision: info.draftRevision,
+      viewError: info.viewError,
+    };
+  if (info.kind === 'patched' && request.action === 'apply_patch')
+    return {
+      baseVersion: request.version,
+      patchSha256: inputDigest,
+      resultSha256: info.sha256,
+      draftRevision: info.draftRevision,
+    };
+  if (info.kind === 'discarded' && request.action === 'discard_draft')
+    return { previousRevision: request.draftRevision, draftRevision: info.draftRevision };
+  return {};
+}
 
 // Both ends keep their own ledger. A unique insert before dispatch/commit is the
 // only way to start an operation. Never store payloads or absolute client paths.
@@ -149,6 +170,24 @@ export function fileJournal(directory: string, policy: FilePolicy) {
       }
       requireFile(changed, 'duplicate');
     },
+    // Only bounded metadata is persisted. Never store diffs, file bytes or log text.
+    annotate(
+      id: string,
+      fields: {
+        readApproverUid?: number;
+        readVersion?: string;
+        cleanupError?: boolean;
+      },
+    ) {
+      try {
+        const result = db
+          .prepare("UPDATE requests SET audit=json_patch(coalesce(audit,'{}'),?) WHERE id=?")
+          .run(JSON.stringify(fields), id);
+        if (!result.changes) throw new Error();
+      } catch {
+        throw new FileFault('audit-unavailable');
+      }
+    },
     authorize(id: string, decision: Authorization, reason: string, executorUid?: number) {
       try {
         const changed = db
@@ -176,13 +215,14 @@ export function fileJournal(directory: string, policy: FilePolicy) {
       reason: string | null = null,
       removed = 0,
       exitCode?: number,
+      audit?: ReturnType<typeof resultAudit>,
     ) {
       try {
         const result = db
           .prepare(
             "UPDATE requests SET state=?,reason=?,finished=?,removed=?,audit=json_patch(coalesce(audit,'{}'),?) WHERE id=? AND state IN ('running','pending')",
           )
-          .run(state, reason, Date.now(), removed, JSON.stringify({ exitCode }), id);
+          .run(state, reason, Date.now(), removed, JSON.stringify({ exitCode, ...audit }), id);
         if (!result.changes) throw new Error();
       } catch {
         throw new FileFault('unknown', removed, id);

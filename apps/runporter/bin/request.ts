@@ -23,6 +23,8 @@ export const fileUsage = [
   'runporter batch-read <device> <workspace> <path...> [--offset N --limit N]',
   'runporter search <device> <workspace> <path> <literal> [--context N --offset N --limit N]',
   'runporter create|write|upload|patch <device> <workspace> <path> --input <file|-> [--if-match <sha256>]',
+  'runporter apply-patch <device> <workspace> <path> --version HEX --input <file|->',
+  'runporter discard-draft <device> <workspace> --draft-revision UUID',
   'runporter move <device> <workspace> <path> <to>',
   'runporter delete <device> <workspace> <path> [--recursive]',
   'runporter admin status|revoke <service-uid> <management.sock>',
@@ -137,6 +139,14 @@ export async function request(device?: string, workspace?: string) {
 
 export function parseFile([action, device, workspace, ...args]: string[]) {
   if (!device || !workspace) throw new Error('target');
+  if (action === 'discard-draft') {
+    if (args.length !== 2 || args[0] !== '--draft-revision') throw new Error('arguments');
+    return {
+      device,
+      workspace,
+      operation: fileRequest.parse({ action: 'discard_draft', path: '.', draftRevision: args[1] }),
+    };
+  }
   if (action === 'status') {
     if (args.length !== 1) throw new Error('status');
     return { device, workspace, requestId: z.uuid().parse(args[0]) };
@@ -175,7 +185,7 @@ export function parseFile([action, device, workspace, ...args]: string[]) {
     }
   }
   const operation = (action === 'patch' ? patchDraft : fileRequest).parse({
-    action: action === 'batch-read' ? 'read' : action,
+    action: action === 'batch-read' ? 'read' : action === 'apply-patch' ? 'apply_patch' : action,
     ...view,
     ...(values.version !== undefined ? { version: values.version } : {}),
     ...(action === 'batch-read' ? { additional: positionals.slice(1) } : {}),
@@ -212,17 +222,14 @@ export async function submit(
     if (operation.action === 'patch' && !operation.ifMatch) {
       const current = await channel.call({
         type: 'file',
-        operation: { action: 'read', path: operation.path },
+        operation: { action: 'digest', path: operation.path },
       });
       if (current.error) {
         console.error(JSON.stringify(current));
         return 1;
       }
       const content = current.result.info;
-      if (
-        content.kind !== 'content' ||
-        sha256(Buffer.from(current.result.data, 'base64')) !== content.sha256
-      )
+      if (content.kind !== 'digest' || !/^[a-f0-9]{64}$/.test(content.sha256))
         throw new Error('digest');
       operation = { ...operation, ifMatch: content.sha256 };
     }
@@ -236,7 +243,17 @@ export async function submit(
     if (type === 'command') {
       if (info.kind !== 'executed') throw new Error('wrong-reply');
       if (info.logId)
-        console.error(JSON.stringify({ logId: info.logId, truncated: info.truncated }));
+        console.error(
+          JSON.stringify({
+            logId: info.logId,
+            exitCode: info.exitCode,
+            truncated: info.truncated,
+            failure: info.failure,
+            draftRevision: info.draftRevision,
+            manifest: info.manifest,
+            viewError: info.viewError,
+          }),
+        );
       output(process.stdout, info.stdout);
       output(process.stderr, info.stderr);
       for (const write of info.writes)
@@ -244,6 +261,7 @@ export async function submit(
           console.error(JSON.stringify({ error: write.error, requestId: write.requestId }));
           return 1;
         }
+      if (operation.action === 'run' && operation.logId) return 0;
       return info.exitCode < 0 ? 128 - info.exitCode : info.exitCode;
     }
     if (info.kind === 'window' && !json) {

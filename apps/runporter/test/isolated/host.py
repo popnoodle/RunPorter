@@ -1,15 +1,17 @@
 """Exercise the installed stdio adapter as a simulated model host. No model calls."""
 import json
 import os
+import re
 import select
 import subprocess
 import sys
 
 
-def exercise(node, install, uid, path, proof=None, *, report=False, mac=False):
+def exercise(node, install, uid, path, proof=None, *, report=False, mac=False, build=False):
     env = {"PATH": "/usr/bin:/bin", "RUNPORTER_SERVICE_UID": str(uid), "RUNPORTER_SOCKET": path,
            "RUNPORTER_FIXTURE_SECRET": "not-for-the-device"}
-    proc = subprocess.Popen([node, install + "/bin/runporter", "mcp", "--task", "check"],
+    proc = subprocess.Popen([node, install + "/bin/runporter", "mcp", "--task", "check"] +
+                            (["--allow-patch"] if build else []),
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, cwd="/")
     seq = 0
 
@@ -41,11 +43,50 @@ def exercise(node, install, uid, path, proof=None, *, report=False, mac=False):
         assert info["serverInfo"]["name"] == "runporter"
         request("notifications/initialized", {}, True)
         catalog = request("tools/list", {})["result"]["tools"]
-        assert {t["name"] for t in catalog} == {
-            "runporter_" + name for name in ("devices", "read", "list", "stat", "search", "batch_read", "run", "task_log")}
+        names = {"devices", "read", "list", "stat", "search", "batch_read", "run", "task_log"}
+        if build:
+            names.add("apply_patch")
+        assert {t["name"] for t in catalog} == {"runporter_" + name for name in names}
         device, = tool("devices", {})["devices"]
         assert device["alias"] == ("test-mac" if mac else "test-linux") and device["phase"] == "verified"
         target = {"device": device["alias"], "workspace": device["workspace"]}
+        if build:
+            source = dict(target, path="main.c")
+            read = tool("read", source)
+            before = read["text"].splitlines()[0]
+            old = "#define ANSWER (40 + LEGACY_BONUS)"
+            def change(version, original, replacement):
+                return dict(source, version=version,
+                            diff=f"@@ -1 +1 @@\n-{original}\n+{replacement}\n")
+            first = tool("apply_patch", change(read["version"], before, old))
+            assert first["info"]["isolated"]
+            task = dict(target, task="check", tail=1)
+            unpinned = tool("run", task, True)
+            assert unpinned["error"] == "draft-revision-required"
+            pinned = dict(task, draftRevision=first["info"]["draftRevision"])
+            failed = tool("run", pinned, True)
+            assert failed["draftRevision"] == pinned["draftRevision"]
+            assert "exitCode" in failed, failed.get("error")
+            assert failed["exitCode"] == 1 and failed["truncated"] and not failed["writes"], failed
+            assert "BUILD_BONUS" not in failed["stderr"]
+            log = tool("task_log", dict(task, logId=failed["logId"], filter="error:", tail=5))
+            assert not log["writes"] and log["logId"] == failed["requestId"]
+            name = re.search(r"BUILD_BONUS_[0-9a-f]{8}", log["stderr"])[0]
+            fix = tool("apply_patch", change(first["info"]["version"], old, old.replace("LEGACY_BONUS", name)))
+            stale = tool("run", pinned, True)
+            assert stale["error"] == "conflict"
+            run = tool("run", dict(task, draftRevision=fix["info"]["draftRevision"]))
+            assert failed["manifest"] == log["manifest"] != run["manifest"]
+            assert run["draftRevision"] == fix["info"]["draftRevision"]
+            assert run["exitCode"] == 0 and not run["writes"]
+            denied = tool("read", dict(target, path="private/file"), True)
+            blocked = tool("apply_patch", dict(change(read["version"], before, old), path="proof.txt"), True)
+            assert denied["error"] == "explicit-deny" and blocked["error"] == "patch-disabled"
+            records = dict(read=read, patch=first, failed=failed, log=log, fix=fix, run=run,
+                           denied=denied, blocked=blocked, unpinned=unpinned, stale=stale)
+            print(json.dumps(dict(proof=run["stdout"].strip(),
+                                  **{k: v["requestId"] for k, v in records.items()})), flush=True)
+            return
         if not report:
             assert "proof.txt" in tool("list", dict(target, path="."))["info"]["entries"]
         read = tool("read", dict(target, path="proof.txt"))
@@ -87,7 +128,9 @@ def exercise(node, install, uid, path, proof=None, *, report=False, mac=False):
 
 
 if __name__ == "__main__":
-    if sys.argv[5:] in (["--report"], ["--mac-report"]):
+    if sys.argv[5:] == ["--build-report"]:
+        exercise(*sys.argv[1:5], report=True, mac=True, build=True)
+    elif sys.argv[5:] in (["--report"], ["--mac-report"]):
         exercise(*sys.argv[1:5], report=True, mac=sys.argv[5] == "--mac-report")
     else:
         exercise(*sys.argv[1:])

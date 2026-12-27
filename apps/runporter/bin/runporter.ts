@@ -30,6 +30,8 @@ const caller =
     'write',
     'delete',
     'patch',
+    'apply-patch',
+    'discard-draft',
     'move',
   ].includes(command) ||
   (command === 'status' && !!uid);
@@ -47,7 +49,7 @@ if (caller) {
 }
 const usage = 'runporter approvals <service-uid> <absolute-path-to-approvals.sock>';
 const help =
-  'list | show <request-id> | once <request-id> | session <request-id> | deny <request-id> | quit';
+  'list | show <request-id> [page] | once <request-id> | session <request-id> | deny <request-id> | quit';
 async function approvals() {
   const socket = await connectAccount({ uid: Number(uid), socket: path });
   const output = createInterface({ input: socket, terminal: false });
@@ -73,7 +75,8 @@ async function approvals() {
         const [type, requestId, ...more] = line.trim().split(/\s+/);
         if (type === 'quit') break;
         if (
-          more.length ||
+          (more.length &&
+            !(type === 'show' && more.length === 1 && /^[1-9][0-9]*$/.test(more[0]))) ||
           !(type === 'list'
             ? requestId === undefined
             : ['once', 'session', 'deny', 'show'].includes(type) && requestId)
@@ -81,7 +84,10 @@ async function approvals() {
           display({ help });
           continue;
         }
-        socket.write(JSON.stringify({ type, requestId }) + '\n');
+        socket.write(
+          JSON.stringify({ type, requestId, page: more.length ? Number(more[0]) : undefined }) +
+            '\n',
+        );
         display(await receive());
       }
     } finally {

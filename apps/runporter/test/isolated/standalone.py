@@ -187,9 +187,10 @@ def check(stack):
     }
     if not BRIDGE:
         write(3, workspace / "large.txt", b"0123456789abcdef\n" * 80000 + b"MATCH\nend\n")
+        write(3, workspace / "big.txt", b"before\n" + b"x" * (5 << 20) + b"\n")
         task["snapshot"] = {"inputs": ["proof.txt"]}
-        config["policy"]["commands"]["tasks"]["verbose"] = dict(task, args=[
-            "-c", "yes progress | head -n 40000; echo ERROR-1; echo ERROR-2; echo last"])
+        config["policy"]["commands"]["tasks"]["verbose"] = dict(task, diskLogs=True, args=[
+            "-c", "echo ERROR-1; echo ERROR-2; yes progress | head -n 40000; echo last"])
         project = root / "second"
         project.mkdir(mode=0o700)
         os.chown(project, 7, 7)
@@ -267,6 +268,10 @@ def check(stack):
         client("delete", "copied")
         client("create", "notes", "--input", "-", content=b"before\n")
         client("patch", "notes", "--input", "-", content=b"@@ -1 +1 @@\n-before\n+after\n")
+        client("patch", "big.txt", "--input", "-", content=b"@@ -1 +1 @@\n-before\n+after\n")
+        assert client("read", "big.txt", "--limit", "1") == b"after\n"
+        assert b"limit" in client("download", "big.txt", success=False)
+        print("PASS small CLI diff on >5 MiB input, whole-file download still capped", flush=True)
         assert json.loads(client("search", "notes", "after"))["info"]["matches"][0]["line"] == 1
         assert b"conflict" in client("write", "notes", "--if-match", "0" * 64, "--input", "-",
                                      content=b"wrong", success=False)

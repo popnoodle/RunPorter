@@ -7,6 +7,7 @@ import {
   jsonByteLength,
 } from './views.ts';
 export {
+  BG_LOG_FILE_LIMIT,
   MAX_BG_LOG_BYTES,
   MAX_BG_LOG_LINES,
   MAX_BG_COMMAND_PREVIEW_LENGTH,
@@ -29,7 +30,6 @@ export const MAX_BG_CWD_LENGTH = 1024;
 // UTF-8 byte budget for a serialized `bg.offer` frame (`JSON.stringify(offer)`). Exited records are evicted
 // oldest-first when needed to stay within this budget.
 export const MAX_BG_OFFER_BYTES = 160 * 1024;
-export const BG_LOG_FILE_LIMIT = 8 * 1024 * 1024;
 
 // Service names double as log filenames under the client's data directory: forbid `..` as well as path
 // separators so a name can never escape that directory.

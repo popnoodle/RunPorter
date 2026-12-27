@@ -64,3 +64,53 @@ test('MCP task requires a startup allowlist and has no parameter, network or cwd
     );
   }
 });
+
+test('MCP apply_patch is opt-in, single-file, version-bound, and cannot request publication', async (t) => {
+  const client = await connect(t, ['--allow-patch', '--task', 'check']);
+  const { tools } = await client.listTools();
+  const patch = tools.find((tool) => tool.name === 'runporter_apply_patch');
+  assert(patch && patch.annotations?.destructiveHint && !patch.annotations.readOnlyHint);
+  assert(!tools.some((tool) => /_(write|delete|upload|exec|create)$/.test(tool.name)));
+  const args = {
+    device: 'test',
+    workspace: 'demo',
+    path: 'main.c',
+    version: 'a'.repeat(64),
+    diff: '@@ -1 +1 @@\n-a\n+b\n',
+  };
+  for (const change of [
+    { path: '/tmp/probe' },
+    { path: '../probe' },
+    { version: undefined },
+    { version: 'bad' },
+    { diff: '\0' },
+    { publish: true },
+    { action: 'write' },
+    { input: 'file' },
+  ]) {
+    await assert.rejects(client.callTool({ name: patch.name, arguments: { ...args, ...change } }));
+  }
+  const ordinary = await connect(t, ['--task', 'check']);
+  await assert.rejects(ordinary.callTool({ name: patch.name, arguments: args }));
+});
+
+test('MCP never exposes discard or lets a replay select a different draft', async (t) => {
+  const client = await connect(t, ['--task', 'check', '--allow-patch']);
+  const { tools } = await client.listTools();
+  assert(!tools.some((t) => t.name.includes('discard')));
+  assert(tools.find((t) => t.name === 'runporter_run')?.inputSchema.properties?.draftRevision);
+  const target = { device: 'mac', workspace: 'demo', task: 'check' };
+  await assert.rejects(
+    client.callTool({ name: 'runporter_run', arguments: { ...target, draftRevision: 'other' } }),
+  );
+  await assert.rejects(
+    client.callTool({
+      name: 'runporter_task_log',
+      arguments: {
+        ...target,
+        logId: 'd89222a8-cba2-4d47-80f2-339196d22b56',
+        draftRevision: 'd89222a8-cba2-4d47-80f2-339196d22b56',
+      },
+    }),
+  );
+});

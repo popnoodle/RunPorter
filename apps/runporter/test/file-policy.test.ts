@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -117,20 +118,33 @@ test(
     await store.put(checked, Buffer.from('fresh'));
     assert.equal(readFileSync(file, 'utf8'), 'untouched');
     assert.equal(readFileSync(join(root, 'hard'), 'utf8'), 'fresh');
-    mkdirSync(join(root, 'sub'));
+    mkdirSync(join(root, 'sub'), { mode: 0o700 });
     const missing = ref('sub/f');
     const before = await store.inspect(missing, true);
     renameSync(join(root, 'sub'), join(root, 'old'));
-    mkdirSync(join(root, 'sub'));
+    mkdirSync(join(root, 'sub'), { mode: 0o700 });
     await assert.rejects(
       store.put({ ...missing, version: before.version }, Buffer.from('oops')),
       /conflict/,
     );
     renameSync(root, join(dir, 'old-root'));
-    mkdirSync(root);
+    mkdirSync(root, { mode: 0o700 });
     await assert.rejects(store.inspect(ref('.'), false), /conflict/);
   },
 );
+
+test('a group-writable parent stays read-only regardless of the login umask', posix, async (t) => {
+  const { root } = directory(t);
+  const store = await openStore([root]);
+  t.after(() => store.close());
+  const parent = join(root, 'shared');
+  mkdirSync(parent, { mode: 0o700 });
+  chmodSync(parent, 0o770);
+  const ref = { root: 0, path: 'shared/name' };
+  assert.equal((await store.inspect(ref, false)).kind, 'missing');
+  await assert.rejects(store.inspect(ref, true), /shared-parent/);
+  assert(!existsSync(join(parent, 'name')));
+});
 
 test(
   'spelling must be canonical on a case-insensitive volume',

@@ -1,3 +1,4 @@
+import { truncateBgCommandPreview } from '../../../packages/protocol/src/views.ts';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { FileFault, requireFile, sha256, commandSpec, type Operation } from './file-policy.ts';
@@ -22,6 +23,15 @@ export const review = z.strictObject({
   destinationVersion: digest.optional(),
   treeCount: z.int().nonnegative(),
   manifest: digest.optional(),
+  draftRevision: z.uuid().optional(),
+  readGate: z.literal(true).optional(),
+  patch: z
+    .strictObject({
+      hunks: z.int().positive().max(65536),
+      additions: z.int().nonnegative().max(65536),
+      deletions: z.int().nonnegative().max(65536),
+    })
+    .optional(),
   reason: z.string().regex(/^[a-z-]{1,48}$/),
   change: z
     .strictObject({
@@ -62,8 +72,8 @@ export function textChange(before: Buffer, after: Buffer) {
     added = next.slice(start, last);
   return {
     line,
-    removed: removed.slice(0, 4096),
-    added: added.slice(0, 4096),
+    removed: truncateBgCommandPreview(removed, 4096).command,
+    added: truncateBgCommandPreview(added, 4096).command,
     truncated: removed.length > 4096 || added.length > 4096,
   };
 }
@@ -73,7 +83,7 @@ export function previewBytes(bytes: Buffer) {
   return {
     length: bytes.length,
     sha256: sha256(bytes),
-    text: printable ? text.slice(0, 4096) : null,
+    text: printable ? truncateBgCommandPreview(text, 4096).command : null,
     truncated: printable && text.length > 4096,
   };
 }
@@ -104,7 +114,33 @@ type Answer = {
   check: () => void;
   complete: (success: boolean) => void;
 };
-type Entry = { details: Pending; decide: (choice: Choice) => void };
+type Entry = {
+  details: Pending;
+  decide: (choice: Choice) => void;
+  pages: string[];
+  seen: Set<number>;
+};
+
+// Use the exact immutable input already held by the broker. Only the local
+// approver sees the pages. Never send them in receipts or persist their text.
+function patchPages(details: Details, input?: Buffer) {
+  if (!details.patch) return [];
+  requireFile(
+    input && input.length === details.length && sha256(input) === details.sha256,
+    'invalid-review',
+  );
+  let diff = input.toString('utf8');
+  requireFile(diff.length && Buffer.from(diff).equals(input), 'invalid-review');
+  const pages: string[] = [];
+  while (diff) {
+    // CCDT's UTF-16 safe splitter also handles a single very long line.
+    const { command: text, truncated } = truncateBgCommandPreview(diff, 4096);
+    const end = truncated && text.lastIndexOf('\n') >= 0 ? text.lastIndexOf('\n') + 1 : text.length;
+    pages.push(text.slice(0, end));
+    diff = diff.slice(end);
+  }
+  return pages;
+}
 
 // The only creator of these handles in the service is the authenticated local
 // listener. Sessions are live connections, never tokens supplied by a requester.
@@ -137,8 +173,18 @@ export function approvalDesk(timeoutMs = 90000, rememberMs = 300000) {
           expires: d.expires,
         }));
       },
-      show(id: string) {
-        return structuredClone(lookup(id).details);
+      show(id: string, page = 1) {
+        const { details, pages, seen } = lookup(id);
+        requireFile(
+          Number.isSafeInteger(page) && page >= 1 && page <= (pages.length || 1),
+          'invalid-page',
+        );
+        const result = structuredClone(details);
+        if (pages.length) seen.add(page);
+        return {
+          ...result,
+          diff: pages.length ? { page, pages: pages.length, text: pages[page - 1] } : undefined,
+        };
       },
       decide(id: string, choice: Choice) {
         const item = lookup(id);
@@ -146,6 +192,7 @@ export function approvalDesk(timeoutMs = 90000, rememberMs = 300000) {
           choice === 'once' || choice === 'deny' || (choice === 'session' && item.details.reusable),
           'invalid-choice',
         );
+        requireFile(choice === 'deny' || item.seen.size === item.pages.length, 'incomplete-review');
         item.decide(choice);
       },
       close() {
@@ -171,7 +218,7 @@ export function approvalDesk(timeoutMs = 90000, rememberMs = 300000) {
       signal,
       started: (id: string) => notify?.(id, true),
       available: () => !!current && current.uid !== uid && !signal.aborted,
-      async approve(details: Details, lease: AbortSignal): Promise<Answer> {
+      async approve(details: Details, lease: AbortSignal, patchInput?: Buffer): Promise<Answer> {
         const owner = current;
         requireFile(owner && owner.uid !== uid, 'no-approver');
         const active = AbortSignal.any([signal, lease, owner.lifetime.signal]);
@@ -217,6 +264,7 @@ export function approvalDesk(timeoutMs = 90000, rememberMs = 300000) {
         };
         if (details.reusable && saved && !saved.signal.aborted && saved.until > Date.now())
           return answer('reuse');
+        const pages = patchPages(details, patchInput);
         const id = details.requestId;
         requireFile(!pending.has(id) && pending.size < 32, 'busy');
         return new Promise<Answer>((resolve, reject) => {
@@ -235,6 +283,8 @@ export function approvalDesk(timeoutMs = 90000, rememberMs = 300000) {
           }, timeoutMs);
           active.addEventListener('abort', cancel, { once: true });
           pending.set(id, {
+            pages,
+            seen: new Set(),
             details: { ...structuredClone(details), callerUid: uid, sessionId, expires },
             decide(choice) {
               stop();

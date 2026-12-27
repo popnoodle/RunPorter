@@ -5,13 +5,16 @@ import { realpathSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { z } from 'zod';
 import { commandPreflight, executed } from './commands.ts';
-import { previewBytes, textChange } from './approvals.ts';
-import { fileJournal, type Authorization, type FileJournal } from './file-journal.ts';
-import { applyPatch } from './file-patch.ts';
+import { previewBytes, textChange, type review } from './approvals.ts';
+import { fileJournal, resultAudit, type Authorization, type FileJournal } from './file-journal.ts';
+import { applyPatch, patchBase, type Edit } from './file-patch.ts';
+import { draftStore } from './drafts.ts';
 import {
   FileFault,
   requireFile,
   maxBytes,
+  maxDiffBytes,
+  maxPatchedBytes,
   sha256,
   takesInput,
   type FilePolicy,
@@ -35,7 +38,25 @@ const hex = z.string().regex(/^[0-9a-f]{64}$/);
 export const fileInfo = z.discriminatedUnion('kind', [
   executed,
   z.strictObject({
+    kind: z.literal('digest'),
+    length: z.int().nonnegative().max(maxPatchedBytes),
+    sha256: hex,
+  }),
+  z.strictObject({
+    kind: z.literal('patched'),
+    draftRevision: z.uuid(),
+    isolated: z.literal(true),
+    version: hex,
+    length: z.int().nonnegative().max(maxPatchedBytes),
+    sha256: hex,
+  }),
+  z.strictObject({
+    kind: z.literal('discarded'),
+    draftRevision: z.uuid(),
+  }),
+  z.strictObject({
     kind: z.literal('stat'),
+    draftRevision: z.uuid().optional(),
     type: z.enum(['file', 'directory']),
     size: z.int().nonnegative(),
     version: hex,
@@ -48,8 +69,13 @@ export const fileInfo = z.discriminatedUnion('kind', [
     files: z.array(z.strictObject({ path: z.string(), window: windowInfo })).max(16),
   }),
   z.strictObject({
-    kind: z.enum(['content', 'written']),
+    kind: z.literal('content'),
     length: z.int().nonnegative().max(maxBytes),
+    sha256: hex,
+  }),
+  z.strictObject({
+    kind: z.literal('written'),
+    length: z.int().nonnegative().max(maxPatchedBytes),
     sha256: hex,
   }),
   z.strictObject({ kind: z.literal('deleted'), removed: z.int().positive() }),
@@ -81,6 +107,9 @@ const snapshots = pool(64);
 // The same eight active text operations across every slot and client. A
 // staged operation allocates its read buffers only after approval.
 const textSlots = pool(8);
+const patchSlots = pool(4);
+const patchOperation = (r: Operation) =>
+  r.action === 'patch' || r.action === 'apply_patch' || r.action === 'digest';
 function reserve(plan?: CommandPlan) {
   const amount =
     plan?.command.isolated && !(plan.request.action === 'run' && plan.request.logId)
@@ -92,7 +121,9 @@ function reserve(plan?: CommandPlan) {
 export function snapshot(request: Operation, input?: Uint8Array) {
   requireFile(takesInput(request) === (input !== undefined), 'input-mode');
   requireFile(
-    input === undefined || (input instanceof Uint8Array && input.byteLength <= maxBytes),
+    input === undefined ||
+      (input instanceof Uint8Array &&
+        input.byteLength <= (request.action === 'apply_patch' ? maxDiffBytes : maxBytes)),
     'limit',
   );
   return input === undefined ? Buffer.alloc(0) : Buffer.from(input);
@@ -128,7 +159,9 @@ export async function bindFiles(
     'state-under-root',
   );
   const privateRoots = stateLocations(home ? [home, state] : [state]);
-  const store = await start();
+  const physical = await start();
+  const drafts = policy.isolatedPatches ? draftStore(physical) : undefined;
+  const store = drafts?.store ?? physical;
   let journal: FileJournal;
   try {
     requireFile(
@@ -153,7 +186,14 @@ export async function bindFiles(
     throw error;
   }
   const lifetime = new AbortController();
-  const logs = taskLogs();
+  const logs = taskLogs(store, (id) => {
+    try {
+      journal.annotate(id, { cleanupError: true });
+    } catch {
+      // The worker TTL still applies when the audit database is unavailable.
+      console.error('RunPorter log cleanup audit unavailable');
+    }
+  });
 
   async function inspect(ref: FileRef, mutation: boolean): Promise<Item> {
     const metadata = await store.inspect(ref, mutation);
@@ -165,6 +205,7 @@ export async function bindFiles(
     bytes?: Uint8Array,
     context: FileContext = { requestId: randomUUID(), generation: 0 },
     reviewing = false,
+    readVersion?: string,
   ) {
     const plan = policy.plan(input, reviewing);
     function related(input: unknown) {
@@ -177,21 +218,29 @@ export async function bindFiles(
     }
     const { request, mutation } = plan;
     const { requestId, generation, signal } = context;
+    const checkLease = drafts?.bind(generation);
+    const unchanged = request.action === 'apply_patch' ? drafts?.guardPatch() : undefined;
     const frozen = snapshot(request, bytes);
     const deadline = Date.now() + (reviewing ? 120000 : 30000);
     function active() {
+      checkLease?.();
+      unchanged?.();
       requireFile(!lifetime.signal.aborted && !signal?.aborted, 'cancelled');
       requireFile(Date.now() < deadline, 'expired');
     }
     active();
-    const source = await inspect(plan.source, mutation);
+    const physicalMutation =
+      mutation && request.action !== 'apply_patch' && request.action !== 'discard_draft';
+    if (request.action === 'discard_draft')
+      requireFile(drafts?.revision() === request.draftRevision, 'conflict');
+    const source = await inspect(plan.source, physicalMutation);
     const { metadata, ref } = source;
     if (context.guard !== undefined)
       requireFile(mutation && ref.version === context.guard, 'conflict');
     const destination = plan.destination && (await inspect(plan.destination, true));
     const exists = metadata.kind !== 'missing';
     const writing = takesInput(request);
-    if (!writing || request.action === 'patch') requireFile(exists, 'missing');
+    if (!writing || patchOperation(request)) requireFile(exists, 'missing');
     if (request.action === 'create') requireFile(!exists, 'exists');
     if (writing) requireFile(metadata.kind !== 'directory', 'type');
     if (request.action === 'list') requireFile(metadata.kind === 'directory', 'type');
@@ -204,12 +253,32 @@ export async function bindFiles(
       requireFile(metadata.kind === (request.recursive ? 'directory' : 'file'), 'type');
 
     let payload = frozen;
-    if ('ifMatch' in request && request.ifMatch) {
+    let edits: Edit[] | undefined;
+    let patch: ReturnType<typeof applyPatch>['summary'] | undefined;
+    let original: Buffer | undefined;
+    if (request.action === 'apply_patch' || request.action === 'patch') {
+      requireFile(metadata.links === 1, 'hard-link');
+      if (request.action === 'apply_patch')
+        requireFile(request.version === ref.version, 'conflict');
+      if (metadata.size > maxBytes) requireFile(frozen.length <= maxDiffBytes, 'limit');
+      if (policy.plan({ action: 'read', path: request.path }, reviewing).ask)
+        requireFile(readVersion === ref.version, 'conflict');
+      original = await patchBase(store, ref, metadata.size, active);
+      if (request.action === 'patch') requireFile(sha256(original) === request.ifMatch, 'conflict');
+      ({
+        payload,
+        edits,
+        summary: patch,
+      } = applyPatch(
+        original,
+        frozen,
+        request.action === 'apply_patch' ? request.path : undefined,
+      ));
+    } else if ('ifMatch' in request && request.ifMatch) {
       requireFile(exists && metadata.links === 1, 'conflict');
       policy.plan({ action: 'read', path: request.path });
       const original = await store.read(ref);
       requireFile(sha256(original) === request.ifMatch, 'conflict');
-      if (request.action === 'patch') payload = applyPatch(original, frozen);
     }
     const tree: Item[] = [];
     let visited = 0;
@@ -248,8 +317,9 @@ export async function bindFiles(
     active();
 
     // Approval must not disclose a previous version that the grant cannot read.
-    let previous: Buffer | undefined;
+    let previous = reviewing ? original : undefined;
     if (
+      !previous &&
       reviewing &&
       mutation &&
       metadata.kind === 'file' &&
@@ -274,6 +344,8 @@ export async function bindFiles(
       ask: plan.ask,
       treeCount: tree.length,
       manifest: tree.length ? sha256(JSON.stringify(tree)) : undefined,
+      patch,
+      ...(request.action === 'discard_draft' ? { draftRevision: request.draftRevision } : {}),
       before: previous && previewBytes(previous),
       change: previous && writing ? textChange(previous, payload) : undefined,
       after: reviewing && writing ? previewBytes(payload) : undefined,
@@ -287,9 +359,35 @@ export async function bindFiles(
           requireFile(checked.metadata.kind !== 'missing', 'missing');
           return result({
             kind: 'stat',
+            ...(drafts ? { draftRevision: drafts.revision() } : {}),
             type: checked.metadata.kind,
             size: metadata.size,
             version: ref.version,
+          });
+        }
+        case 'digest': {
+          requireFile(metadata.kind === 'file' && metadata.links === 1, 'type');
+          const data = await patchBase(store, ref, metadata.size, active);
+          return result({ kind: 'digest', length: data.length, sha256: sha256(data) });
+        }
+        case 'discard_draft': {
+          requireFile(drafts, 'patch-disabled');
+          active();
+          return result({
+            kind: 'discarded',
+            draftRevision: drafts.discard(request.draftRevision),
+          });
+        }
+        case 'apply_patch': {
+          requireFile(drafts, 'patch-disabled');
+          const { version, draftRevision } = await drafts.save(ref, payload, requestId, active);
+          return result({
+            kind: 'patched',
+            draftRevision,
+            isolated: true,
+            version,
+            length: payload.length,
+            sha256: sha256(payload),
           });
         }
         case 'read':
@@ -367,7 +465,9 @@ export async function bindFiles(
           }
           return result({ kind: 'deleted', removed });
         default:
-          await store.put(ref, payload);
+          if (request.action === 'patch' && (metadata.size > maxBytes || payload.length > maxBytes))
+            await store.patch(ref, edits!, request.ifMatch, payload);
+          else await store.put(ref, payload);
           return result({ kind: 'written', length: payload.length, sha256: sha256(payload) });
       }
     }
@@ -389,6 +489,7 @@ export async function bindFiles(
           journal.start(requestId, generation, plan, frozen.length, { executorUid: store.uid });
         let release: (() => void) | undefined;
         try {
+          if (request.action === 'digest' && !reviewing) release = patchSlots(1);
           if (
             request.action === 'search' ||
             request.action === 'list' ||
@@ -398,13 +499,20 @@ export async function bindFiles(
           if (reviewing) {
             // The store also reopens the checked descriptor chain at commit.
             for (const item of destination ? [source, destination] : [source]) {
-              const current = await inspect(item.ref, mutation);
+              const current = await inspect(item.ref, physicalMutation);
               requireFile(current.metadata.changed === item.metadata.changed, 'conflict');
             }
             active();
           }
           const response = await execute();
-          journal.finish(requestId, 'completed', null, removed);
+          journal.finish(
+            requestId,
+            'completed',
+            null,
+            removed,
+            undefined,
+            resultAudit(request, response.info, sha256(frozen)),
+          );
           return response;
         } catch (error) {
           const code = error instanceof FileFault ? error.code : 'operation-failed';
@@ -454,13 +562,16 @@ export async function bindFiles(
   ) {
     requireFile(context.guard === undefined, 'invalid-request');
     const { requestId, generation } = context;
+    const checkLease = drafts?.bind(generation);
     const signal = AbortSignal.any([lifetime.signal, ...(context.signal ? [context.signal] : [])]);
     const frozen = snapshot(plan.request, bytes);
     const deadline = Date.now() + (reviewing ? 120000 : 30000);
     const run = plan.request.action === 'run' ? plan.request : undefined;
+    const pin = run && !run.logId ? drafts?.pin(run.draftRevision) : undefined;
     const { details, execute } = run?.logId
       ? logs.replay(run, generation)
-      : await commandPreflight(policy, store, plan, frozen, signal);
+      : await commandPreflight(policy, store, plan, frozen, signal, pin);
+    pin?.check();
     requireFile(!signal.aborted, 'cancelled');
     requireFile(Date.now() < deadline, 'expired');
     let consumed = false;
@@ -477,17 +588,32 @@ export async function bindFiles(
         consumed = true;
         if (!reviewing)
           journal.start(requestId, generation, plan, frozen.length, { executorUid: store.uid });
+        let archive: string | undefined;
         try {
           requireFile(Date.now() < deadline, 'expired');
           const active = AbortSignal.any([signal, ...(channel ? [channel] : [])]);
-          const info = await execute(active);
-          if (run) logs.view(info, run, requestId, generation, details);
+          checkLease?.();
+          pin?.check();
+          // Even memory-only replay must revalidate the linked checkout.
+          if (run?.logId && policy.worktree) await store.inspect(plan.source, false);
+          const info = await execute(active, (token) => {
+            archive = token;
+          });
+          checkLease?.();
+          if (run) {
+            requireFile(!active.aborted, 'cancelled');
+            const retained = archive;
+            archive = undefined;
+            await logs.view(info, run, requestId, generation, details, active, retained);
+          }
+          const failed = !run?.logId && info.exitCode !== 0;
           journal.finish(
             requestId,
-            info.exitCode === 0 ? 'completed' : 'failed',
-            info.exitCode === 0 ? null : 'exit',
+            failed ? 'failed' : 'completed',
+            failed ? (info.failure ?? 'exit') : null,
             0,
             info.exitCode,
+            resultAudit(plan.request, info, sha256(frozen)),
           );
           return result(info);
         } catch (error) {
@@ -500,14 +626,21 @@ export async function bindFiles(
               code,
             );
           throw new FileFault(unknown ? 'unknown' : code);
+        } finally {
+          if (archive) logs.forget(requestId, archive);
         }
       },
     };
   }
 
   async function prepare(input: FileRequest, bytes?: Uint8Array, context?: FileContext) {
-    const { requestId, version, length, sha256, commit } = await build(input, bytes, context);
-    return { requestId, version, length, sha256, commit };
+    const release = patchSlots(patchOperation(input) ? 1 : 0);
+    try {
+      const { requestId, version, length, sha256, commit } = await build(input, bytes, context);
+      return { requestId, version, length, sha256, commit };
+    } finally {
+      release();
+    }
   }
 
   // A staged operation survives its preflight channel, never its device lease.
@@ -519,6 +652,7 @@ export async function bindFiles(
       ticket: string;
       connectionId: string;
       generation: number;
+      unlock?: (uid: number) => Promise<z.infer<typeof review> & { ticket: string }>;
       finish: (
         decision: Authorization,
         reason?: string,
@@ -526,18 +660,41 @@ export async function bindFiles(
       ) => Promise<FileResult>;
     }
   >();
+  // Only a live, single-use read ticket can enter the second phase.
   async function stage(
     input: Operation,
     bytes: Uint8Array | undefined,
     context: FileContext & { signal: AbortSignal; connectionId: string },
   ) {
+    return stageOperation(input, bytes, context);
+  }
+  async function stageOperation(
+    input: Operation,
+    bytes: Uint8Array | undefined,
+    context: FileContext & { signal: AbortSignal; connectionId: string },
+    readVersion?: string,
+  ): Promise<z.infer<typeof review> & { ticket: string }> {
     requireFile(staged.size < 16, 'busy');
     const command = isCommand(input) ? policy.commandPlan(input, true) : undefined;
-    const free = reserve(command);
+    const free = patchOperation(input) ? patchSlots(1) : reserve(command);
     try {
-      const prepared = command
-        ? await buildCommand(command, bytes, context, true)
-        : await build(input as FileRequest, bytes, context, true);
+      const patchPlan =
+        input.action === 'apply_patch' || input.action === 'patch'
+          ? policy.plan(input, true)
+          : undefined;
+      const read = patchPlan && { action: 'read' as const, path: patchPlan.request.path };
+      const gate = read && !readVersion && policy.plan(read, true).ask;
+      const held = gate ? snapshot(input, bytes) : undefined;
+      const unchanged = gate ? drafts?.guardPatch() : undefined;
+      // This phase only inspects metadata. No base read, context comparison,
+      // digest or change preview is allowed before explicit read approval.
+      const prepared = gate
+        ? await build(read!, undefined, context, true)
+        : command
+          ? await buildCommand(command, bytes, context, true)
+          : await build(input as FileRequest, bytes, context, true, readVersion);
+      if (gate && input.action === 'apply_patch')
+        requireFile(input.version === prepared.version, 'conflict');
       const { requestId, generation, connectionId, signal } = context;
       const { plan, details } = prepared;
       requireFile(staged.size < 16, 'busy');
@@ -545,10 +702,11 @@ export async function bindFiles(
         plan.ask || isCommand(input) || (input.action === 'delete' && input.recursive),
         'not-reviewable',
       );
-      journal.start(requestId, generation, plan, prepared.length, {
-        pending: true,
-        executorUid: store.uid,
-      });
+      if (!readVersion)
+        journal.start(requestId, generation, patchPlan ?? plan, held?.length ?? prepared.length, {
+          pending: true,
+          executorUid: store.uid,
+        });
       const ticket = randomUUID();
       const active = AbortSignal.any([signal, lifetime.signal]);
       const release = () => {
@@ -573,7 +731,34 @@ export async function bindFiles(
         ticket,
         generation,
         connectionId,
+        unlock: gate
+          ? async (uid) => {
+              requireFile(!active.aborted, 'cancelled');
+              if (Date.now() >= prepared.deadline) {
+                discard('expired');
+                throw new FileFault('expired');
+              }
+              release();
+              free();
+              try {
+                unchanged?.();
+                journal.annotate(requestId, {
+                  readApproverUid: uid,
+                  readVersion: prepared.version,
+                });
+                return await stageOperation(patchPlan!.request, held, context, prepared.version);
+              } catch (error) {
+                journal.finish(
+                  requestId,
+                  'failed',
+                  error instanceof FileFault ? error.code : 'operation-failed',
+                );
+                throw error;
+              }
+            }
+          : undefined,
         async finish(decision, reason, channel) {
+          requireFile(!gate || decision.choice === 'deny', 'read-approval-required');
           requireFile(!active.aborted, 'cancelled');
           if (Date.now() >= prepared.deadline) {
             discard('expired');
@@ -613,7 +798,7 @@ export async function bindFiles(
           }
         },
       });
-      return { ticket, ...details };
+      return { ticket, ...details, ...(gate ? { readGate: true as const } : {}) };
     } catch (error) {
       free();
       throw error;
@@ -645,9 +830,28 @@ export async function bindFiles(
     privateRoots,
     prepare,
     stage,
+    unlockRead(
+      id: { generation: number; connectionId: string },
+      requestId: string,
+      ticket: string,
+      uid: number,
+    ) {
+      const pending = staged.get(requestId);
+      requireFile(
+        pending?.unlock &&
+          pending.connectionId === id.connectionId &&
+          pending.generation === id.generation &&
+          pending.ticket === ticket,
+        'stale-approval',
+      );
+      return pending.unlock(uid);
+    },
     decide,
     status: journal.status,
-    clearLogs: logs.clear,
+    clearSession() {
+      logs.clear();
+      drafts?.clear();
+    },
     cancel(requestId: string, generation: number) {
       const item = running.get(requestId);
       if (!item) {
@@ -693,7 +897,8 @@ export async function bindFiles(
     async close() {
       if (lifetime.signal.aborted) return;
       lifetime.abort();
-      logs.clear();
+      logs.close();
+      drafts?.clear();
       await Promise.all(Array.from(running.values(), (item) => item.done));
       await store.close();
       journal.close();

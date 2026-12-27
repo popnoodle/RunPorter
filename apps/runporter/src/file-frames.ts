@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { review, type Caller } from './approvals.ts';
 import { validUid } from './peer.ts';
-import { receipt, type Authorization, type FileJournal } from './file-journal.ts';
+import { receipt, resultAudit, type Authorization, type FileJournal } from './file-journal.ts';
 import {
   FileFault,
   operationRequest,
@@ -46,9 +46,15 @@ const decision = z.strictObject({
   approverUid: z.int().refine(validUid).optional(),
   reason: z.enum(['expired', 'cancelled', 'rejected', 'no-approver']).optional(),
 });
+const readDecision = z.strictObject({
+  ...fields,
+  action: z.literal('patch-read-once'),
+  ticket: z.uuid(),
+  approverUid: z.int().refine(validUid),
+});
 const staged = review.extend({ ticket: z.uuid() });
 const cancel = z.strictObject({ ...fields, action: z.literal('command-cancel') });
-const command = z.discriminatedUnion('action', [request, lookup, decision, cancel]);
+const command = z.discriminatedUnion('action', [request, lookup, decision, readDecision, cancel]);
 const reply = z.strictObject({
   ...fields,
   action: z.literal('file-result'),
@@ -136,6 +142,21 @@ export async function receiveFile(
     requireFile(body.length === 0, 'input-mode');
     return response('metadata', Buffer.from(JSON.stringify(executor.status(requestId) ?? null)));
   }
+  if (incoming.action === 'patch-read-once') {
+    requireFile(!body.length, 'input-mode');
+    try {
+      const details = await executor.unlockRead(
+        id,
+        requestId,
+        incoming.ticket,
+        incoming.approverUid,
+      );
+      return response('review', Buffer.from(JSON.stringify(details)));
+    } catch (error) {
+      const code = error instanceof FileFault ? error.code : 'operation-failed';
+      return response('failure', Buffer.from(JSON.stringify({ code, removed: 0 })));
+    }
+  }
   if (incoming.action !== 'file-decision') {
     const { operation, input } = incoming;
     requireFile(
@@ -195,6 +216,9 @@ export async function receiveFile(
 }
 
 const expectedKind = {
+  apply_patch: 'patched',
+  discard_draft: 'discarded',
+  digest: 'digest',
   exec: 'executed',
   run: 'executed',
   read: 'content',
@@ -271,6 +295,8 @@ export async function sendFile(
   let dispatched = false;
   let received = false;
   let ticket: string | undefined;
+  let reviewedBuild: { manifest?: string; draftRevision?: string } | undefined;
+  let reviewedPatch: { sha256: string; length: number } | undefined;
   let authorization: Authorization = { choice: 'allow' };
   function decisionFrame(answer: Authorization, reason?: string) {
     return frame({
@@ -299,15 +325,104 @@ export async function sendFile(
     if (reviewing) {
       const preflight = await send(payload);
       requireFile(preflight.message.format === 'review', 'invalid-review');
-      const { ticket: key, ...details } = staged.parse(decode(preflight.body));
-      ticket = key;
+      let preview = staged.parse(decode(preflight.body));
+      ticket = preview.ticket;
+      const patch =
+        plan.request.action === 'apply_patch' || plan.request.action === 'patch'
+          ? plan.request
+          : undefined;
+      if (patch && policy.plan({ action: 'read', path: patch.path }, true).ask) {
+        requireFile(
+          caller &&
+            preview.readGate &&
+            preview.ask &&
+            !preview.before &&
+            !preview.after &&
+            !preview.change &&
+            !preview.patch &&
+            !preview.command &&
+            !preview.stdin &&
+            preview.target === policy.target(plan.source) &&
+            (patch.action !== 'apply_patch' || patch.version === preview.version),
+          'invalid-review',
+        );
+        // A distinct prompt ID prevents a repeated read decision from ever
+        // approving the write. The second ticket is only issued on success.
+        const read = await caller.approve(
+          {
+            ...policy.identity,
+            ...common,
+            requestId: randomUUID(),
+            target: preview.target,
+            version: preview.version,
+            executorUid: preview.executorUid,
+            ask: true,
+            readGate: true,
+            treeCount: 0,
+            reason: 'explicit-ask',
+            operation: { action: 'read', path: patch.path },
+            input: 'none',
+            length: 0,
+            sha256: sha256(''),
+            approvalMode: policy.approvalMode,
+            sandbox: policy.sandbox,
+            reusable: false,
+            network: false,
+          },
+          lease,
+        );
+        read.check();
+        if (read.choice !== 'once') {
+          authorization = { choice: 'deny', approverUid: read.approverUid };
+          journal.authorize(requestId, authorization, 'explicit-ask', preview.executorUid);
+          throw new FileFault('rejected');
+        }
+        journal.annotate(requestId, {
+          readApproverUid: read.approverUid,
+          readVersion: preview.version,
+        });
+        const next = await send(
+          frame({
+            ...common,
+            action: 'patch-read-once',
+            ticket,
+            approverUid: read.approverUid,
+            length: 0,
+            sha256: sha256(''),
+          }),
+        );
+        requireFile(next.message.format === 'review', 'invalid-review');
+        const authorized = staged.parse(decode(next.body));
+        ticket = authorized.ticket;
+        read.check();
+        requireFile(
+          authorized.version === preview.version &&
+            authorized.ticket !== preview.ticket &&
+            authorized.executorUid === preview.executorUid,
+          'invalid-review',
+        );
+        preview = authorized;
+      }
+      const { ticket: key, ...details } = preview;
+      requireFile(!details.readGate && !!details.patch === !!patch, 'invalid-review');
       requireFile(
         details.target === policy.target(plan.source) &&
           details.destination === (plan.destination && policy.target(plan.destination)) &&
           (!plan.ask || details.ask),
         'invalid-review',
       );
+      if (plan.request.action === 'discard_draft')
+        requireFile(details.draftRevision === plan.request.draftRevision, 'invalid-review');
       if (commandPlan) {
+        if (commandPlan.request.action === 'run') {
+          reviewedBuild = { manifest: details.manifest, draftRevision: details.draftRevision };
+          requireFile(
+            (!policy.isolatedPatches || (details.draftRevision && details.manifest)) &&
+              (!commandPlan.request.draftRevision ||
+                details.draftRevision === commandPlan.request.draftRevision),
+            'invalid-review',
+          );
+        }
         requireFile(
           details.programVersion &&
             JSON.stringify(details.command) === JSON.stringify(commandPlan.command) &&
@@ -316,7 +431,17 @@ export async function sendFile(
           'invalid-review',
         );
       } else requireFile(!details.command, 'invalid-review');
-      if (!commandPlan && takesInput(plan.request) && plan.request.action !== 'patch')
+      if (plan.request.action === 'apply_patch' || plan.request.action === 'patch') {
+        requireFile(
+          details.before &&
+            details.after &&
+            (plan.request.action === 'apply_patch'
+              ? details.version === plan.request.version
+              : details.before.sha256 === plan.request.ifMatch),
+          'invalid-review',
+        );
+        reviewedPatch = details.after;
+      } else if (!commandPlan && takesInput(plan.request))
         requireFile(
           details.after?.length === input.length && details.after.sha256 === source.sha256,
           'invalid-review',
@@ -336,6 +461,7 @@ export async function sendFile(
             network: commandPlan?.command.isolated === false,
           },
           lease,
+          patch ? input : undefined,
         );
         decision.check();
         authorization = { choice: decision.choice, approverUid: decision.approverUid };
@@ -381,6 +507,27 @@ export async function sendFile(
     );
     if (info.kind === 'written' && plan.request.action !== 'patch')
       requireFile(info.length === input.length && info.sha256 === source.sha256, 'write-receipt');
+    if (info.kind === 'patched')
+      requireFile(
+        plan.request.action === 'apply_patch' &&
+          info.version === sha256(plan.request.version + requestId + info.sha256),
+        'write-receipt',
+      );
+    if (reviewedPatch)
+      requireFile(
+        (info.kind === 'patched' || info.kind === 'written') &&
+          info.length === reviewedPatch.length &&
+          info.sha256 === reviewedPatch.sha256,
+        'write-receipt',
+      );
+    if (reviewedBuild)
+      requireFile(
+        info.kind === 'executed' &&
+          info.manifest &&
+          info.manifest === reviewedBuild.manifest &&
+          info.draftRevision === reviewedBuild.draftRevision,
+        'invalid-output',
+      );
     checkReceipt(policy, plan, info, requestId);
     outcome = { info, data: info.kind === 'content' ? body : Buffer.alloc(0) };
   } catch (error) {
@@ -412,12 +559,14 @@ export async function sendFile(
     throw new FileFault(code, fault.removed, requestId);
   }
   const exit = outcome.info.kind === 'executed' ? outcome.info.exitCode : undefined;
+  const failed = exit && !(plan.request.action === 'run' && plan.request.logId);
   journal.finish(
     requestId,
-    exit ? 'failed' : 'completed',
-    exit ? 'exit' : null,
+    failed ? 'failed' : 'completed',
+    failed && outcome.info.kind === 'executed' ? (outcome.info.failure ?? 'exit') : null,
     outcome.info.kind === 'deleted' ? outcome.info.removed : 0,
     exit,
+    resultAudit(plan.request, outcome.info, source.sha256),
   );
   decision?.complete(true);
   if (outcome.info.kind === 'executed') {

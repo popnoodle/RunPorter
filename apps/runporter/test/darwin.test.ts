@@ -9,9 +9,12 @@ import { createServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { filePolicy, type DeviceCommands } from '../src/file-policy.ts';
-import { openFiles, type FileExecutor, type FileResult } from '../src/files.ts';
-import { directory, openTestFiles } from './file-fixture.ts';
+import { DatabaseSync } from 'node:sqlite';
+import { fileJournal } from '../src/file-journal.ts';
+import { sendFile, receiveFile, splitFrame } from '../src/file-frames.ts';
+import { filePolicy, FileFault, type DeviceCommands } from '../src/file-policy.ts';
+import { bindFiles, openFiles, type FileExecutor, type FileResult } from '../src/files.ts';
+import { directory, openTestFiles, openStore } from './file-fixture.ts';
 
 const mac = { skip: process.platform !== 'darwin' || process.getuid?.() === 0 };
 test('macOS checks isolation again before exec and reaps children if the worker dies', mac, (t) => {
@@ -426,7 +429,12 @@ test(
       /read-only/,
     );
     await assert.rejects(files.run(shell('ls')), /commands-disabled/);
-    assert.equal(output(await files.run({ action: 'run', task: 'build' })).out, 'temporary\n');
+    const build = await files.run({ action: 'run', task: 'build' });
+    assert.equal(output(build).out, 'temporary\n');
+    assert.equal(build.info.kind, 'executed');
+    assert(build.info.logId);
+    const log = { action: 'run' as const, task: 'build', logId: build.info.logId };
+    assert.equal(output(await files.run(log)).out, 'temporary\n');
     assert.equal(readFileSync(join(copy, 'source'), 'utf8'), 'original');
     assert.equal(readFileSync(join(root, 'source'), 'utf8'), 'original');
     const gitdir = readFileSync(join(copy, '.git'), 'utf8').trim().slice('gitdir: '.length);
@@ -434,6 +442,7 @@ test(
     const original = readFileSync(backlink);
     writeFileSync(backlink, join(other, '.git') + '\n');
     await assert.rejects(files.run({ action: 'read', path: 'source' }), /unsafe-worktree/);
+    await assert.rejects(files.run(log), /unsafe-worktree/);
     writeFileSync(backlink, original);
     const common = join(gitdir, 'commondir');
     const commonData = readFileSync(common);
@@ -498,5 +507,271 @@ test(
     assert.equal(output(await files.run(run)).out, 'ok\n');
     lease.abort();
     assert.equal(output(await files.run(run)).out, 'ok\n');
+  },
+);
+
+test(
+  'disk-backed tasks can filter across rotation, evict older archives and clear on disconnect',
+  mac,
+  async (t) => {
+    const { open } = setup(t, {
+      build: {
+        ...task(
+          'perl -e \'print "x" x (3<<20), "\\nKEEP 中文\\n", "a" x (6<<20), "\\nend\\n"; print STDERR "stderr KEEP\\n"\'',
+          20,
+        ),
+        diskLogs: true,
+      },
+      tiny: { ...task('echo small'), diskLogs: true },
+    });
+    const files = await open();
+    const { info } = await files.run({ action: 'run', task: 'build', tail: 1 });
+    assert.equal(info.kind, 'executed');
+    assert.equal(info.exitCode, 0);
+    assert(info.logId && info.truncated);
+    assert.equal(Buffer.from(info.stdout, 'base64').toString(), 'end\n');
+    const lookup = { action: 'run' as const, task: 'build', filter: 'KEEP', logId: info.logId };
+    const expected = { out: 'KEEP 中文\n', err: 'stderr KEEP\n', changes: [] };
+    assert.deepEqual(output(await files.run(lookup)), expected);
+    await assert.rejects(files.run({ ...lookup, task: 'tiny' }), /log-unavailable/);
+    await files.run({ action: 'run', task: 'tiny' });
+    assert.deepEqual(output(await files.run(lookup)), expected);
+    await files.run({ action: 'run', task: 'tiny' });
+    assert.deepEqual(output(await files.run(lookup)), { ...expected, out: '' });
+    files.clearSession();
+    await assert.rejects(files.run(lookup), /log-unavailable/);
+  },
+);
+
+test(
+  'task overflow is a failed, replayable receipt, never a writeback or an exec exception downgrade',
+  mac,
+  async (t) => {
+    const { open } = setup(t, {
+      flood: {
+        ...task(
+          'echo generated > report; echo diagnostic >&2; perl -e \'print "a" x ((32<<20)-9), "\\nLAST_OK\\n", "x" x 100000\'',
+          30,
+        ),
+        diskLogs: true,
+      },
+    });
+    const files = await open();
+    const run = { action: 'run' as const, task: 'flood', tail: 1 };
+    const { info } = await files.run(run);
+    assert.equal(info.kind, 'executed');
+    assert(info.logId && info.truncated);
+    assert.equal(info.failure, 'output-limit');
+    assert.equal(files.status(info.logId)?.reason, 'output-limit');
+    assert.equal(files.status(info.logId)?.state, 'failed');
+    assert.equal(info.exitCode, 125);
+    assert.deepEqual(info.changes, []);
+    assert.equal(Buffer.from(info.stdout, 'base64').toString(), 'LAST_OK\n');
+    const requestId = randomUUID();
+    const replay = await files.run({ ...run, logId: info.logId }, undefined, {
+      requestId,
+      generation: 0,
+    });
+    assert.deepEqual(replay.info, info);
+    assert.equal(files.status(requestId)?.state, 'completed');
+    assert.equal(files.status(requestId)?.exitCode, 125);
+    await assert.rejects(files.run(shell('yes x')), /output-limit/);
+    assert.equal(output(await files.run(shell('echo recovered'))).out, 'recovered\n');
+  },
+);
+
+test(
+  'offline Clang sees a large patched snapshot and a later patch invalidates a reviewed build',
+  { skip: mac.skip || !existsSync('/Library/Developer/CommandLineTools/usr/bin/clang') },
+  async (t) => {
+    const { dir, root } = directory(t);
+    const path = 'large.c';
+    const source =
+      '#define N 0\n/*' + 'x'.repeat(5 << 20) + '*/\n_Static_assert(N == 7, "wrong result");\n';
+    writeFileSync(join(root, path), source);
+    const build = {
+      ...task(
+        'set -e; "$CC" -fintegrated-cc1 -isysroot "$SDKROOT" -c large.c -o main.o; test -s main.o; echo compiled',
+        20,
+      ),
+      memoryMiB: 512,
+      outputs: [],
+      toolchain: 'command-line-tools' as const,
+      snapshot: { inputs: [path], maxMiB: 8 },
+      diskLogs: true as const,
+    };
+    const spec = filePolicy(
+      { ...binding, maxApprovalMode: 'auto', minSandbox: 'workspace', readRoots: [] },
+      { ...binding, approvalMode: 'auto', sandbox: 'workspace' },
+      { workspace: root },
+      1,
+      { platform: 'darwin', exec: false, patchPaths: [path], tasks: { build } },
+    );
+    const files = await openTestFiles(spec, join(dir, 'ledger'), 'workspace');
+    t.after(() => files.close());
+    const run = { action: 'run' as const, task: 'build' };
+    const info = (await files.run({ action: 'read', path, limit: 1 })).info;
+    assert.equal(info.kind, 'window');
+    const key = {
+      generation: 0,
+      requestId: randomUUID(),
+      connectionId: randomUUID(),
+      signal: new AbortController().signal,
+    };
+    const pending = await files.stage(run, undefined, key);
+    const patch = Buffer.from('@@ -1 +1 @@\n-#define N 0\n+#define N 7\n');
+    const patched = (await files.run({ action: 'apply_patch', path, version: info.version }, patch))
+      .info;
+    assert.equal(patched.kind, 'patched');
+    await assert.rejects(
+      files.decide(key, key.requestId, pending.ticket, { choice: 'allow' }),
+      /conflict/,
+    );
+    await assert.rejects(files.run(run), /draft-revision-required/);
+    await assert.rejects(files.run({ ...run, draftRevision: randomUUID() }), /conflict/);
+    const compiled = await files.run({ ...run, draftRevision: patched.draftRevision });
+    assert.equal(output(compiled).out, 'compiled\n');
+    assert.equal(compiled.info.kind, 'executed');
+    assert.equal(compiled.info.draftRevision, patched.draftRevision);
+    assert.match(compiled.info.manifest!, /^[0-9a-f]{64}$/);
+    assert.equal(readFileSync(join(root, path), 'utf8'), source);
+    assert(!existsSync(join(root, 'main.o')));
+  },
+);
+
+test(
+  'archive outage preserves completed task and both audits, cleanup retries are recorded without raw logs',
+  mac,
+  async (t) => {
+    const { dir, root } = directory(t);
+    const spec = filePolicy(
+      { ...binding, maxApprovalMode: 'auto', minSandbox: 'workspace', readRoots: [] },
+      { ...binding, approvalMode: 'auto', sandbox: 'workspace' },
+      { workspace: root },
+      1,
+      {
+        platform: 'darwin',
+        exec: false,
+        patchPaths: ['sample'],
+        tasks: { check: { ...task('cat sample; echo ignored'), outputs: [], diskLogs: true } },
+      },
+    );
+    const file = join(root, 'sample');
+    writeFileSync(file, 'original\n');
+    const service = fileJournal(join(dir, 'service'), spec);
+    const worker = await openStore(spec.roots, 'workspace');
+    let attempts = 0,
+      views = 0;
+    const executor = await bindFiles(spec, join(dir, 'device'), async () => ({
+      ...worker,
+      async filterLog(token, filter) {
+        if (!views++) throw new FileFault('busy');
+        return worker.filterLog(token, filter);
+      },
+      async forgetLogs(tokens) {
+        if (!attempts++) throw new FileFault('busy');
+        await worker.forgetLogs(tokens);
+      },
+    }));
+    const id = { deviceId: binding.deviceId, generation: 1, connectionId: randomUUID() };
+    const active = new AbortController().signal;
+    const exchange = (bytes: Buffer) => {
+      const { header, body } = splitFrame(bytes);
+      return receiveFile(id, executor, header, body, active);
+    };
+    let runId = '',
+      patchId = '';
+    try {
+      const stat = await sendFile(
+        id,
+        service,
+        { action: 'stat', path: 'sample' },
+        undefined,
+        exchange,
+      );
+      assert.equal(stat.info.kind, 'stat');
+      const patch = await sendFile(
+        id,
+        service,
+        { action: 'apply_patch', path: 'sample', version: stat.info.version },
+        Buffer.from('@@ -1 +1 @@\n-original\n+archive-test-value\n'),
+        exchange,
+      );
+      assert.equal(patch.info.kind, 'patched');
+      patchId = patch.requestId;
+      const { draftRevision } = patch.info;
+      const run = { action: 'run' as const, task: 'check' };
+      await assert.rejects(
+        sendFile(id, service, run, undefined, exchange),
+        /draft-revision-required/,
+      );
+      const result = await sendFile(
+        id,
+        service,
+        { ...run, draftRevision, filter: 'archive-test' },
+        undefined,
+        exchange,
+      );
+      runId = result.requestId;
+      assert.equal(result.info.kind, 'executed');
+      assert.equal(result.info.exitCode, 0);
+      assert.equal(result.info.viewError, 'archive-unavailable');
+      assert.equal(result.info.logId, runId);
+      assert.equal(output(result).out, 'archive-test-value\n');
+      for (const ledger of [service, executor])
+        assert.equal(ledger.status(runId)?.state, 'completed');
+      const reset = await sendFile(
+        id,
+        service,
+        { action: 'discard_draft', path: '.', draftRevision },
+        undefined,
+        exchange,
+      );
+      assert.equal(reset.info.kind, 'discarded');
+      const replay = await sendFile(
+        id,
+        service,
+        { ...run, logId: runId, filter: 'ignored' },
+        undefined,
+        exchange,
+      );
+      assert.equal(replay.info.kind, 'executed');
+      assert.equal(replay.info.manifest, result.info.manifest);
+      assert.equal(replay.info.draftRevision, draftRevision);
+      assert.equal(replay.info.viewError, undefined);
+      assert.equal(output(replay).out, 'ignored\n');
+      executor.clearSession();
+      await assert.rejects(
+        sendFile(id, service, { ...run, logId: runId }, undefined, exchange),
+        /log-unavailable/,
+      );
+      for (let i = 0; i < 100 && attempts < 2; i++) await delay(10);
+      assert.equal(attempts, 2);
+    } finally {
+      await executor.close();
+      service.close();
+    }
+    assert.equal(readFileSync(file, 'utf8'), 'original\n');
+    const manifests = new Set<string>();
+    for (const name of ['device', 'service']) {
+      const path = join(dir, name, 'files.sqlite');
+      assert(!readFileSync(path).includes('archive-test-value'));
+      const db = new DatabaseSync(path, { readOnly: true });
+      try {
+        const get = (id: string) =>
+          JSON.parse(String(db.prepare('SELECT audit FROM requests WHERE id=?').get(id)!.audit));
+        const run = get(runId),
+          patch = get(patchId);
+        assert.equal(run.viewError, 'archive-unavailable');
+        assert.equal(run.exitCode, 0);
+        assert.equal(run.draftRevision, patch.draftRevision);
+        if (name === 'device') assert.equal(run.cleanupError, true);
+        assert.match(run.manifest, /^[a-f0-9]{64}$/);
+        manifests.add(run.manifest);
+      } finally {
+        db.close();
+      }
+    }
+    assert.equal(manifests.size, 1);
   },
 );

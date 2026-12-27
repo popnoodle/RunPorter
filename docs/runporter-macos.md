@@ -112,3 +112,18 @@ exec sudo -n /usr/bin/setpriv --clear-groups -- /usr/bin/unshare --user \
 1. 控制器等到设备通过探针后，仅输出 Linux 请求套接字路径和服务 UID。把这两项代入 [Codex 临时 MCP 配置](runporter-headless.md#宿主与-codex)。无模型对照可在 Linux 运行 `python3 -I -S -B host.py NODE INSTALL UID SOCKET --mac-report`。模拟和真实宿主各自使用新的一轮。
 2. 真实宿主依次查询设备、读取 `proof.txt`、运行 `check`、读取应被拒绝的 `private/file`。只允许指定的三种工具。任务需要用户确认时，等用户明确选择。核对任务退出码为 0，标准输出依次为 `Darwin`、`offline` 和原样本，标准错误和写回清单为空。最后一次读取应返回 `explicit-deny`，不得重试。
 3. 将宿主返回的[四字段回执](runporter-headless.md#验收范围)作为一行 JSON 输入 Mac 控制器。只读取标准输出中的 JSON，标准错误可包含进度信息。控制器核对原始样本与两端审计，验证撤销、旧令牌拒绝及隧道关闭。空行或输入结束会清理环境，并报告本轮缺少回执。Linux 独立包和启动脚本由测试方另行清理。
+
+### 隔离补丁与编译验收
+
+在上述测试环境中，给控制器传 `--build`。测试服务和设备都需更新到本次代码。每次执行生成一份独立的测试仓库、工作树、设备登记和用于核对结果的随机样本。
+
+```sh
+/usr/bin/python3 -I -S -B apps/runporter/test/isolated/darwin-bridge.py --build test-linux /srv/runporter-test/launch
+```
+
+- 无模型对照在 Linux 调用账号运行 `python3 -I -S -B host.py NODE INSTALL UID SOCKET --build-report`。把唯一一行 JSON 交给控制器。关闭输入只会做清理。
+- 真实宿主使用[临时 MCP 配置](runporter-headless.md#宿主与-codex)，仅开放 `runporter_devices`、`runporter_read`、`runporter_apply_patch`、`runporter_run`、`runporter_task_log`。启动参数为 `mcp --allow-patch --task check`。使用只读宿主会话。审批按宿主配置独立进行。
+- 让宿主发现设备，读取 `main.c`，用单文件补丁将第一行改成 `#define ANSWER (40 + LEGACY_BONUS)`。先不带副本版本运行 `check`，确认 `draft-revision-required`，再带上补丁返回的 `info.draftRevision` 和 `tail=1` 运行 `check`。Clang 报告旧常量不可用，后面跟随 6 万行进度信息。用原 `logId` 和 `filter="error:"` 查找替代常量，再用第一次补丁返回的文件版本修复第一行。用旧副本版本确认 `conflict`，然后用新副本版本重新编译，核对日志与首次构建的 `manifest` 一致、修复后的摘要不同。要求编译退出码 0、网络检查输出 `offline compiled`、零回写。最后读取 `private/file` 并将第一次补丁原样改投测试文件 `proof.txt`，分别验证 `explicit-deny` 和 `patch-disabled`。
+- 返回一行 JSON。按上面的操作顺序把十个请求 ID 分别放在 `read`、`patch`、`unpinned`、`failed`、`log`、`fix`、`stale`、`run`、`denied`、`blocked`。另将编译成功后输出的 24 位十六进制样本放在 `proof`。控制器独立检查两个工作目录的源文件、两端审计、执行身份、查询关联、撤销登记和旧凭据拒绝。日志查询成功时保留失败构建的原始退出码。
+
+2026 年 12 月 27 日在本机 macOS arm64 和 Google Cloud Linux x86_64 上分别使用 Codex CLI 0.177.4、0.180.0 完成此流程。两个宿主各用一轮独立登记，均由 Linux 上的独立调用账号访问测试服务。本机宿主通过已验证主机密钥的 SSH 连接启动 Linux stdio 入口。两轮编译均在 Mac 的临时快照中使用 Clang 完成。第 6 版测试使用只读宿主会话，关闭宿主 Shell 和网页搜索，仅对临时测试服务的补丁和固定任务工具预先授权。宿主仅调用受限 MCP 工具。Linux 上的 Codex 报告未在 PATH 中找到 bubblewrap，本轮没有验证宿主 Shell 沙箱。未改变常驻配置。第 6 版验收时每轮服务端记录十次请求，设备端有六条正式记录。两次授权拒绝发生在派发前，另两次版本检查在设备预检阶段拒绝，没有启动任务。主仓库和链接工作树源码未改变。此结果不覆盖将变更发布到工作树或自动合并。

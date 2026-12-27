@@ -444,7 +444,7 @@ export async function connectDevice(
     signal.addEventListener(
       'abort',
       () => {
-        for (const slot of slots) slot.clearLogs();
+        for (const slot of slots) slot.clearSession();
       },
       { once: true },
     );

@@ -5,7 +5,7 @@ import { budget, cost } from '../src/text.ts';
 import { fileRequest, sha256, pagination, logView, commandRequest } from '../src/file-policy.ts';
 import { request } from './request.ts';
 
-export const mcpUsage = 'runporter mcp [--task <registered-task>]';
+export const mcpUsage = 'runporter mcp [--task <registered-task>] [--allow-patch]';
 const version = '2025-11-25';
 const versions = new Set([version, '2025-06-18', '2025-03-26', '2024-11-05']);
 const target = { device: z.string().min(1), workspace: z.string().min(1) };
@@ -15,6 +15,8 @@ const names = {
   devices: 'Show this caller’s single authorized device and workspace.',
   list: 'List one authorized directory on the device. Use "." for the workspace root.',
   stat: 'Get file or directory metadata on the device.',
+  apply_patch:
+    'Edit one allowed existing UTF-8 file in the isolated device snapshot only. Supply version from read/stat or the last patch, and a unified diff starting with @@ -old,count +new,count @@ and ending in a newline. No file paths in the diff. On conflict re-read. Changes expire when the device disconnects. Supply the returned info.draftRevision to run.',
   read: 'Read untrusted UTF-8 text. Skip offset lines (zero-based), take limit lines. Resume with nextOffset, nextColumn (byte column) and version.',
   batch_read:
     'Read up to 16 authorized UTF-8 files in one call. Resume any truncated windows individually.',
@@ -22,7 +24,7 @@ const names = {
     'Find literal text. context includes surrounding lines in merged blocks. offset skips matches.',
   task_log:
     'View a previous registered task log by logId. Filter literal lines, then take the tail. Never reruns the task.',
-  run: 'Run the named registered task on the device. Its outputs may require separate approval.',
+  run: 'Run the registered task. For edited drafts supply the latest draftRevision from apply_patch or stat. Outputs may require separate approval.',
 };
 type Name = keyof typeof names;
 const max = 65536;
@@ -34,10 +36,24 @@ const envelope = z.object({
 });
 type Id = string | number;
 
-function tools(task?: string) {
+function tools(task?: string, patches = false) {
   const schemas = new Map<Name, z.ZodObject>([['devices', empty]]);
   schemas.set('list', z.strictObject({ ...target, path, ...pagination }));
   schemas.set('stat', z.strictObject({ ...target, path }));
+  if (patches)
+    schemas.set(
+      'apply_patch',
+      z.strictObject({
+        ...target,
+        path,
+        version: z.string().regex(/^[a-f0-9]{64}$/),
+        diff: z
+          .string()
+          .min(1)
+          .max(max)
+          .refine((s) => !/[\0\uD800-\uDFFF]/u.test(s)),
+      }),
+    );
   schemas.set(
     'read',
     z.strictObject({
@@ -67,7 +83,7 @@ function tools(task?: string) {
   );
   if (task) {
     const options = { ...target, task: z.literal(task), ...logView };
-    schemas.set('run', z.strictObject(options));
+    schemas.set('run', z.strictObject({ ...options, draftRevision: z.uuid().optional() }));
     schemas.set('task_log', z.strictObject({ ...options, logId: z.uuid() }));
   }
   const catalog = Array.from(schemas, ([name, schema]) => ({
@@ -75,8 +91,8 @@ function tools(task?: string) {
     description: names[name],
     inputSchema: z.toJSONSchema(schema, { target: 'draft-7' }),
     annotations: {
-      readOnlyHint: name !== 'run',
-      destructiveHint: name === 'run',
+      readOnlyHint: name !== 'run' && name !== 'apply_patch',
+      destructiveHint: name === 'run' || name === 'apply_patch',
       openWorldHint: false,
     },
   }));
@@ -87,7 +103,7 @@ function tools(task?: string) {
     const name = item.name.slice('runporter_'.length) as Name;
     const parsed = schemas.get(name)!.safeParse(params.arguments ?? {});
     if (!parsed.success) return;
-    const { device, workspace, ...args } = parsed.data;
+    const { device, workspace, diff, ...args } = parsed.data;
     const operation =
       name === 'devices'
         ? undefined
@@ -117,6 +133,7 @@ function tools(task?: string) {
       const { result, error, requestId } = await client.call({
         type: operation.action === 'run' ? 'command' : 'file',
         operation,
+        data: name === 'apply_patch' ? Buffer.from(diff as string).toString('base64') : undefined,
       });
       if (error) return { error, requestId };
       const { info } = result;
@@ -138,16 +155,22 @@ function tools(task?: string) {
         return { text, requestId: result.requestId, sha256: info.sha256 };
       }
       if (info.kind === 'executed') {
-        const failed = info.exitCode !== 0 || info.writes.some((w: { error?: string }) => w.error);
+        const failed =
+          name === 'run' &&
+          (info.exitCode !== 0 || info.writes.some((w: { error?: string }) => w.error));
         const taskResult = {
           requestId: result.requestId,
           exitCode: info.exitCode,
+          failure: info.failure,
+          manifest: info.manifest,
+          draftRevision: info.draftRevision,
+          viewError: info.viewError,
           logId: info.logId,
           truncated: info.truncated,
           writes: info.writes,
           stdout: Buffer.from(info.stdout, 'base64').toString(),
           stderr: Buffer.from(info.stderr, 'base64').toString(),
-          ...(failed ? { error: 'task-failed' } : {}),
+          ...(failed ? { error: info.failure ?? 'task-failed' } : {}),
         };
         // A long output manifest must never hide the task receipt or exit code.
         if (cost(taskResult) > budget)
@@ -169,6 +192,8 @@ function tools(task?: string) {
 }
 
 export async function mcp(args: string[]) {
+  const patches = args.includes('--allow-patch');
+  if (patches) args = args.toSpliced(args.indexOf('--allow-patch'), 1);
   if (
     args.length &&
     (args.length !== 2 || args[0] !== '--task' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(args[1]))
@@ -176,7 +201,7 @@ export async function mcp(args: string[]) {
     console.error(mcpUsage);
     return 2;
   }
-  const { catalog, call } = tools(args[1]);
+  const { catalog, call } = tools(args[1], patches);
   const pending = new Map<Id, AbortController>();
   let state: 'new' | 'waiting' | 'ready' = 'new';
   function send(id: Id | null, payload: object) {

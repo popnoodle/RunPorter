@@ -1,4 +1,5 @@
 """Integration harness for a disposable, isolated Linux user namespace only."""
+import hashlib
 import json
 import os
 import socket
@@ -241,6 +242,29 @@ def tunnel_test():
             assert receive(user)["result"]["requestId"] == once_id
             assert command("once " + once_id)["error"] == "not-pending"
             print("PASS approvals CLI, frozen input, separate sessions, denial and single-use permit", flush=True)
+
+            source = root / "workspace/review.txt"
+            source.write_text("before\n")
+            os.chown(source, 3, 3)
+            delta = "@@ -1 +1 @@\n-before\n+" + "b" * 6200 + "\n"
+            pre = call(user, type="file", operation=dict(action="patch", path="review.txt",
+                       ifMatch=hashlib.sha256(source.read_bytes()).hexdigest()),
+                       data=base64.b64encode(delta.encode()).decode())["pending"]
+            gate = command("show " + pre)["result"]
+            assert gate["readGate"] and not any(k in gate for k in ("before", "after", "change", "diff"))
+            assert command("once " + pre)["result"]["choice"] == "once"
+            edit = receive(user)["pending"]
+            assert edit != pre and command("once " + pre)["error"] == "not-pending"
+            assert command("once " + edit)["error"] == "incomplete-review"
+            text = command("show " + edit)["result"]["diff"]
+            assert command("once " + edit)["error"] == "incomplete-review"
+            full = text["text"]
+            for page in range(2, text["pages"]+1):
+                full += command("show " + edit + " " + str(page))["result"]["diff"]["text"]
+            assert full == delta
+            assert command("once " + edit)["result"]["choice"] == "once"
+            assert receive(user)["result"]["requestId"] == edit and source.read_text() == "b" * 6200 + "\n"
+            print("PASS separate read and patch prompts, all approval pages required, original UID roles", flush=True)
 
             def approve(data, who=user):
                 event = call(who, **data)

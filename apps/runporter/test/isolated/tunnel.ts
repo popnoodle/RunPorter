@@ -24,6 +24,7 @@ function policy(deviceId: string) {
       sandbox: 'workspace',
       rules: [
         { action: 'read', paths: ['only-manager'], decision: 'deny' },
+        { action: 'read', paths: ['review.txt'], decision: 'ask' },
         { action: 'write', paths: ['blocked'], decision: 'deny' },
       ],
     },

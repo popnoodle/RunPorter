@@ -28,7 +28,7 @@ Target device   Device manager ── separate execution account ── workspac
 | --- | --- |
 | File CLI | List, inspect, search, read, download, create, write, upload, patch a single file, move and delete. Whole-file transfers are limited to 1 MiB. Larger text files support line windows and batch reads. |
 | Command CLI | Use `run` for registered tasks and `task-log` to filter or tail their logs. When ordinary commands are explicitly enabled, use `exec` with a program and arguments. |
-| MCP | Discover the device, list entries, inspect metadata, search with context and read UTF-8 windows or batches. Responses are capped at 64 KiB. Optionally expose one task and its logs. |
+| MCP | Discover the device, list entries, inspect metadata, search with context and read UTF-8 windows or batches. Responses are capped at 64 KiB. Optionally expose one task and its logs. With matching grants, [`--allow-patch`](docs/runporter-workspaces.md#隔离补丁) enables edits to an isolated copy of selected files. |
 | Approvals and administration | Separate accounts handle one-time approvals, limited session grants, denials and revocations. Check a request ID after a disconnect. Reconnecting never replays dispatched operations. |
 
 ## Quick start

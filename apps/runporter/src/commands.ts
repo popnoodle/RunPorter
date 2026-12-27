@@ -1,4 +1,5 @@
 import { posix } from 'node:path';
+import { BG_LOG_FILE_LIMIT } from '../../../packages/protocol/src/views.ts';
 import { z } from 'zod';
 import {
   FileFault,
@@ -20,15 +21,20 @@ const base64 = z
   .refine((s) => Buffer.from(s, 'base64').toString('base64') === s);
 const change = z.strictObject({ path: z.string().min(1).max(4096), data: base64.nullable() });
 const streams = {
+  failure: z.literal('output-limit').optional(),
   exitCode: z.int().min(-127).max(255),
   stdout: base64,
   stderr: base64,
   truncated: z.boolean().optional(),
 };
 const execution = z.strictObject({ ...streams, changes: z.array(change).max(32) });
+export const filteredLog = z.strictObject({ stdout: base64, stderr: base64 }).nullable();
 export const executed = z.strictObject({
   kind: z.literal('executed'),
   logId: z.uuid().optional(),
+  draftRevision: z.uuid().optional(),
+  manifest: digest.optional(),
+  viewError: z.literal('archive-unavailable').optional(),
   ...streams,
   changes: z
     .array(change.extend({ version: digest, action: z.enum(['write', 'create', 'delete']) }))
@@ -121,6 +127,7 @@ export async function commandPreflight(
   plan: CommandPlan,
   frozen: Buffer,
   signal: AbortSignal,
+  pin?: { revision: string; check: () => void },
 ) {
   requireFile(process.platform === policy.commandPlatform, 'missing-isolation');
   const spec = plan.command;
@@ -133,6 +140,7 @@ export async function commandPreflight(
   if (spec.isolated) requireFile(entries.get(ref.path)?.ref.version === ref.version, 'cwd');
   const job = {
     ...spec,
+    ...(spec.diskLogs ? { logBytes: BG_LOG_FILE_LIMIT } : {}),
     cwd: ref.path,
     files,
     input: frozen.toString('base64'),
@@ -153,6 +161,7 @@ export async function commandPreflight(
     version: ref.version,
     treeCount: files.length,
     manifest: sha256(JSON.stringify(files)),
+    ...(pin ? { draftRevision: pin.revision } : {}),
     reason: plan.reason,
     ask: plan.ask,
     command: spec,
@@ -162,7 +171,10 @@ export async function commandPreflight(
         ? previewBytes(frozen)
         : undefined,
   };
-  async function execute(active: AbortSignal): Promise<z.infer<typeof executed>> {
+  async function execute(
+    active: AbortSignal,
+    onArchive?: (token: string) => void,
+  ): Promise<z.infer<typeof executed>> {
     // Re-check all approved source identities, not only the working directory.
     for (const { ref, metadata } of entries.values()) {
       requireFile(!active.aborted, 'cancelled');
@@ -171,12 +183,19 @@ export async function commandPreflight(
     }
     const current = await store.inspect(ref, false);
     requireFile(current.changed === directory.changed, 'conflict');
-    const { result } = await store.launch(
+    pin?.check();
+    const { result, token } = await store.launch(
       ref,
       { ...job, probe: false, version: probe.version },
       active,
     );
+    if (spec.diskLogs) onArchive?.(token);
     const { changes: raw, ...output } = execution.parse(result);
+    if (output.failure)
+      requireFile(
+        plan.request.action === 'run' && output.exitCode === 125 && output.truncated && !raw.length,
+        'invalid-output',
+      );
     requireFile(!active.aborted, 'cancelled');
     const changes: z.infer<typeof executed>['changes'] = [];
     for (const { path, data } of raw) {

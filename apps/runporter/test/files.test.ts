@@ -40,7 +40,7 @@ test(
       files.run({ action: 'create', path }, Buffer.from('unexpected')),
       /exists/,
     );
-    mkdirSync(join(root, 'src'));
+    mkdirSync(join(root, 'src'), { mode: 0o700 });
     const to = 'src/hello.txt';
     await files.run({ action: 'create', path: to }, Buffer.from('hello\n世界\n'));
     assert.deepEqual((await files.run({ action: 'list', path: '.' })).info, {
@@ -169,7 +169,7 @@ test(
     });
     const path = 'build';
     const dir = join(root, path);
-    mkdirSync(join(dir, 'tmp'), { recursive: true });
+    mkdirSync(join(dir, 'tmp'), { recursive: true, mode: 0o700 });
     writeFileSync(join(dir, 'a'), 'first');
     writeFileSync(join(dir, 'keep'), 'no');
     writeFileSync(join(dir, 'tmp', 'file'), 'child');
@@ -249,7 +249,7 @@ test(
   async (t) => {
     const { root, files } = await setup(t);
     const dir = join(root, 'cache');
-    mkdirSync(dir);
+    mkdirSync(dir, { mode: 0o700 });
     writeFileSync(join(dir, 'existing'), 'keep');
     const request = await files.prepare({ action: 'delete', path: 'cache', recursive: true });
     writeFileSync(join(dir, 'unexpected'), 'new');
