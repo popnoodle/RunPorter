@@ -52,8 +52,11 @@ def check(home, report):
             report["run"]: ("run", ".", "completed", None),
             report["denied"]: ("read", None, "denied", "explicit-deny"),
             report["blocked"]: ("apply_patch", None, "denied", "patch-disabled"),
+            report["buildFile"]: ("apply_patch", None, "denied", "protected-build-input"),
+            report["gitFile"]: ("apply_patch", None, "denied", "patch-disabled"),
+            report["linkFile"]: ("apply_patch", "alias.c", "failed", "unsafe-type"),
         }
-        assert len(expected) == len(rows) == 10
+        assert len(expected) == len(rows) == 13
         audits = {rid: json.loads(raw) for rid, _, _, _, _, raw in rows}
         first, last = [audits[report[key]]["draftRevision"] for key in ("patch", "fix")]
         assert first != last

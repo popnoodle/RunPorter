@@ -28,6 +28,7 @@ Target device   Device manager ── separate execution account ── workspac
 | --- | --- |
 | File CLI | List, inspect, search, read, download, create, write, upload, patch a single file, move and delete. Whole-file transfers are limited to 1 MiB. Larger text files support line windows and batch reads. |
 | Command CLI | Use `run` for registered tasks and `task-log` to filter or tail their logs. When ordinary commands are explicitly enabled, use `exec` with a program and arguments. |
+| [Device owner CLI](docs/runporter-workspaces.md#本地审阅与交付) | Review cumulative changes, export a Git patch, restore one file or confirm a change in a separate local checkout. |
 | MCP | Discover the device, list entries, inspect metadata, search with context and read UTF-8 windows or batches. Responses are capped at 64 KiB. Optionally expose one task and its logs. With matching grants, [`--allow-patch`](docs/runporter-workspaces.md#隔离补丁) enables edits to an isolated copy of selected files. |
 | Approvals and administration | Separate accounts handle one-time approvals, limited session grants, denials and revocations. Check a request ID after a disconnect. Reconnecting never replays dispatched operations. |
 
@@ -77,8 +78,9 @@ For Codex, configure the [stdio MCP adapter](docs/runporter-headless.md#宿主�
 | [Linux x86_64](docs/runporter-linux.md) | Standalone installation, separate accounts, files, isolated tasks, approvals, reconnection, permission reduction and revocation. |
 | [macOS arm64](docs/runporter-macos.md) | Isolated snapshots, opt-in same-UID Git worktrees, offline Clang compilation and linking, and process cleanup. A production deployment with separate accounts still needs testing. |
 | [Codex from Linux to macOS](docs/runporter-headless.md#google-cloud-到本机-mac) | Codex read a synthetic sample on the Mac and ran one offline task after a one-time approval. The server denied a protected path. Both journals agreed on the dispatched requests. |
+| [Isolated edits from Codex](docs/runporter-macos.md#隔离补丁与编译验收) | Live Codex sessions on the Mac and Google VPS edited a draft, read Clang diagnostics, fixed the error and rebuilt. A separate owner CLI test reviewed and applied the result in a disposable checkout. |
 
-The Windows execution backend, file writes from a live Codex session and public deployment remain unverified. See the [implementation plan](docs/runporter-plan.md), [file interface](docs/runporter-files.md) and [permission matrix](docs/runporter-permissions.md).
+The Windows execution backend, production deployment with separate macOS accounts and public deployment remain unverified. See the [implementation plan](docs/runporter-plan.md), [file interface](docs/runporter-files.md) and [permission matrix](docs/runporter-permissions.md).
 
 ## Origins and license
 

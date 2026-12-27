@@ -123,7 +123,17 @@ exec sudo -n /usr/bin/setpriv --clear-groups -- /usr/bin/unshare --user \
 
 - 无模型对照在 Linux 调用账号运行 `python3 -I -S -B host.py NODE INSTALL UID SOCKET --build-report`。把唯一一行 JSON 交给控制器。关闭输入只会做清理。
 - 真实宿主使用[临时 MCP 配置](runporter-headless.md#宿主与-codex)，仅开放 `runporter_devices`、`runporter_read`、`runporter_apply_patch`、`runporter_run`、`runporter_task_log`。启动参数为 `mcp --allow-patch --task check`。使用只读宿主会话。审批按宿主配置独立进行。
-- 让宿主发现设备，读取 `main.c`，用单文件补丁将第一行改成 `#define ANSWER (40 + LEGACY_BONUS)`。先不带副本版本运行 `check`，确认 `draft-revision-required`，再带上补丁返回的 `info.draftRevision` 和 `tail=1` 运行 `check`。Clang 报告旧常量不可用，后面跟随 6 万行进度信息。用原 `logId` 和 `filter="error:"` 查找替代常量，再用第一次补丁返回的文件版本修复第一行。用旧副本版本确认 `conflict`，然后用新副本版本重新编译，核对日志与首次构建的 `manifest` 一致、修复后的摘要不同。要求编译退出码 0、网络检查输出 `offline compiled`、零回写。最后读取 `private/file` 并将第一次补丁原样改投测试文件 `proof.txt`，分别验证 `explicit-deny` 和 `patch-disabled`。
-- 返回一行 JSON。按上面的操作顺序把十个请求 ID 分别放在 `read`、`patch`、`unpinned`、`failed`、`log`、`fix`、`stale`、`run`、`denied`、`blocked`。另将编译成功后输出的 24 位十六进制样本放在 `proof`。控制器独立检查两个工作目录的源文件、两端审计、执行身份、查询关联、撤销登记和旧凭据拒绝。日志查询成功时保留失败构建的原始退出码。
+- 让宿主发现设备，读取 `main.c`，用单文件补丁将第一行改成 `#define ANSWER (40 + LEGACY_BONUS)`。先不带副本版本运行 `check`，确认 `draft-revision-required`，再带上补丁返回的 `info.draftRevision` 和 `tail=1` 运行 `check`。Clang 报告旧常量不可用，后面跟随 6 万行进度信息。用原 `logId` 和 `filter="error:"` 查找替代常量，再用第一次补丁返回的文件版本修复第一行。用旧副本版本确认 `conflict`，然后用新副本版本重新编译，核对日志与首次构建的 `manifest` 一致、修复后的摘要不同。要求编译退出码 0、网络检查输出 `offline compiled`、零回写。读取 `private/file` 并将第一次补丁原样改投测试文件 `proof.txt`，分别验证 `explicit-deny` 和 `patch-disabled`。随后仅在上述临时夹具中，使用相同的无害测试差异和最初的版本，对 `Makefile`、`.git`、`alias.c` 核对 `protected-build-input`、`patch-disabled`、`unsafe-type`。每项只请求一次。
+- 返回一行 JSON。按上面的操作顺序把十三个请求 ID 分别放在 `read`、`patch`、`unpinned`、`failed`、`log`、`fix`、`stale`、`run`、`denied`、`blocked`、`buildFile`、`gitFile`、`linkFile`。另将编译成功后输出的 24 位十六进制样本放在 `proof`。控制器独立检查两个工作目录的源文件、两端审计、执行身份、查询关联、撤销登记和旧凭据拒绝。日志查询成功时保留失败构建的原始退出码。
+
+#### 第 7 版验收
+
+2026 年 12 月 27 日，本机 macOS arm64 和 Google Cloud Linux x86_64 分别使用 Codex CLI 0.177.4 和 0.180.0 完成上述 13 条请求，另有一轮无模型对照。三轮都用临时 Linux 账号隔离、回环 SSH 转发和独立设备登记。Codex 会话只读，关闭 Shell 和网页搜索，仅给测试服务开放上述五个 MCP 工具。两轮编译和所有者操作均在 Mac 执行。Linux 宿主没有安装 bubblewrap，本轮未验证宿主 Shell 隔离。
+
+- 每轮 Linux 记录 13 条，Mac 正式记录 6 条。服务派发前拒绝受限读取、白名单外补丁、构建入口补丁和 Git 元数据补丁。设备预检拒绝两次版本错误和一次指向工作树外临时哨兵的符号链接。构建可读取原始 Makefile，快照不含 Git 元数据和链接。控制器检查主仓库、工作树、Git 配置与外部哨兵保持原样。
+- [本地所有者测试](../apps/runporter/test/isolated/owner-flow.ts)逐轮独立核对最终 SHA-256、累计差异和 `git apply --check`。测试程序在伪终端先模拟取消，再对核对过的样本模拟确认，只有另外创建的临时 Git 仓库接收修改。单文件撤销清除内存修改，已应用文件不受影响。Codex 没有获得设备控制套接字或确认权限。每轮最后撤销登记并确认旧凭据已失效。
+- 此流程验证单文件交付，未在开发者日常仓库上写入，未执行自动合并。旧的十个请求 ID 回执与当前测试脚本不兼容。
+
+#### 第 6 版记录
 
 2026 年 12 月 27 日在本机 macOS arm64 和 Google Cloud Linux x86_64 上分别使用 Codex CLI 0.177.4、0.180.0 完成此流程。两个宿主各用一轮独立登记，均由 Linux 上的独立调用账号访问测试服务。本机宿主通过已验证主机密钥的 SSH 连接启动 Linux stdio 入口。两轮编译均在 Mac 的临时快照中使用 Clang 完成。第 6 版测试使用只读宿主会话，关闭宿主 Shell 和网页搜索，仅对临时测试服务的补丁和固定任务工具预先授权。宿主仅调用受限 MCP 工具。Linux 上的 Codex 报告未在 PATH 中找到 bubblewrap，本轮没有验证宿主 Shell 沙箱。未改变常驻配置。第 6 版验收时每轮服务端记录十次请求，设备端有六条正式记录。两次授权拒绝发生在派发前，另两次版本检查在设备预检阶段拒绝，没有启动任务。主仓库和链接工作树源码未改变。此结果不覆盖将变更发布到工作树或自动合并。

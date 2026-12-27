@@ -11,6 +11,8 @@ import { z } from 'zod';
 import { compileProfile, credential, serverConfig } from '../../src/profile.ts';
 import { connectDevice, selfRevoke } from '../../src/transport.ts';
 import { openFiles } from '../../src/files.ts';
+import { symlinkSync, readlinkSync } from 'node:fs';
+import { checkOwner } from './owner-flow.ts';
 
 assert(process.platform === 'darwin' && process.getuid?.());
 assert(!process.stdin.isTTY && !process.stdout.isTTY);
@@ -44,11 +46,23 @@ const buildResult = result.extend({
   blocked: z.uuid(),
   unpinned: z.uuid(),
   stale: z.uuid(),
+  buildFile: z.uuid(),
+  gitFile: z.uuid(),
+  linkFile: z.uuid(),
 });
 
 function checkBuild(answer: z.infer<typeof buildResult>) {
   assert.equal(answer.proof, proof);
-  assert.deepEqual(readdirSync(workspace), ['.git', 'main.c', 'proof.txt']);
+  assert.deepEqual(readdirSync(workspace).sort(), [
+    '.git',
+    'Makefile',
+    'alias.c',
+    'main.c',
+    'proof.txt',
+  ]);
+  assert.equal(readFileSync(join(workspace, 'Makefile'), 'utf8'), '# fixture\n');
+  assert.equal(readlinkSync(join(workspace, 'alias.c')), join(dir, 'sentinel'));
+  assert.equal(readFileSync(join(dir, 'sentinel'), 'utf8'), seed);
   for (const root of [dir, workspace])
     assert.equal(readFileSync(join(root, 'main.c'), 'utf8'), seed);
   assert.equal(readFileSync(sample, 'utf8'), proof + '\n');
@@ -143,6 +157,13 @@ async function run() {
     'fixture',
   );
   git('worktree', 'add', '--detach', workspace);
+  const marker = readFileSync(join(workspace, '.git'));
+  const settings = readFileSync(join(dir, '.git', 'config'));
+  if (build) {
+    writeFileSync(join(workspace, 'Makefile'), '# fixture\n');
+    writeFileSync(join(dir, 'sentinel'), seed);
+    symlinkSync(join(dir, 'sentinel'), join(workspace, 'alias.c'));
+  }
   if (!build)
     writeFileSync(join(workspace, 'main.c'), '#include <stdio.h>\nint main(void) { return 0; }\n');
   const toolchain = existsSync(
@@ -155,6 +176,7 @@ async function run() {
   // 256 KiB memory tail so passing requires an actual archive lookup.
   const compile = [
     'set -e',
+    'test ! -e alias.c && grep -qx "# fixture" Makefile || exit 3',
     'test ! -e .git && test -z "$CODEX_HOME$OPENAI_API_KEY$CODEX_ACCESS_TOKEN$SSH_AUTH_SOCK" || exit 3',
     `echo 'enum { LEGACY_BONUS __attribute__((unavailable("use ${replacement} instead"))) = 2, ${replacement} = 2 };' > api.h`,
     `echo '_Static_assert(ANSWER == 42, "wrong answer");' >> main.c`,
@@ -187,7 +209,7 @@ async function run() {
     commands: {
       platform: 'darwin',
       darwinWorktree: true,
-      ...(build ? { patchPaths: ['main.c'] } : {}),
+      ...(build ? { patchPaths: ['main.c', 'alias.c'], protectedPaths: ['ci'] } : {}),
       exec: false,
       tasks: {
         check: {
@@ -200,7 +222,9 @@ async function run() {
           timeoutSeconds: 20,
           memoryMiB: 512,
           toolchain,
-          snapshot: { inputs: ['main.c', 'proof.txt'] },
+          snapshot: {
+            inputs: build ? ['main.c', 'proof.txt', 'Makefile'] : ['main.c', 'proof.txt'],
+          },
           ...(build ? { diskLogs: true } : {}),
           args: build
             ? ['-c', compile]
@@ -232,6 +256,18 @@ async function run() {
       console.log('verified');
       report = await next();
       assert(!link.signal.aborted);
+      if (build && report !== null) {
+        buildResult.parse(report);
+        await checkOwner(
+          dir,
+          policy,
+          files,
+          seed,
+          seed.replace('ANSWER 0', 'ANSWER (40 + ' + replacement + ')'),
+        );
+        assert.deepEqual(readFileSync(join(workspace, '.git')), marker);
+        assert.deepEqual(readFileSync(join(dir, '.git', 'config')), settings);
+      }
     } finally {
       link.close();
       await selfRevoke(config, device);

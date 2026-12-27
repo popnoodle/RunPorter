@@ -30,7 +30,7 @@ runporter list mac app src --offset 20 --limit 20
 
 ## 隔离补丁
 
-设备所有者可以在两端的 `policy.commands` 中登记 `patchPaths`，让调用者修改已存在的指定文件。设备在内存里保留被修改的副本。读取、搜索、按行续读和登记任务使用同一份内容。任务仍在一次性快照中编译，主目录、Git 工作树和索引都不会被写入。设备下线、连接断开或授权重载会丢弃补丁。需要留下成果时，在断线前用授权的读取入口导出修改后的文本，交由项目所有者审阅。
+设备所有者可以在两端的 `policy.commands` 中登记 `patchPaths`，让调用者修改已存在的指定文件。设备在内存里保留被修改的副本。读取、搜索、按行续读和登记任务使用同一份内容。任务仍在一次性快照中编译，主目录、Git 工作树和索引都不会被写入。设备下线、连接断开或授权重载会丢弃补丁。需要保留成果时，由设备所有者在断线前[审阅或导出累计补丁](#本地审阅与交付)。
 
 以下为 Mac 上的完整 `commands` 示例。先按[工作树要求](#macos-工作树和工具链)配置专用链接工作树和设备账号。独立执行账号也可以用隔离补丁，此时省略 `darwinWorktree`。Linux 选择 `platform: "linux"`，改用设备上登记的 `/usr/bin` 程序并去掉 `toolchain`。
 
@@ -40,6 +40,7 @@ runporter list mac app src --offset 20 --limit 20
   "darwinWorktree": true,
   "exec": false,
   "patchPaths": ["src/main.c"],
+  "protectedPaths": ["ci", "tools/check-project"],
   "tasks": {
     "build": {
       "workspace": "app",
@@ -61,6 +62,8 @@ runporter list mac app src --offset 20 --limit 20
 
 - 只允许 `sandbox: "workspace"` 配合 `auto` 或 `manual`。禁止额外读取根、外部写入根、普通命令及任务产物回写。所有登记任务都要使用 `outputs: []`。开启后，同一授权下的 CLI 也不能执行原地补丁、创建、覆盖、删除或移动。
 - `patchPaths` 接受 1–64 个精确相对路径。两端仍检查 `read`、`patch` 和 `write` 规则，任一拒绝都有效。需要审批时只接受单次批准。受保护目录、链接、目录和缺失目标不能用作补丁目标。
+- 两端在启动时检查[构建文件保护规则](../apps/runporter/src/file-policy.ts)。常见构建文件（如 `Makefile`、`CMakeLists.txt`、`package.json`）、Shell 脚本和常见测试包装脚本不能放入 `patchPaths`。已知解释器的直接文件参数也会检查。冲突报 `protected-build-input`，大小写或 Unicode 规范化后重复的编辑路径报 `duplicate-patch-path`。保护仅限制隔离补丁，构建快照仍按读取授权选择输入。
+- 启用隔离补丁时，可用 `protectedPaths` 额外保护 1–64 个相对路径，每项按字面匹配该文件或整个子树，不展开通配符。改动这张表也会改变授权摘要。把项目自定义入口、间接加载的脚本和配置放进表中。程序不会推断任意 Shell 片段或构建系统的依赖关系。会执行源码或测试的任务应始终把允许修改的输入视为不可信代码。
 - 仅显式启动 `runporter mcp --allow-patch --task build` 才同时提供补丁与构建工具。单独的启动选项不能扩大设备授权。所有共享同一入口的调用者都能在授权范围内看到该工作区当前连接的修改。需互相隔离时使用不同主体和工作区。
 - 使用 `runporter_read` 或 `runporter_stat` 返回的 `version`。给 `runporter_apply_patch` 传 `device`、`workspace`、`path`、`version` 和 `diff`，例如 `"@@ -1 +1 @@\n-#define N 0\n+#define N 7\n"`。成功回执包含 `info.isolated: true`、新版本 `info.version` 和修改后全文的 SHA-256。下一次补丁必须绑定新版本。查询时的窗口摘要不能替代版本。
 - 单文件修改前后各最多 8 MiB，隔离补丁最多 64 KiB。MCP 请求还要给 JSON 编码留出空间。设备每个工作区最多保留 16 MiB 修改后的文件，所有工作区共 64 MiB。构建另计快照预算，大于 1 MiB 的输入要配置 `snapshot`。补丁不执行外部程序，要求 UTF-8、非空文本以 LF 结尾、单文件、行号和上下文精确匹配。
@@ -79,6 +82,34 @@ runporter task-log mac app build "$LOG_ID" --filter 'error:' --tail 20
 ```
 
 如需单独清空当前副本，先运行 `runporter stat mac app .` 核对副本版本，再运行 `runporter discard-draft mac app --draft-revision "$DRAFT_REVISION"`。
+
+## 本地审阅与交付
+
+在**设备管理账号**的终端操作，使用上线时的 `RUNPORTER_HOME`。命令只需工作区名，通过同 UID 的私有 `control.sock` 访问已验证的在线设备，不经过请求套接字，不接受调用方的 `--profile`。控制端核对整组工作区的授权摘要，单次只允许读取指定工作区中已有的草稿。断线、重载、撤销或版本变化后，重新查询状态。
+
+```sh
+runporter draft-status app
+# 从上一步复制 draftRevision，核对文件名和前后摘要
+REV='替换为副本版本'
+runporter draft-diff app --draft-revision "$REV"
+runporter draft-export app --draft-revision "$REV" --output "$HOME/change.patch"
+
+# 选择一项。确认应用后草稿仍在，撤销则会生成新版本
+runporter draft-apply app src/main.c --draft-revision "$REV" --target "$HOME/review-copy"
+runporter draft-restore app src/main.c --draft-revision "$REV"
+```
+
+| 命令 | 行为 |
+| --- | --- |
+| `draft-status` | 给出当前副本版本和有补丁的文件，附单文件版本、原始与当前 SHA-256 和字节数。两个摘要相同表示已经改回原内容。 |
+| `draft-diff` | 显示相对物理基线的累计差异，跳过无净变化的文件。可在工作区名后加单个相对路径。省略版本时以本次开始的版本为准。 |
+| `draft-export` | 同样支持单文件或全部文件。仅新建独占的 `0600` 文件，使用绝对路径和 `.patch` 或 `.diff` 后缀。导出目录应由本人所有，位于设备私有目录与所有授权根之外。命令成功后可在目标仓库先运行 `git apply --check "$HOME/change.patch"`。补丁包含源码，按源码的敏感级别保管。 |
+| `draft-restore` | 丢弃指定文件的隔离修改，保留其他文件及历史任务日志，使之前准备的补丁失效。该操作不会撤销已导出或已应用的结果。 |
+| `draft-apply` | 一次应用一个文件。指定已存在、本人所有、与设备状态目录及所有授权根均不重叠的 Git 工作区绝对路径。目标文件必须与原始内容一致。逐页审阅，按提示输入确认短语，其他输入取消。无终端、过期版本、链接、共享可写目录、目标内容变化都会拒绝。不会暂存、提交、推送或自动合并。 |
+
+设备端通过受限大小的本地消息分段传输基线和当前内容，逐文件核对原始版本与摘要。`draft-diff`、`draft-export` 和 `draft-apply` 使用设备上的 `/usr/bin/git` 在私有临时目录生成标准差异，禁用外部差异程序及文本转换，完成后清理临时文件。单次累计差异最多 64 MiB，超限时按文件导出。远端 MCP 的 64 KiB 限制不变。
+
+应用时，所有者 CLI 在确认前后核对目标文件的版本和原文摘要，重新核对草稿，再由本机私有子进程按文件描述符检查并原子替换单个文件。所有者操作不经过远端审批通道，远端任务仍为零回写。目标工作区应由本人独占维护，避免审阅期间其他程序并发改动。多文件交付可先导出统一补丁并审阅，逐文件应用不提供跨文件事务。
 
 ## 构建快照和任务日志
 
@@ -168,7 +199,7 @@ runporter profile remove docs
 - 服务端在监听前统一核对所有入口。调用、审批、管理和服务账号之间不能混用 UID。一个调用 UID 只能代表同一主体，并能使用授权给它的所有入口。需要相互隔离的调用者应使用不同 UID。
 - 设备端要求各工作区使用不同执行 UID 和不同执行器套接字。同一设备进程最多可配置一个下述 macOS 同 UID 工作树。升级原有共享执行 UID 的部署时，需要拆分账号、调整目录归属并递增两端的整组版本。
 - 设备拨号前核对已打开目录的文件系统和 inode 祖先链。Linux 还通过目录句柄的挂载 ID 和挂载表定位文件系统内的真实子树。工作区之间、额外读取根与其他工作区之间，以及任何授权根与设备状态目录之间都不能重叠。无法确认目录身份时拒绝启动。
-- 文件能力摘要和执行器握手已升级至第 6 版。同步升级服务端、设备端和独立文件执行器，递增两端策略版本并重启。旧执行器无法通过初始化。
+- 文件能力摘要已升级到第 7 版。同步升级服务端与设备端，递增两端策略版本并重启。旧版摘要会被拒绝。独立文件执行器的握手仍为第 6 版，未增加发布操作。
 
 握手验证完整授权集合，顺序不同可以连接，缺少或改变任一项会拒绝配对。每次操作仍校验独立的工作区授权和连接代次。管理员撤销和设备断线作用于整台设备。单独移除项目时两端更新数组并递增整组版本，重载会重新建立隧道。
 
@@ -181,6 +212,12 @@ runporter profile remove docs
 登记的编译任务使用系统安装路径下的 Clang、链接器和 SDK，设置 `CC`、`CXX`、`LD`、`SDKROOT`、`DEVELOPER_DIR` 与临时模块缓存。不会导入登录 Shell、SSH Agent 或 Keychain。Seatbelt 仍禁止网络、Mach 服务查找和 `posix_spawn`。Clang 使用 `-fintegrated-cc1` 在进程内编译，链接时可由固定脚本另行调用 `"$LD"`。验证覆盖 arm64 的 C 编译和链接。依赖 GUI、签名、模拟器或 Xcode 后台服务的构建仍需单独验证。
 
 ## 2026 年 12 月 27 日验收
+
+### 第 7 版
+
+- macOS arm64 上 123 项 RunPorter 测试通过。[草稿交付回归](../apps/runporter/test/handoff.test.ts)覆盖构建输入保护、工作区绑定、过期版本、多文件累计导出、链接拒绝、审阅期间本地变动和大文件应用。
+- Google Cloud Linux x86_64 定向测试 89 项通过，跳过一项 macOS 专属检查和四项依赖 Git 的交付用例。另在临时挂载命名空间提供 Git 2.47.3，六项草稿交付回归全部通过，覆盖上述四项。独立安装、多账号和沙箱验收共 21 组通过。
+- [跨机验收](runporter-macos.md#第-7-版验收)覆盖无模型对照、本机 Codex 与 Google VPS Codex。三轮均独立验证补丁、编译、筛选诊断、修复、重编译、策略拒绝和本地交付。最终写入由测试程序在伪终端模拟所有者确认，模型只能修改内存副本。
 
 ### 第 6 版
 

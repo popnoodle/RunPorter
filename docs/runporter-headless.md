@@ -124,12 +124,13 @@ runporter status dev-linux demo REQUEST_ID
 
 - `read` 和 `download` 向管道输出原始字节，终端转义控制字符。`--json` 返回含 Base64 和请求 ID 的回执。其余文件操作默认输出 JSON。见[文件语义](runporter-files.md#操作约定)。
 - 具备相应文件权限时，用 `create|write|upload|patch DEVICE WORKSPACE PATH --input FILE` 提交本机文件，`--input -` 从标准输入读取。补丁必须显式给目标路径。提交补丁时若省略 `--if-match`，CLI 先按同一授权向设备请求全文 SHA-256，再用其绑定操作。受控副本使用 [`apply-patch`](runporter-workspaces.md#隔离补丁)。移动和删除遵循原文件权限。
+- 设备所有者在本地使用 [`draft-status`、`draft-diff`、`draft-export`、`draft-restore` 和 `draft-apply`](runporter-workspaces.md#本地审阅与交付)。不要将设备的私有状态目录、控制套接字或本地审阅终端交给远端宿主。
 - `runporter status` 在设备账号查询本机状态。`offline` 停止上线并保留登记。`logout` 停止上线并删除本地令牌，不能使其他副本失效。`self-revoke` 在服务端确认撤销后才删除本地令牌。管理账号可通过 `runporter admin status|revoke 2100 /run/runporter/service/management.sock` 查询或撤销。
 - 网络中断时按退避时间重新握手，建立新连接代次和新密钥。认证拒绝或两端策略不一致会停止上线。已派发操作不自动重试。丢失回执时按原请求 ID 核对。
 - 更换授权、角色或执行账号时递增 `revision`。分别向受信任进程发送 `SIGHUP`，旧连接、审批与任务先失效，随后读取新配置。新配置无效时停机。两端发布不同步造成握手拒绝时，确认两端配置后重新启动已退出的一端。执行账号的根或权限范围变化时也要重启独立执行器。
 - `runporter migrate < old-policy.json` 仅转换上述完整 `policy` 对象中使用旧字段 `grant.mode` 的草案，输出复核用 JSON，版本加一。保留规则和根映射。混用新旧字段、缺少绑定、旧工作区包含外部根或普通命令、超出权限上限时拒绝。不会写入或启用配置。
 
-更多示例见[项目配置、工作区、文本窗口和任务日志](runporter-workspaces.md)。第 6 版文件能力要求服务端、设备端和独立执行器同步升级。多工作区还需核对执行 UID 和角色是否混用。旧文件能力摘要会被拒绝。
+更多示例见[项目配置、工作区、文本窗口和任务日志](runporter-workspaces.md)。文件能力第 7 版要求服务端与设备端同步升级并递增策略版本。独立执行器仍用第 6 版握手。多工作区还需核对执行 UID 和角色是否混用。旧文件能力摘要会被拒绝。
 
 ## 宿主与 Codex
 

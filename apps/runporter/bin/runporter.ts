@@ -3,6 +3,7 @@ import { profilesCli, profilesUsage, selectProfile } from './profiles.ts';
 import { mcp, mcpUsage } from './mcp.ts';
 import { migrateProfile } from '../src/profile.ts';
 import { ownerCli, ownerUsage } from './owner.ts';
+import { draftCli, draftUsage } from './draft.ts';
 import { FileFault } from '../src/file-policy.ts';
 import { DeviceRefusal } from '../src/transport.ts';
 import { display, fileCli, fileUsage, readInput, entry } from './request.ts';
@@ -116,6 +117,17 @@ if (command === '--help' || command === 'help' || !command) {
     console.error(profilesUsage);
     process.exitCode = 2;
   }
+} else if (
+  ['draft-status', 'draft-diff', 'draft-export', 'draft-restore', 'draft-apply'].includes(command)
+) {
+  try {
+    await draftCli(process.argv.slice(2));
+  } catch (error) {
+    const code = error instanceof FileFault ? error.code : 'owner-command-failed';
+    console.error(JSON.stringify({ command, error: code }));
+    if (code === 'arguments' || code === 'owner-command-failed') console.error(draftUsage);
+    process.exitCode = 1;
+  }
 } else if (command === 'migrate') {
   try {
     if (process.argv.length !== 3 || process.stdin.isTTY) throw new Error();
@@ -171,6 +183,7 @@ function displayHelp() {
   console.log(
     [
       ownerUsage,
+      draftUsage,
       profilesUsage,
       fileUsage,
       commandUsage,

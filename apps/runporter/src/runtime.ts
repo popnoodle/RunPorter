@@ -5,8 +5,9 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { X509Certificate } from 'node:crypto';
 import { fileJournal } from './file-journal.ts';
-import { requireFile, sha256 } from './file-policy.ts';
-import { openFiles } from './files.ts';
+import { FileFault, requireFile, sha256 } from './file-policy.ts';
+import { openFiles, type FileExecutor } from './files.ts';
+import { serveDraft } from './draft-control.ts';
 import { peerUid } from './peer.ts';
 import {
   profiles,
@@ -77,7 +78,12 @@ async function serve(home: string, owner: Owner, signal: AbortSignal, report: Re
 
 // Only the device owner can ask the local process for state or stop it. Never
 // signal a PID read from a file. The exclusive lock guards stale socket removal.
-export async function control(home: string, state: () => Phase, stop: () => void) {
+export async function control(
+  home: string,
+  state: () => Phase,
+  stop: () => void,
+  slots: FileExecutor[] = [],
+) {
   const path = join(home, 'control.sock');
   requireFile(Buffer.byteLength(path) <= 100, 'socket-path');
   if (existsSync(path)) {
@@ -94,13 +100,33 @@ export async function control(home: string, state: () => Phase, stop: () => void
     void peerUid(socket)
       .then((uid) => {
         if (uid !== process.getuid!() || socket.destroyed) return socket.destroy();
-        socket.once('data', (data) => {
-          const command = data.toString();
+        let input = Buffer.alloc(0);
+        function receive(data: Buffer) {
+          if (input.length + data.length > 65536) return socket.destroy();
+          input = Buffer.concat([input, data]);
+          if (input[0] === 123) {
+            if (!input.includes(10)) return;
+            socket.off('data', receive);
+            socket.pause();
+            if (state().phase !== 'verified' || input.indexOf(10) !== input.length - 1)
+              return socket.destroy();
+            socket.setTimeout(15000);
+            void serveDraft(socket, input, slots).catch((e) => {
+              socket.end(
+                JSON.stringify({ error: e instanceof FileFault ? e.code : 'invalid-request' }) +
+                  '\n',
+              );
+            });
+            return;
+          }
+          socket.off('data', receive);
+          const command = input.toString();
           if (command !== '?' && command !== '!') return socket.destroy();
           socket.end(JSON.stringify(state()) + '\n', () => {
             if (command === '!') stop();
           });
-        });
+        }
+        socket.on('data', receive);
         socket.resume();
       })
       .catch(() => socket.destroy());
@@ -163,7 +189,8 @@ async function online(
   owner.accept('device', config);
   const { deviceId, revision } = policy.identity;
   let state: Phase = { deviceId, revision, phase: 'connecting' };
-  const closeControl = await control(home, () => state, stop);
+  const slots: FileExecutor[] = [];
+  const closeControl = await control(home, () => state, stop, slots);
   try {
     const files = await openFiles(policy, join(home, 'history'), config.account, home);
     const extra: Awaited<ReturnType<typeof openFiles>>[] = [];
@@ -179,6 +206,7 @@ async function online(
           ),
         );
       }
+      slots.push(files, ...extra);
       let retry = 250;
       while (!signal.aborted) {
         state = { deviceId, revision, phase: 'connecting' };

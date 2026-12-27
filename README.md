@@ -29,6 +29,7 @@ Linux 服务  核验调用账号、检查授权、处理审批、记录回执
 | 文件 CLI | 列目录、查看元数据、搜索、读取、下载、创建、写入、上传、应用单文件补丁、移动、删除。整文件上限 1 MiB，较大文本可按行分段或批量读取。 |
 | 命令 CLI | `run` 执行登记任务，`task-log` 按行筛选并回看日志。显式启用普通命令后，可用 `exec` 提交程序和参数。 |
 | MCP | 默认提供设备查询、目录、元数据、带上下文的搜索、UTF-8 文本窗口和批量读取。单次响应上限 64 KiB。可选一个固定任务和日志。双方明确授权后，可用 [`--allow-patch`](docs/runporter-workspaces.md#隔离补丁) 修改隔离副本。 |
+| [设备所有者 CLI](docs/runporter-workspaces.md#本地审阅与交付) | 查看累计差异、导出 Git 补丁、单文件撤销。所有者可在本机逐文件确认后应用到另一份 Git 工作区。 |
 | 审批与管理 | 独立账号处理单次批准、有限会话授权、拒绝和撤销。断线后可按请求 ID 核对结果，已派发操作不会自动重放。 |
 
 ## 快速开始
@@ -77,8 +78,9 @@ runporter run dev-linux demo check
 | [Linux x86_64](docs/runporter-linux.md) | 独立安装、多账号、文件操作、任务隔离、审批、重连、降权和撤销。 |
 | [macOS arm64](docs/runporter-macos.md) | 隔离快照、可选的同 UID Git 工作树、离线 Clang 编译与链接、进程回收。生产多账号部署待验证。 |
 | [Codex 跨机测试](docs/runporter-headless.md#google-cloud-到本机-mac) | Linux 上的真实 Codex 读取 Mac 合成样本，经单次确认执行断网任务。受保护路径在服务端被拒，两端回执一致。 |
+| [Codex 隔离写入](docs/runporter-macos.md#隔离补丁与编译验收) | 本机与 Google VPS 的 Codex 均完成两轮补丁、Clang 编译、日志诊断与修复。设备端另在临时 Git 工作区验证本地审阅和应用。 |
 
-Windows 执行后端、真实 Codex 文件写入和公网部署尚未验收。详见[实施计划](docs/runporter-plan.md)、[文件接口](docs/runporter-files.md)和[权限决策表](docs/runporter-permissions.md)。
+Windows 执行后端、macOS 生产多账号部署和公网部署尚未验收。详见[实施计划](docs/runporter-plan.md)、[文件接口](docs/runporter-files.md)和[权限决策表](docs/runporter-permissions.md)。
 
 ## 项目来源与许可
 

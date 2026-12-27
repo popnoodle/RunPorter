@@ -361,8 +361,10 @@ def patched(target, req):
     return b"".join(parts)
 
 
-def replace(roots, target, req):
-    if req["op"] == "patch":
+def replace(roots, target, req, *, reviewed=None):
+    if reviewed is not None:
+        data = reviewed
+    elif req["op"] == "patch":
         data = patched(target, req)
     else:
         data = base64.b64decode(req["data"], validate=True)
@@ -381,7 +383,9 @@ def replace(roots, target, req):
             n = os.write(fd, data[offset:])
             require(n > 0, "write")
             offset += n
-        if old and old.st_mode & 0o100:
+        if reviewed is not None:
+            os.fchmod(fd, old.st_mode & 0o777)
+        elif old and old.st_mode & 0o100:
             os.fchmod(fd, 0o700)
         os.fsync(fd)
         check_again(roots, req["ref"])
@@ -696,6 +700,60 @@ def listener(persistent=False):
             os.unlink(path)
 
 
+def local_review():
+    # One private CLI subprocess only. Never route this through execute(),
+    # serve(), a worker account, or the read-only worktree pipe.
+    line = sys.stdin.buffer.readline(65536)
+    require(line.endswith(b"\n"), "input")
+    request = json.loads(line)
+    base, path = request["target"], request["path"]
+    require(path != "." and all(p.lower() != ".git" for p in
+                                components(base[1:]) + components(path)), "path")
+    table = mounts()
+    root = register(base, table)
+    try:
+        def owned(info):
+            require(info.st_uid == os.getuid() and not info.st_mode & 0o022, "shared-target")
+
+        owned(os.fstat(root))
+        marker = os.stat(".git", dir_fd=root, follow_symlinks=False)
+        owned(marker)
+        if stat.S_ISREG(marker.st_mode):
+            binding = worktree_binding(base, root, table)
+        else:
+            require(stat.S_ISDIR(marker.st_mode), "not-checkout")
+            git = os.open(".git", DIRECTORY, dir_fd=root)
+            try:
+                require(stat.S_ISREG(os.stat("HEAD", dir_fd=git, follow_symlinks=False).st_mode)
+                        and all(stat.S_ISDIR(os.stat(name, dir_fd=git, follow_symlinks=False).st_mode)
+                                for name in ("objects", "refs")), "not-checkout")
+                binding = identity(os.fstat(git))
+            finally:
+                os.close(git)
+        roots = [(base, root)]
+        ref = dict(root=0, path=path)
+        with resolve(roots, ref, table) as target:
+            target.mutable()
+            with target.opened() as fd:
+                owned(target.stat)
+                require(not target.stat.st_mode & 0o7000, "unsafe-mode")
+                size = target.stat.st_size
+                require(size <= 8 * LIMIT, "limit")
+                data = os.pread(fd, size, 0)
+                require(len(data) == size and hashlib.sha256(data).hexdigest() == request["before"])
+            ref["version"] = target.metadata()["version"]
+            stamp = hashlib.sha256(repr((binding, ref["version"])).encode()).hexdigest()
+            if "expected" in request:
+                require(stamp == request["expected"])
+                data = sys.stdin.buffer.read(8 * LIMIT + 1)
+                require(len(data) <= 8 * LIMIT, "limit")
+                replace(roots, target, dict(ref=ref, length=request["length"],
+                                            sha256=request["after"]), reviewed=data)
+            print(stamp)
+    finally:
+        os.close(root)
+
+
 def main():
     require(os.getuid() not in (0, 65534) and os.getuid() == os.geteuid(), "executor-identity")
     require(sys.platform in ("linux", "darwin") and platform.machine() in
@@ -706,6 +764,8 @@ def main():
         # Run the normal ExitStack and unlink the worker socket on shutdown.
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         listener(len(sys.argv) == 3)
+    elif sys.argv[1:] == ["--local-review"]:
+        local_review()
     elif sys.argv[1:] == ["--describe-state"]:
         print(json.dumps(state_locations(json.load(sys.stdin))))
     elif DARWIN and sys.argv[1:] == ["--darwin-worktree"]:

@@ -380,7 +380,13 @@ export async function bindFiles(
         }
         case 'apply_patch': {
           requireFile(drafts, 'patch-disabled');
-          const { version, draftRevision } = await drafts.save(ref, payload, requestId, active);
+          const { version, draftRevision } = await drafts.save(
+            ref,
+            original!,
+            payload,
+            requestId,
+            active,
+          );
           return result({
             kind: 'patched',
             draftRevision,
@@ -825,6 +831,7 @@ export async function bindFiles(
   }
   return {
     policy,
+    ownerDraft: drafts?.owner,
     uid: store.uid,
     locations: store.locations,
     privateRoots,

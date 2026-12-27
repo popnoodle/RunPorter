@@ -78,6 +78,7 @@ def host_check(service, device, registered, build):
                 keys = {"read", "run", "denied"}
                 if build:
                     keys.update(("patch", "failed", "log", "fix", "blocked", "unpinned", "stale"))
+                    keys.update(("buildFile", "gitFile", "linkFile"))
                 if (set(candidate) != keys | {"proof"} or
                         not re.fullmatch("[0-9a-f]{24}", candidate["proof"]) or
                         not all(re.fullmatch("[0-9a-f-]{36}", candidate[k])
@@ -143,6 +144,7 @@ def run(host, directory, node="node", *, external=False, build=False):
             raise SystemExit("cleaned up without a host report")
         if build:
             print("PASS matching receipts, isolated patches, rejected missing/stale revisions, failed Clang, filtered log, repaired build, denied read and patch")
+            print("PASS protected build input, Git metadata and symlink refused; owner diff, export, review cancellation, separate checkout apply and restore")
         else:
             print("PASS matching macOS and Linux receipts, one offline task, denied read not dispatched")
         print("PASS revoked registration, stale credential refused, SSH forward closed")

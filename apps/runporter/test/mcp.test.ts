@@ -69,6 +69,7 @@ test('MCP apply_patch is opt-in, single-file, version-bound, and cannot request 
   const client = await connect(t, ['--allow-patch', '--task', 'check']);
   const { tools } = await client.listTools();
   const patch = tools.find((tool) => tool.name === 'runporter_apply_patch');
+  assert(!tools.some((tool) => /draft|restore|export|publish/.test(tool.name)));
   assert(patch && patch.annotations?.destructiveHint && !patch.annotations.readOnlyHint);
   assert(!tools.some((tool) => /_(write|delete|upload|exec|create)$/.test(tool.name)));
   const args = {

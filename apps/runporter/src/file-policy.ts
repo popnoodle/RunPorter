@@ -162,6 +162,11 @@ const buildOptions = {
 export const commands = z.strictObject({
   platform: z.enum(['linux', 'darwin']).optional(),
   darwinWorktree: z.literal(true).optional(),
+  protectedPaths: z
+    .array(relative.refine((p) => p !== '.'))
+    .min(1)
+    .max(64)
+    .optional(),
   patchPaths: z
     .array(relative.refine((p) => p !== '.'))
     .min(1)
@@ -221,6 +226,83 @@ export type FileRoots = {
 const inside = (base: string, value: string) => value === base || value.startsWith(base + '/');
 const sensitive =
   /(^|\/)(\.git|\.hg|\.svn|\.husky|\.github\/workflows|\.vscode|\.codex|\.claude|\.cursor|\.ssh)(\/|$)/i;
+
+// Build inputs must remain readable in snapshots. Treat project-specific
+// entry points as data in the signed policy, never parse or execute shell text.
+const buildNames = new Set([
+  'makefile',
+  'gnumakefile',
+  'cmakelists.txt',
+  'cmakepresets.json',
+  'cmakeuserpresets.json',
+  'package.json',
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  '.npmrc',
+  '.yarnrc.yml',
+  'build.ninja',
+  'meson.build',
+  'cargo.toml',
+  'build.rs',
+  'pyproject.toml',
+  'setup.py',
+  'build.gradle',
+  'build.gradle.kts',
+  'settings.gradle',
+  'settings.gradle.kts',
+  'gradlew',
+  'pom.xml',
+  'mvnw',
+  'build.bazel',
+  'workspace.bazel',
+  'package.swift',
+  'project.pbxproj',
+  'justfile',
+  'rakefile',
+  'configure',
+  'build',
+  'test',
+  'check',
+  'run-tests',
+]);
+const canonical = (p: string) => p.normalize('NFC').toLowerCase();
+export function buildProtected(path: string, config: DeviceCommands) {
+  const name = canonical(path);
+  const leaf = name.split('/').at(-1)!;
+  if (
+    buildNames.has(leaf) ||
+    /^(?:gnu)?makefile\.|\.(?:mk|mak|cmake|ninja|sh|bash|zsh|fish|bat|cmd|ps1|xcconfig|xcscheme|targets|props)$/.test(
+      leaf,
+    ) ||
+    /^(?:build|check|test|run[-_]tests?|test[-_]runner|preinstall|postinstall|vite\.config|webpack\.config|jest\.config)\.(?:[cm]?[jt]s|py|rb|pl)$/.test(
+      leaf,
+    )
+  )
+    return true;
+  if (
+    config.protectedPaths?.some(
+      (item) => name === canonical(item) || name.startsWith(canonical(item) + '/'),
+    )
+  )
+    return true;
+  // Direct interpreter arguments may be extensionless. For shell fragments
+  // and indirect dependencies the owner declares any additional protected paths.
+  return Object.values(config.tasks ?? {}).some((task) => {
+    if (
+      !/\/(?:[a-z]*sh|env|node|python[\d.]*|perl|ruby|make|gmake|cmake|ninja)$/.test(task.program)
+    )
+      return false;
+    return task.args.some((arg) => {
+      const parts = task.cwd === '.' ? [] : task.cwd.split('/');
+      for (const part of arg.split('/')) {
+        if (part === '..') parts.pop();
+        else if (part && part !== '.') parts.push(part);
+      }
+      return canonical(parts.join('/')) === name;
+    });
+  });
+}
 const readActions = new Set(['list', 'stat', 'read', 'search', 'download', 'digest']);
 export function takesInput(request: Operation) {
   const { action } = request;
@@ -253,6 +335,14 @@ export function filePolicy(
   const decide = compilePolicy(scope, policy);
   const worktree = enabled?.darwinWorktree === true;
   const patches = enabled?.patchPaths;
+  requireFile(!enabled?.protectedPaths || patches, 'patch-disabled');
+  if (patches) {
+    requireFile(new Set(patches.map(canonical)).size === patches.length, 'duplicate-patch-path');
+    requireFile(
+      patches.every((p) => !buildProtected(p, enabled)),
+      'protected-build-input',
+    );
+  }
   if (worktree || patches)
     requireFile(
       (!worktree || commandPlatform === 'darwin') &&
@@ -295,7 +385,7 @@ export function filePolicy(
   };
   // Require the same generation of role, physical root and receipt checks.
   const capability = sha256(
-    JSON.stringify({ version: 6, identity, policy, workspace, readRoots, enrolled, enabled }),
+    JSON.stringify({ version: 7, identity, policy, workspace, readRoots, enrolled, enabled }),
   );
   function locate(value: string) {
     const full = value.startsWith('/') ? value : workspace + '/' + value;
@@ -322,6 +412,7 @@ export function filePolicy(
     const { action } = request;
     const mutation = !readActions.has(action);
     if (action === 'apply_patch') {
+      if (patches) requireFile(!buildProtected(request.path, enabled), 'protected-build-input');
       requireFile(patches?.includes(request.path), 'patch-disabled');
     } else if (action === 'discard_draft') {
       requireFile(patches, 'patch-disabled');

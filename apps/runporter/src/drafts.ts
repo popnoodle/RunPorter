@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { FileFault, requireFile, maxBytes, sha256, type FileRef } from './file-policy.ts';
 import type { CheckedRef, Metadata, openStore } from './posix-store.ts';
+import { patchBase } from './file-patch.ts';
 
 type Store = Awaited<ReturnType<typeof openStore>>;
-type Draft = { base: string; version: string; bytes: Buffer };
+type Draft = { base: string; before: string; after: string; version: string; bytes: Buffer };
 let retained = 0;
 
 // A lease-local, copy-on-write view. There is no filesystem publish operation.
@@ -90,7 +91,13 @@ export function draftStore(physical: Store) {
         : physical.chunk(ref, offset);
     },
   };
-  async function save(ref: CheckedRef, payload: Buffer, id: string, active: () => void) {
+  async function save(
+    ref: CheckedRef,
+    original: Buffer,
+    payload: Buffer,
+    id: string,
+    active: () => void,
+  ) {
     const old = drafts.get(ref.path);
     await inspect(ref, false);
     active();
@@ -101,12 +108,67 @@ export function draftStore(physical: Store) {
       size + delta <= 16 * maxBytes && retained + delta <= 64 * maxBytes,
       'snapshot-limit',
     );
-    const version = sha256(ref.version + id + sha256(payload));
+    const after = sha256(payload);
+    const version = sha256(ref.version + id + after);
     size += delta;
     retained += delta;
-    drafts.set(ref.path, { base: old?.base ?? ref.version, version, bytes: payload });
+    drafts.set(ref.path, {
+      base: old?.base ?? ref.version,
+      before: old?.before ?? sha256(original),
+      after,
+      version,
+      bytes: payload,
+    });
     revision = randomUUID();
     return { version, draftRevision: revision };
   }
-  return { store, save, bind, clear, guardPatch, pin, discard, revision: () => revision };
+  // These selectors stay on the owner control socket. Only an already
+  // edited entry can supply a name or a base version for a physical read.
+  function status() {
+    return {
+      draftRevision: revision,
+      files: [...drafts].map(([path, item]) => ({
+        path,
+        version: item.version,
+        before: item.before,
+        after: item.after,
+        length: item.bytes.length,
+      })),
+    };
+  }
+  function restore(path: string, expected: string) {
+    pin(expected);
+    const item = drafts.get(path);
+    requireFile(item, 'no-draft');
+    retained -= item.bytes.length;
+    size -= item.bytes.length;
+    drafts.delete(path);
+    resets++;
+    revision = randomUUID();
+    return status();
+  }
+  async function change(path: string, expected: string) {
+    const { check } = pin(expected);
+    const item = drafts.get(path);
+    requireFile(item, 'no-draft');
+    const ref = { root: 0, path, version: item.base };
+    const meta = await physical.inspect(ref, false);
+    check();
+    requireFile(meta.kind === 'file' && meta.links === 1 && meta.version === item.base, 'conflict');
+    const original = await patchBase(physical, ref, meta.size, check);
+    check();
+    requireFile(sha256(original) === item.before, 'conflict');
+    return { original, updated: item.bytes, check };
+  }
+  return {
+    store,
+    save,
+    bind,
+    clear,
+    guardPatch,
+    pin,
+    discard,
+    revision: () => revision,
+    owner: { status, restore, change },
+  };
 }

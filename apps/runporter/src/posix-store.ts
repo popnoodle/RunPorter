@@ -20,7 +20,7 @@ export type Metadata = {
 export type CheckedRef = FileRef & { version: string };
 
 const workerScript = fileURLToPath(new URL('./posix-files.py', import.meta.url));
-const location = z.strictObject({
+export const location = z.strictObject({
   // Preserve kernel IDs as strings, including 64-bit APFS inode numbers.
   chain: z
     .array(z.string().regex(/^-?\d+:\d+$/))
@@ -55,13 +55,13 @@ export function stateLocations(paths: string[]): RootLocation[] {
     .parse(JSON.parse(output));
 }
 
+export const containsLocation = (parent: RootLocation, child: RootLocation) =>
+  child.chain.includes(parent.chain.at(-1)!) ||
+  (parent.origin !== null &&
+    child.origin !== null &&
+    (child.origin === parent.origin || child.origin.startsWith(parent.origin + '/')));
 export function overlaps(a: RootLocation, b: RootLocation) {
-  const inside = (parent: RootLocation, child: RootLocation) =>
-    child.chain.includes(parent.chain.at(-1)!) ||
-    (parent.origin !== null &&
-      child.origin !== null &&
-      (child.origin === parent.origin || child.origin.startsWith(parent.origin + '/')));
-  return inside(a, b) || inside(b, a);
+  return containsLocation(a, b) || containsLocation(b, a);
 }
 
 export async function openStore(roots: readonly string[], account: AccountSocket) {

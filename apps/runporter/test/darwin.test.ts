@@ -4,7 +4,15 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+  symlinkSync,
+  unlinkSync,
+} from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -420,6 +428,39 @@ test(
     }
     assert.throws(() => policy(copy, { exec: true }), /unsafe-worktree/);
     const account = { mode: 'darwin-worktree' as const };
+    const protectedConfig = readFileSync(join(root, '.git', 'config'));
+    const marker = readFileSync(join(copy, '.git'));
+    const sentinel = join(other, 'sentinel');
+    writeFileSync(sentinel, 'original\n');
+    symlinkSync(sentinel, join(copy, 'alias.c'));
+    symlinkSync(other, join(copy, 'linked'));
+    const guarded = await openFiles(
+      policy(copy, {
+        patchPaths: ['alias.c', 'linked/sentinel', 'source'],
+        protectedPaths: ['ci'],
+      }),
+      join(dir, 'guarded'),
+      account,
+    );
+    try {
+      const change = Buffer.from('@@ -1 +1 @@\n-original\n+checked\n');
+      const patch = (path: string) =>
+        guarded.run({ action: 'apply_patch', version: '0'.repeat(64), path }, change);
+      for (const path of ['.git', '.git/config', '.git/hooks/pre-commit'])
+        await assert.rejects(patch(path), /patch-disabled/);
+      for (const path of ['Makefile', 'ci/wrapper'])
+        await assert.rejects(patch(path), /protected-build-input/);
+      await assert.rejects(patch('alias.c'), /unsafe-type/);
+      await assert.rejects(patch('linked/sentinel'));
+      assert.deepEqual(guarded.ownerDraft?.status().files, []);
+      assert.deepEqual(readFileSync(join(root, '.git', 'config')), protectedConfig);
+      assert.deepEqual(readFileSync(join(copy, '.git')), marker);
+      assert.equal(readFileSync(sentinel, 'utf8'), 'original\n');
+    } finally {
+      await guarded.close();
+      unlinkSync(join(copy, 'alias.c'));
+      unlinkSync(join(copy, 'linked'));
+    }
     await assert.rejects(openFiles(policy(root), join(dir, 'wrong'), account));
     const files = await openFiles(policy(copy), join(dir, 'ledger'), account);
     t.after(() => files.close());
