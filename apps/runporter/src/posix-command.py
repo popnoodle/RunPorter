@@ -3,6 +3,7 @@ import base64
 import errno
 import hashlib
 import json
+import mmap
 import os
 import stat
 import sys
@@ -101,6 +102,7 @@ class Capture:
         self.totals = {fd: 0 for fd in self.streams}
         self.truncated = False
         self.archive = job.get("_archive")
+        self.preview = job.get("_preview")
 
     def append(self, buffers, fd, data):
         dest = buffers[fd]
@@ -112,6 +114,16 @@ class Capture:
         overflow = len(data) > room
         data = data[:room]
         dest.extend(data)
+        if self.preview is not None:
+            # Anonymous memory inherited only by the supervisor. Each channel
+            # has a wrapping sequence counter and an 8 KiB tail; exec unmaps it.
+            base = self.streams.index(fd) * 8200
+            tail = dest[-8192:]
+            seq = (int.from_bytes(self.preview[base:base+4], "little") + 1) & 0xffffffff
+            self.preview[base:base+4] = seq.to_bytes(4, "little")
+            self.preview[base+4:base+8] = len(tail).to_bytes(4, "little")
+            self.preview[base+8:base+8+len(tail)] = tail
+            self.preview[base:base+4] = ((seq + 1) & 0xffffffff).to_bytes(4, "little")
         if self.archive:
             self.archive.append(self.streams.index(fd), data)
         self.totals[fd] += len(data)
@@ -123,7 +135,7 @@ class Capture:
 
 
 def input_bytes(job):
-    require(1 <= job["timeoutSeconds"] <= 120 and 64 <= job["memoryMiB"] <= 1024)
+    require(1 <= job["timeoutSeconds"] <= 3600 and 64 <= job["memoryMiB"] <= 8192)
     raw = base64.b64decode(job["input"], validate=True)
     require(len(raw) <= 1 << 20 and hashlib.sha256(raw).hexdigest() == job["sha256"], "input")
     return raw
@@ -262,6 +274,7 @@ class Jobs:
                 while len(self.archives) >= 2:
                     self.forget(next(iter(self.archives)))
                 archive = Archive(job["logBytes"])
+            self.preview = mmap.mmap(-1, 16400) if job["outputs"] is not None and not job["probe"] else None
             cancel, writer = os.pipe()
             try:
                 pid = os.fork()
@@ -277,6 +290,7 @@ class Jobs:
         if not pid:
             try:
                 keep = {0, 1, 2, program, cwd, cancel, result}
+                job["_preview"] = self.preview
                 if archive:
                     keep.update(archive.fds)
                     job["_archive"] = archive
@@ -298,7 +312,7 @@ class Jobs:
         self.current = (token, pid, writer, result, time.monotonic() + job["timeoutSeconds"] + 5, archive)
         return token
 
-    def poll(self, token, stop=False):
+    def poll(self, token, stop=False, preview=False):
         require(self.current and self.current[0] == token, "stale-job")
         _, pid, writer, result, deadline, archive = self.current
         if stop or time.monotonic() > deadline:
@@ -307,8 +321,19 @@ class Jobs:
             except BrokenPipeError:
                 pass
         if not os.waitpid(pid, 0 if stop else os.WNOHANG)[0]:
+            if preview and self.preview is not None:
+                def tail(base):
+                    seq = int.from_bytes(self.preview[base:base+4], "little")
+                    n = int.from_bytes(self.preview[base+4:base+8], "little")
+                    data = self.preview[base+8:base+8+min(n,8192)]
+                    end = int.from_bytes(self.preview[base:base+4], "little")
+                    return base64.b64encode(data).decode() if not seq % 2 and end == seq else ""
+                return dict(progress=dict(stdout=tail(0), stderr=tail(8200)))
             return None
         self.current = None
+        if self.preview is not None:
+            self.preview.close()
+            self.preview = None
         os.close(writer)
         try:
             value = json.loads(os.pread(result, 2 * 1024 * 1024, 0))

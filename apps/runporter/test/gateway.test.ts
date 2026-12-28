@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
+import { connect } from 'node:net';
+import { connect as secure } from 'node:tls';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -95,6 +97,38 @@ test('repeated failed authentication is throttled before the next upgrade', asyn
   }
   await assert.rejects(connect(), /429/);
 });
+
+test(
+  'per-address reservations start before TLS and expire through incomplete HTTP headers',
+  { timeout: 8000 },
+  async (t) => {
+    const server = await listenGateway({
+      tls,
+      handshakeMs: 1000,
+      session: (peer) => () => peer.authenticated('control'),
+    });
+    t.after(() => server.close());
+    const endpoint = { host: '127.0.0.1', port: Number(new URL(server.url).port) };
+    const waiting = secure({ ...endpoint, rejectUnauthorized: false });
+    await once(waiting, 'secureConnect');
+    waiting.write('GET /ws HTTP/1.1\r\n');
+    const pending = Array.from({ length: 3 }, () => connect(endpoint));
+    await Promise.all(pending.map((s) => once(s, 'connect')));
+    const closed = Promise.all(
+      [waiting, ...pending].map(
+        (s) =>
+          new Promise<void>((resolve) => {
+            s.on('error', () => {});
+            s.on('close', () => resolve());
+          }),
+      ),
+    );
+    await assert.rejects(dial(server.url)());
+    await closed;
+    const client = await dial(server.url)();
+    client.terminate();
+  },
+);
 
 test('authentication deadline and heartbeat reclaim idle sockets', async (t) => {
   const server = await listenGateway({

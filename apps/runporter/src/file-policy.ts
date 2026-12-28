@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { compilePolicy, grant, type Effect, type PolicyScope } from './policy.ts';
 
 export const maxBytes = 1024 * 1024;
+export const fileCapabilityVersion = 11;
 export const maxPatchedBytes = 8 * maxBytes;
 export const maxDiffBytes = 65536;
 export const sha256 = (data: Uint8Array | string) =>
@@ -70,6 +71,33 @@ export const viewLabel = z
   .max(48)
   .refine((v) => /^[\p{L}\p{N} _.-]+$/u.test(v) && v === v.trim());
 export const inspections = z.strictObject({
+  presenter: z
+    .strictObject({
+      uid: z.int().positive().max(2147483646),
+      socket: absolute,
+      project: path.refine((p) => !p.startsWith('/')),
+    })
+    .optional(),
+  services: z
+    .array(
+      z.strictObject({
+        name: viewLabel,
+        project: path.refine((p) => !p.startsWith('/')),
+        port: z.int().min(1024).max(65535),
+        fingerprint: z
+          .string()
+          .regex(/^(?:[a-f0-9]{64}|(?:[a-f0-9]{2}:){31}[a-f0-9]{2})$/i)
+          .transform((s) => s.replaceAll(':', '').toLowerCase()),
+        route: z
+          .string()
+          .max(512)
+          .regex(/^\/[A-Za-z0-9._/-]*$/)
+          .refine((p) => !p.includes('//') && !p.split('/').some((s) => s === '.' || s === '..')),
+      }),
+    )
+    .min(1)
+    .max(8)
+    .optional(),
   info: z.literal(true).optional(),
   desktop: z
     .strictObject({
@@ -82,7 +110,20 @@ export const inspections = z.strictObject({
     .optional(),
 });
 export const fileRequest = z.discriminatedUnion('action', [
-  z.strictObject({ action: z.enum(['stat', 'download', 'create']), path }),
+  z.strictObject({ action: z.enum(['stat', 'create']), path }),
+  z.strictObject({
+    action: z.literal('download'),
+    path,
+    range: z
+      .strictObject({
+        offset: z
+          .int()
+          .min(0)
+          .max(8 * 1024 ** 3),
+        version: digest,
+      })
+      .optional(),
+  }),
   z.strictObject({ action: z.literal('digest'), path }),
   z.strictObject({ action: z.literal('apply_patch'), path, version: digest }),
   z.strictObject({
@@ -99,7 +140,8 @@ export const fileRequest = z.discriminatedUnion('action', [
   z.strictObject({
     action: z.literal('inspect'),
     path,
-    view: z.enum(['image', 'info', 'windows', 'window_capture', 'screenshot']),
+    view: z.enum(['image', 'info', 'windows', 'window_capture', 'screenshot', 'web']),
+    service: viewLabel.optional(),
     window: viewLabel.optional(),
   }),
   z
@@ -202,20 +244,30 @@ const protectedList = z
   .array(relative.refine((p) => p !== '.'))
   .min(1)
   .max(64);
+const windowsTool = z
+  .string()
+  .regex(/^\/C\/Program Files\/(?:[A-Za-z0-9_+(). -]+\/)*[a-zA-Z0-9_+.-]+\.exe$/i)
+  .refine(
+    (p) =>
+      !p.split('/').some((part) => /[. ]$/.test(part)) &&
+      !/\/(?:cmd|powershell|pwsh|wscript|cscript|mshta|rundll32)\.exe$/i.test(p),
+  );
+const fixedProgram = z.union([program.refine((p) => p.startsWith('/')), windowsTool]);
 const buildOptions = {
+  programSha256: digest.optional(),
   diskLogs: z.literal(true).optional(),
   snapshot: z
     .strictObject({
       inputs: z.array(relative).min(1).max(64).optional(),
       exclude: z.array(relative).max(64).optional(),
       maxEntries: z.int().min(1).max(8192).optional(),
-      maxMiB: z.int().min(1).max(32).optional(),
+      maxMiB: z.int().min(1).max(64).optional(),
     })
     .optional(),
   toolchain: z.enum(['xcode', 'command-line-tools']).optional(),
 };
 export const commands = z.strictObject({
-  platform: z.enum(['linux', 'darwin']).optional(),
+  platform: z.enum(['linux', 'darwin', 'win32']).optional(),
   darwinWorktree: z.literal(true).optional(),
   protectedPaths: protectedList.optional(),
   patchPaths: protectedList.optional(),
@@ -227,14 +279,14 @@ export const commands = z.strictObject({
         workspace: z.string().min(1),
         entryPaths: z.union([protectedList, z.literal('inline')]).optional(),
         ...buildOptions,
-        program: program.refine((value) => value.startsWith('/')),
+        program: fixedProgram,
         args,
         cwd: relative,
         isolation: z.literal('required'),
         network: z.literal('none'),
         outputs: z.array(relative.refine((p) => p !== '.')).max(32),
-        timeoutSeconds: z.int().min(1).max(120),
-        memoryMiB: z.int().min(64).max(1024),
+        timeoutSeconds: z.int().min(1).max(3600),
+        memoryMiB: z.int().min(64).max(8192),
       }),
     )
     .optional(),
@@ -242,14 +294,14 @@ export const commands = z.strictObject({
 export type DeviceCommands = z.infer<typeof commands>;
 export type LinuxCommands = DeviceCommands & { platform?: 'linux' };
 export const commandSpec = z.strictObject({
-  program,
+  program: z.union([program, windowsTool]),
   args,
   cwd: path,
   isolated: z.boolean(),
   ...buildOptions,
   outputs: z.array(relative).max(32).nullable(),
-  timeoutSeconds: z.int().min(1).max(120),
-  memoryMiB: z.int().min(64).max(1024),
+  timeoutSeconds: z.int().min(1).max(3600),
+  memoryMiB: z.int().min(64).max(8192),
 });
 export type CommandPlan = Omit<FilePlan, 'request'> & {
   request: CommandRequest;
@@ -323,8 +375,10 @@ function buildGuard(config: DeviceCommands) {
   const entries = new Set<string>();
   for (const { program, args, cwd, entryPaths } of Object.values(config.tasks ?? {})) {
     if (Array.isArray(entryPaths)) for (const p of entryPaths) trees.add(canonical(p));
-    const interpreter = /\/(?:[a-z]*sh|node(?:js)?|python[\d.]*|perl|ruby)$/.test(program);
-    const driver = /\/(?:env|make|gmake|cmake|ninja)$/.test(program);
+    const interpreter = /\/(?:[a-z]*sh|node(?:js)?|python[\d.]*|perl|ruby)(?:\.exe)?$/i.test(
+      program,
+    );
+    const driver = /\/(?:env|make|gmake|cmake|ninja|msbuild)(?:\.exe)?$/i.test(program);
     const base = posix.resolve('/work', cwd);
     let directory = base;
     if (driver) {
@@ -349,7 +403,10 @@ function buildGuard(config: DeviceCommands) {
       if (attached) operands.push(attached);
       for (const operand of operands) {
         for (const dir of [base, directory]) {
-          const path = posix.resolve(dir, operand);
+          const path = posix.resolve(
+            dir,
+            config.platform === 'win32' ? operand.replaceAll('\\', '/') : operand,
+          );
           if (path.startsWith('/work/')) entries.add(canonical(path.slice(6)));
         }
       }
@@ -369,7 +426,7 @@ function buildGuard(config: DeviceCommands) {
     const leaf = name.split('/').at(-1)!;
     if (
       buildNames.has(leaf) ||
-      /^(?:gnu)?makefile\.|\.(?:mk|mak|cmake|ninja|sh|bash|zsh|fish|bat|cmd|ps1|xcconfig|xcscheme|targets|props)$/.test(
+      /^(?:gnu)?makefile\.|\.(?:mk|mak|cmake|ninja|sh|bash|zsh|fish|bat|cmd|ps1|xcconfig|xcscheme|targets|props|slnx?|[a-z]+proj|rsp|asmdef|asmref|psm1|vbs|nuspec|csx)$/.test(
         leaf,
       ) ||
       /^(?:build|check|test|run[-_]tests?|test[-_]runner|preinstall|postinstall|vite\.config|webpack\.config|jest\.config)\.(?:[cm]?[jt]s|py|rb|pl)$/.test(
@@ -430,9 +487,36 @@ export function filePolicy(
 ) {
   const enabled = commands.optional().parse(commandConfig);
   const commandPlatform = enabled?.platform ?? 'linux';
+  requireFile(Object.keys(enabled?.tasks ?? {}).length <= 64, 'invalid-task');
   if (commandPlatform === 'linux') {
     for (const task of Object.values(enabled?.tasks ?? {}))
       requireFile(!task.toolchain && task.program.startsWith('/usr/bin/'), 'invalid-task');
+  }
+  requireFile(
+    !enabled || (commandPlatform === 'win32') === !!roots.windows,
+    'unsafe-windows-policy',
+  );
+  for (const task of Object.values(enabled?.tasks ?? {})) {
+    if (commandPlatform === 'win32') {
+      requireFile(
+        windowsTool.safeParse(task.program).success &&
+          !!task.programSha256 &&
+          !!task.snapshot &&
+          !task.toolchain &&
+          !task.diskLogs &&
+          !task.outputs.length &&
+          !!task.entryPaths,
+        'invalid-task',
+      );
+      for (const p of [
+        task.cwd,
+        ...(task.snapshot?.inputs ?? []),
+        ...(task.snapshot?.exclude ?? []),
+        ...(Array.isArray(task.entryPaths) ? task.entryPaths : []),
+      ])
+        if (p !== '.') checkWindowsPath(p);
+    } else
+      requireFile(program.safeParse(task.program).success && !task.programSha256, 'invalid-task');
   }
   const policy = grant.parse(configuration);
   const decide = compilePolicy(scope, policy);
@@ -463,6 +547,28 @@ export function filePolicy(
   const workspace = absolute.parse(roots.workspace);
   const windows = roots.windows === true;
   const views = inspections.optional().parse(viewConfig);
+  if (views?.presenter)
+    requireFile(
+      !windows &&
+        !views.desktop &&
+        !worktree &&
+        !views.presenter.socket.startsWith(workspace + '/'),
+      'unsafe-desktop-policy',
+    );
+  if (views?.services) {
+    requireFile(
+      new Set(views.services.map((s) => s.name)).size === views.services.length,
+      'duplicate-service',
+    );
+    for (const a of views.services)
+      for (const b of views.services) {
+        if (a.port === b.port || a.fingerprint === b.fingerprint)
+          requireFile(
+            a.project === b.project && a.port === b.port && a.fingerprint === b.fingerprint,
+            'service-binding',
+          );
+      }
+  }
   if (views?.desktop)
     requireFile(
       windows &&
@@ -475,16 +581,26 @@ export function filePolicy(
   if (windows) {
     requireFile(
       /^\/[A-Z]\//.test(workspace) &&
-        !enabled &&
+        (enabled
+          ? !!patches &&
+            !enabled.exec &&
+            policy.sandbox === 'workspace' &&
+            scope.minSandbox === 'workspace'
+          : scope.minSandbox === 'read-only' && policy.sandbox === 'read-only') &&
         !roots.outside &&
         !roots.readRoots &&
-        scope.minSandbox === 'read-only' &&
         !scope.readRoots.length &&
         !policy.readRoots.length &&
-        policy.sandbox === 'read-only' &&
         policy.approvalMode !== 'bypass',
       'unsafe-windows-policy',
     );
+    for (const p of patches ?? []) {
+      checkWindowsPath(p);
+      requireFile(
+        /\.(?:c|cc|cpp|cxx|h|hh|hpp|cs|rs|go|java|kt|ts|tsx|js|jsx|py|txt)$/i.test(p),
+        'protected-build-input',
+      );
+    }
     checkWindowsPath(workspace.slice(3));
     requireFile(!sensitive.test(workspace), 'explicit-deny');
   }
@@ -517,7 +633,7 @@ export function filePolicy(
   // Require the same generation of role, physical root and receipt checks.
   const capability = sha256(
     JSON.stringify({
-      version: 9,
+      version: fileCapabilityVersion,
       views,
       identity,
       policy,
@@ -553,7 +669,7 @@ export function filePolicy(
     const request = parsed.data;
     const { action } = request;
     const mutation = !readActions.has(action);
-    if (windows) requireFile(!mutation, 'read-only');
+    if (windows && !patches) requireFile(!mutation, 'read-only');
     if (action === 'apply_patch') {
       requireFile(!protectedInput?.(request.path), 'protected-build-input');
       requireFile(patches?.includes(request.path), 'patch-disabled');
@@ -582,18 +698,25 @@ export function filePolicy(
       check(source, 'read');
     } else if (request.action === 'inspect') {
       const desktop = views?.desktop;
+      const web = request.view === 'web';
+      requireFile(web === !!request.service, 'view-disabled');
       requireFile(
         !request.path.startsWith('/') &&
-          (request.view === 'image'
-            ? !request.window && /\.(png|jpe?g)$/i.test(request.path)
-            : request.view === 'info'
-              ? views?.info && !request.window
-              : desktop &&
-                request.path === desktop.project &&
-                (request.view === 'window_capture'
-                  ? !!request.window && request.window === desktop.window
-                  : !request.window &&
-                    (request.view === 'screenshot' ? desktop.screen : desktop.window))),
+          (web
+            ? !request.window &&
+              views?.services?.some((s) => s.name === request.service && s.project === request.path)
+            : request.view === 'screenshot' && views?.presenter
+              ? !request.window && request.path === views.presenter.project
+              : request.view === 'image'
+                ? !request.window && /\.(png|jpe?g)$/i.test(request.path)
+                : request.view === 'info'
+                  ? views?.info && !request.window
+                  : desktop &&
+                    request.path === desktop.project &&
+                    (request.view === 'window_capture'
+                      ? !!request.window && request.window === desktop.window
+                      : !request.window &&
+                        (request.view === 'screenshot' ? desktop.screen : desktop.window))),
         'view-disabled',
       );
       check(source, 'stat');
@@ -654,6 +777,7 @@ export function filePolicy(
       requireFile(task && task.workspace === identity.workspace, 'invalid-task');
       config = {
         program: task.program,
+        ...(task.programSha256 ? { programSha256: task.programSha256 } : {}),
         args: [...task.args],
         cwd: task.cwd,
         isolated: true,
@@ -681,7 +805,9 @@ export function filePolicy(
       };
     }
     requireFile(
-      commandPlatform === 'darwin' || config.program.startsWith('/usr/bin/'),
+      commandPlatform === 'darwin' ||
+        (commandPlatform === 'win32' && request.action === 'run') ||
+        config.program.startsWith('/usr/bin/'),
       'invalid-request',
     );
     const source = locate(config.cwd);
@@ -714,6 +840,11 @@ export function filePolicy(
   return Object.freeze({
     commandPlan,
     commandPlatform,
+    taskNames: Object.freeze(
+      Object.keys(enabled?.tasks ?? {}).filter(
+        (key) => enabled?.tasks?.[key].workspace === identity.workspace,
+      ),
+    ),
     windows,
     worktree,
     isolatedPatches: !!patches,
@@ -729,6 +860,14 @@ export function filePolicy(
   });
 }
 export type FilePolicy = ReturnType<typeof filePolicy>;
+
+// Compiled separately from the builder owner's local permission file and
+// from the device's current workspace. Never accept a caller-supplied spec.
+export function builderGrant(policy: FilePolicy, task: string) {
+  requireFile(policy.windows && policy.commandPlatform === 'win32', 'invalid-task');
+  const spec = policy.commandPlan({ action: 'run', task }, true).command;
+  return { ...policy.identity, policyDigest: policy.capability, task, spec };
+}
 
 // Both ends commit to the entire slot set before the first SSH channel.
 // A channel still carries exactly one workspace's independently checked grant.
@@ -748,12 +887,19 @@ export function slotBinding(policies: FilePolicy[]) {
       requireFile(policy.sandbox !== 'off', 'unsafe-workspaces');
       for (const other of policies)
         if (other !== policy) {
-          const base = other.roots[0];
+          requireFile(!!policy.windows === !!other.windows, 'workspace-binding');
+          for (const a of policy.views?.services ?? [])
+            for (const b of other.views?.services ?? [])
+              requireFile(a.port !== b.port && a.fingerprint !== b.fingerprint, 'service-binding');
+          const fold = policy.windows ? canonical : (p: string) => p;
+          const base = fold(other.roots[0]);
           requireFile(
-            policy.roots.every(
-              (root) =>
-                root !== base && !root.startsWith(base + '/') && !base.startsWith(root + '/'),
-            ),
+            policy.roots
+              .map(fold)
+              .every(
+                (root) =>
+                  root !== base && !root.startsWith(base + '/') && !base.startsWith(root + '/'),
+              ),
             'overlapping-workspaces',
           );
         }

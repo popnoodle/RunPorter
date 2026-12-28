@@ -1,11 +1,14 @@
 #!/usr/bin/env node
+import { serviceCli, serviceUsage } from './service.ts';
+import { present } from '../src/presenter.ts';
+import { workflowCli, workflowUsage } from './workflows.ts';
 import { windowsCli } from '../src/windows.ts';
 import { profilesCli, profilesUsage, selectProfile } from './profiles.ts';
 import { skillCli, skillUsage, skillRegistry } from './skill.ts';
 import { mcp, mcpUsage } from './mcp.ts';
 import { migrateProfile } from '../src/profile.ts';
 import { ownerCli, ownerUsage } from './owner.ts';
-import { draftCli, draftUsage } from './draft.ts';
+import { draftCli, draftUsage, reviewPatch } from './draft.ts';
 import { FileFault } from '../src/file-policy.ts';
 import { DeviceRefusal } from '../src/transport.ts';
 import { display, fileCli, fileUsage, readInput, entry, request } from './request.ts';
@@ -13,6 +16,18 @@ import { execute, commandUsage } from './command.ts';
 import { createInterface } from 'node:readline';
 import { connectAccount } from '../src/peer.ts';
 
+if (process.argv[2] === '--service-home') {
+  const dir = Buffer.from(process.argv[3] ?? '', 'base64url').toString();
+  if (!dir || process.argv.length !== 5 || !['online', 'serve'].includes(process.argv[4]))
+    process.exit(2);
+  process.env.RUNPORTER_HOME = dir;
+  process.argv.splice(2, 2);
+}
+const scheduled = process.platform === 'win32' && process.argv[2] === '--scheduled-worker';
+if (scheduled) {
+  if (!['windows-builder', 'windows-worker'].includes(process.argv[3])) process.exit(2);
+  process.argv.splice(2, 1);
+}
 const named = process.argv[2] === '--profile' ? (process.argv.splice(2, 2)[1] ?? '') : undefined;
 const [, , command, uid, path, ...extra] = process.argv;
 if (
@@ -28,11 +43,18 @@ if (
     'offline',
     'logout',
     'self-revoke',
+    'review-patch',
+    'service',
+    'windows-builder',
     'windows-worker',
+    'draft-status',
+    'draft-restore',
+    'draft-diff',
+    'draft-export',
     'windows-doctor',
   ].includes(command)
 ) {
-  console.error('Windows supports the read-only device role only.');
+  console.error('Windows supports the device and isolated worker roles only.');
   process.exit(2);
 }
 const caller =
@@ -46,6 +68,13 @@ const caller =
     'search',
     'exec',
     'run',
+    'job-start',
+    'job-status',
+    'job-log',
+    'job-cancel',
+    'watch',
+    'fetch',
+    'preview',
     'task-log',
     'download',
     'upload',
@@ -126,15 +155,38 @@ async function approvals() {
     socket.destroy();
   }
 }
-if (command === 'windows-worker' || command === 'windows-doctor') {
+if (command === 'windows-builder' || command === 'windows-worker' || command === 'windows-doctor') {
   try {
     process.exitCode = await windowsCli(process.argv.slice(2));
+    // End of a one-shot worker pipe must trigger the scheduler's restart policy.
+    if (scheduled) process.exitCode = 1;
   } catch (error) {
     console.error(error instanceof FileFault ? error.code : 'windows-helper-unavailable');
     process.exitCode = 1;
   }
 } else if (command === '--help' || command === '-h' || command === 'help' || !command) {
   displayHelp();
+} else if (command === 'review-patch') {
+  try {
+    await reviewPatch(process.argv.slice(3));
+  } catch (error) {
+    console.error(error instanceof FileFault ? error.code : 'review failed');
+    process.exitCode = 1;
+  }
+} else if (command === 'service') {
+  try {
+    await serviceCli(process.argv.slice(3));
+  } catch (error) {
+    console.error(error instanceof FileFault ? error.code : serviceUsage);
+    process.exitCode = 1;
+  }
+} else if (command === 'present-screen') {
+  try {
+    await present(process.argv.slice(3));
+  } catch {
+    console.error('Screen not shared');
+    process.exitCode = 1;
+  }
 } else if (command === 'skill') {
   try {
     if (uid === 'bind-base') {
@@ -152,6 +204,24 @@ if (command === 'windows-worker' || command === 'windows-doctor') {
     console.error(error instanceof FileFault ? error.code : 'skill-config-error');
     console.error(skillUsage);
     process.exitCode = 2;
+  }
+} else if (
+  [
+    'fleet',
+    'job-start',
+    'job-status',
+    'job-log',
+    'job-cancel',
+    'watch',
+    'fetch',
+    'preview',
+  ].includes(command)
+) {
+  try {
+    await workflowCli(process.argv.slice(2));
+  } catch (error) {
+    console.error(error instanceof FileFault ? error.code : workflowUsage);
+    process.exitCode = 1;
   }
 } else if (command === 'profile') {
   try {
@@ -243,7 +313,9 @@ if (command === 'windows-worker' || command === 'windows-doctor') {
 function displayHelp() {
   if (process.platform === 'win32') {
     console.log(
-      'runporter windows-doctor | windows-worker <pipe> <broker-sid> <NTFS-directory>\nrunporter register | online | status | offline | logout | self-revoke',
+      serviceUsage,
+      draftUsage,
+      'runporter windows-doctor | windows-worker <pipe> <broker-sid> <NTFS-directory> | windows-builder <pipe> <broker-sid> <policy.json>\nrunporter register | online | status | offline | logout | self-revoke',
     );
     return;
   }
@@ -255,6 +327,8 @@ function displayHelp() {
       skillUsage,
       fileUsage,
       commandUsage,
+      workflowUsage,
+      serviceUsage,
       usage,
       mcpUsage,
       'runporter migrate < legacy-policy.json',

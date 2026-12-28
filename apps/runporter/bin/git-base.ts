@@ -30,6 +30,38 @@ const manifest = z.strictObject({
   root: z.string().min(1).max(256),
   repository: digest,
   commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+  metadata: z
+    .strictObject({
+      branch: z
+        .string()
+        .min(1)
+        .max(256)
+        .regex(/^[^\p{C}]+$/u)
+        .nullable(),
+      exportedAt: z.iso.datetime(),
+      history: z
+        .array(
+          z.strictObject({
+            commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+            timestamp: z.int().nonnegative(),
+            subject: z
+              .string()
+              .max(256)
+              .regex(/^[^\p{C}]*$/u),
+          }),
+        )
+        .max(32),
+      status: z
+        .array(
+          z.strictObject({
+            path: gitPath,
+            index: z.string().regex(/^[ MADRCUT?]$/),
+            worktree: z.string().regex(/^[ MADRCUT?]$/),
+          }),
+        )
+        .max(2048),
+    })
+    .optional(),
   files: z
     .array(
       z
@@ -56,7 +88,13 @@ export const gitBase = manifest
       Buffer.byteLength(JSON.stringify(x)) < 512 * 1024,
   );
 
-export function exportBase(git: string, paths: string[], policy: FilePolicy, root: string) {
+export function exportBase(
+  git: string,
+  paths: string[],
+  policy: FilePolicy,
+  root: string,
+  includeMetadata = false,
+) {
   requireFile(isAbsolute(git) && paths.length > 0 && paths.length <= 16, 'arguments');
   requireFile(!root.startsWith('/') && root.length <= 256, 'repo-root-required');
   policy.plan({ action: 'stat', path: root });
@@ -117,6 +155,69 @@ export function exportBase(git: string, paths: string[], policy: FilePolicy, roo
     const text = run('cat-file', 'blob', blob[1]);
     return { path, text, sha256: sha256(text) };
   });
+  let metadata;
+  if (includeMetadata) {
+    const branch = run('branch', '--show-current').trim() || null;
+    const history = run(
+      'log',
+      '-32',
+      '--no-show-signature',
+      '--no-decorate',
+      '--format=%H%x00%ct%x00%s',
+      commit,
+      '--',
+      ...paths,
+    )
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => {
+        const [commit, timestamp, subject, ...extra] = line.split('\0');
+        requireFile(!extra.length && subject !== undefined, 'invalid-log');
+        return {
+          commit,
+          timestamp: Number(timestamp),
+          subject: Array.from(subject).slice(0, 128).join(''),
+        };
+      });
+    // Explicit owner snapshot only. No hooks or remote Git command execution.
+    const entries = run(
+      'status',
+      '--porcelain=v1',
+      '-z',
+      '--no-renames',
+      '--untracked-files=all',
+      '--ignore-submodules=all',
+    )
+      .split('\0')
+      .filter(Boolean);
+    const status = [];
+    for (const row of entries) {
+      const path = row.slice(3);
+      if (row[2] !== ' ' || !gitPath.safeParse(path).success) continue;
+      const full = root === '.' ? path : root + '/' + path;
+      try {
+        // Status enumerates previously unknown names. Require the same
+        // directory and child visibility as a walk from the enrolled root.
+        policy.plan({ action: 'list', path: '.' });
+        let prefix = '';
+        for (const component of full.split('/')) {
+          prefix = prefix ? prefix + '/' + component : component;
+          policy.plan({ action: 'list', path: prefix });
+          policy.plan({ action: 'stat', path: prefix });
+          policy.plan({ action: 'read', path: prefix });
+        }
+      } catch {
+        continue;
+      }
+      status.push({ path, index: row[0], worktree: row[1] });
+    }
+    requireFile(
+      commit === run('rev-parse', '--verify', 'HEAD^{commit}').trim() &&
+        branch === (run('branch', '--show-current').trim() || null),
+      'stale-git-base',
+    );
+    metadata = { branch, exportedAt: new Date().toISOString(), history, status };
+  }
   const data = manifest.parse({
     deviceId,
     workspace: name,
@@ -124,6 +225,7 @@ export function exportBase(git: string, paths: string[], policy: FilePolicy, roo
     root,
     repository: repositoryKey(policy.capability, root),
     commit,
+    ...(metadata ? { metadata } : {}),
     files,
   });
   return gitBase.parse({ ...data, checksum: sha256(JSON.stringify(data)) });
@@ -134,10 +236,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const [git, flag, file, rootFlag, root, ...paths] = process.argv.slice(2);
     requireFile(flag === '--policy' && isAbsolute(file) && rootFlag === '--root', 'arguments');
     const policy = compileProfile(permission.parse(JSON.parse(readFileSync(file, 'utf8'))));
-    process.stdout.write(JSON.stringify(exportBase(git, paths, policy, root)) + '\n');
+    const include = paths[0] === '--metadata';
+    if (include) paths.shift();
+    process.stdout.write(JSON.stringify(exportBase(git, paths, policy, root, include)) + '\n');
   } catch {
     console.error(
-      'Export failed. From the approved repository root use git-base.js /absolute/git --policy /absolute/policy.json --root src file... and redirect output to a private file.',
+      'Export failed. From the approved repository root use git-base.js /absolute/git --policy /absolute/policy.json --root src [--metadata] file... and redirect output to a private file.',
     );
     process.exitCode = 1;
   }

@@ -198,6 +198,25 @@ test(
       'test',
     );
     const base = exportBase('/usr/bin/git', ['src/demo.txt'], active, 'work');
+    assert.equal(base.metadata, undefined);
+    const exported = exportBase('/usr/bin/git', ['src/demo.txt'], active, 'work', true);
+    assert(exported.metadata?.branch);
+    assert.equal(exported.metadata.history[0].commit, base.commit);
+    assert(!exported.metadata.status.some((s) => s.path.startsWith('.git/')));
+    writeFileSync('src/extra.txt', 'extra');
+    const names = (paths: string[]) =>
+      exportBase(
+        '/usr/bin/git',
+        ['src/demo.txt'],
+        policy({
+          rules: [{ action: 'list', decision: 'deny', paths }],
+        }),
+        'work',
+        true,
+      ).metadata!.status.map((row) => row.path);
+    assert.deepEqual(names(['work/elsewhere']), ['src/extra.txt']);
+    for (const path of ['work', 'work/src', 'work/src/extra.txt'])
+      assert.deepEqual(names([path]), []);
     assert.throws(() => exportBase('/usr/bin/git', ['.git/config'], active, 'work'));
     assert.throws(
       () => exportBase('/usr/bin/git', ['src/demo.txt'], active, '.'),

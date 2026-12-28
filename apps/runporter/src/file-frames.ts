@@ -55,7 +55,14 @@ const readDecision = z.strictObject({
 });
 const staged = review.extend({ ticket: z.uuid() });
 const cancel = z.strictObject({ ...fields, action: z.literal('command-cancel') });
-const command = z.discriminatedUnion('action', [request, lookup, decision, readDecision, cancel]);
+const command = z.discriminatedUnion('action', [
+  request,
+  lookup,
+  lookup.extend({ action: z.literal('task-progress') }),
+  decision,
+  readDecision,
+  cancel,
+]);
 const reply = z.strictObject({
   ...fields,
   action: z.literal('file-result'),
@@ -137,6 +144,13 @@ export async function receiveFile(
     return response(
       'metadata',
       Buffer.from(JSON.stringify(executor.cancel(requestId, id.generation))),
+    );
+  }
+  if (incoming.action === 'task-progress') {
+    requireFile(!body.length, 'input-mode');
+    return response(
+      'metadata',
+      Buffer.from(JSON.stringify(preview.parse(executor.progress(requestId, id.generation)))),
     );
   }
   if (incoming.action === 'file-status') {
@@ -331,6 +345,12 @@ export async function sendFile(
       const preflight = await send(payload);
       requireFile(preflight.message.format === 'review', 'invalid-review');
       let preview = staged.parse(decode(preflight.body));
+      if (policy.windows)
+        requireFile(
+          preview.executorSid &&
+            Number(preview.executorSid.split('-').at(-1)) === preview.executorUid,
+          'executor-identity',
+        );
       ticket = preview.ticket;
       const patch =
         plan.request.action === 'apply_patch' || plan.request.action === 'patch'
@@ -361,6 +381,7 @@ export async function sendFile(
             target: preview.target,
             version: preview.version,
             executorUid: preview.executorUid,
+            executorSid: preview.executorSid,
             ask: true,
             readGate: true,
             treeCount: 0,
@@ -379,7 +400,13 @@ export async function sendFile(
         read.check();
         if (read.choice !== 'once') {
           authorization = { choice: 'deny', approverUid: read.approverUid };
-          journal.authorize(requestId, authorization, 'explicit-ask', preview.executorUid);
+          journal.authorize(
+            requestId,
+            authorization,
+            'explicit-ask',
+            preview.executorUid,
+            preview.executorSid,
+          );
           throw new FileFault('rejected');
         }
         journal.annotate(requestId, {
@@ -403,7 +430,8 @@ export async function sendFile(
         requireFile(
           authorized.version === preview.version &&
             authorized.ticket !== preview.ticket &&
-            authorized.executorUid === preview.executorUid,
+            authorized.executorUid === preview.executorUid &&
+            authorized.executorSid === preview.executorSid,
           'invalid-review',
         );
         preview = authorized;
@@ -430,6 +458,8 @@ export async function sendFile(
         }
         requireFile(
           details.programVersion &&
+            (!commandPlan.command.programSha256 ||
+              commandPlan.command.programSha256 === details.programVersion) &&
             JSON.stringify(details.command) === JSON.stringify(commandPlan.command) &&
             (!takesInput(plan.request) ||
               (details.stdin?.sha256 === source.sha256 && details.stdin.length === input.length)),
@@ -472,7 +502,13 @@ export async function sendFile(
         authorization = { choice: decision.choice, approverUid: decision.approverUid };
       }
       payload = decisionFrame(authorization);
-      journal.authorize(requestId, authorization, details.reason, details.executorUid);
+      journal.authorize(
+        requestId,
+        authorization,
+        details.reason,
+        details.executorUid,
+        details.executorSid,
+      );
       requireFile(authorization.choice !== 'deny', 'rejected');
     }
     requireFile(!lease.aborted && !caller?.signal.aborted, 'cancelled');
@@ -613,6 +649,34 @@ export async function sendFile(
 
 // A status query carries no operation or input. Only reconcile a known request
 // of this subject under the same policy revision and original generation.
+const partial = z.base64().max(12000);
+const preview = z.strictObject({ stdout: partial, stderr: partial }).nullable();
+export async function taskProgress(
+  id: Binding,
+  journal: FileJournal,
+  requestId: string,
+  exchange: (data: Buffer) => Promise<Buffer>,
+) {
+  const { policy } = journal;
+  requireFile(
+    policy.identity.deviceId === id.deviceId && z.uuid().safeParse(requestId).success,
+    'invalid-id',
+  );
+  const data = frame({
+    ...id,
+    requestId,
+    action: 'task-progress',
+    capability: policy.capability,
+    length: 0,
+    sha256: sha256(''),
+  });
+  const { header, body } = splitFrame(await exchange(data));
+  const message = reply.parse(header);
+  verify(body, message, id, policy.capability);
+  requireFile(message.requestId === requestId && message.format === 'metadata', 'reply-type');
+  return preview.parse(decode(body));
+}
+
 export async function reconcileFile(
   id: Binding,
   journal: FileJournal,

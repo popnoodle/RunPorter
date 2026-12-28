@@ -43,9 +43,20 @@ To connect a device, follow these steps.
 | --- | --- | --- | --- |
 | Linux x86_64 | Service, CLI / MCP, device | File reads and writes, draft patches, builds and tests | [Separate accounts](docs/runporter-headless.md#登记与启动) · [Task isolation](docs/runporter-linux.md) |
 | macOS arm64 | Service, CLI / MCP, device | File reads and writes, draft patches, builds and tests | [Build and fix walkthrough](docs/runporter-build-guide.en.md) · [Task isolation](docs/runporter-macos.md) |
-| Windows x64 | Native read-only device | Search, read and download files from one local NTFS project, plus [approved window sharing](docs/runporter-views.en.md) | [Linux service](docs/runporter-windows.md) · [macOS service](docs/runporter-mac-windows.md) |
+| Windows x64 | Native device, read-only by default | Independent NTFS workspaces, optional drafts, experimental fixed builds and [approved window sharing](docs/runporter-views.en.md) | [Linux service](docs/runporter-windows.md) · [macOS service](docs/runporter-mac-windows.md) |
 
-These are the tested roles and capabilities. Windows devices do not support writes, patches or task execution. Clients on other platforms can use a trusted remote session to access the CLI or MCP process on the service host. The build walkthrough and window sharing guide are available in English. The other setup guides are in Chinese.
+The Windows file worker remains read-only. Isolated builds require another standard account. Native Go compilation was verified. On the test machine MSVC, Node and .NET failed to initialize inside the unattended sandbox. Unity remains unverified. Other clients can use a trusted remote session on the service host.
+
+## Background jobs and devices
+
+The [operations guide](docs/runporter-workflows.en.md) covers installation, upgrades, rollback, startup, multiple workspaces, direct connections and local handoff. This branch uses file capability version 11. Upgrade the device and service together. Keep existing read-only grants to preserve access.
+
+| Goal | Entry point |
+| --- | --- |
+| List devices, versions and capabilities | `runporter fleet`, then select a project with `--profile` |
+| Run a fixed background task | `mcp --task compile --background` exposes `job_start`, `job_status`, `job_log` and `job_cancel`. Editing separately requires `--allow-patch` |
+| Download artifacts and watch changes | Use CLI `fetch` for resumable downloads and `watch` to poll a file version |
+| Inspect a development service | `preview` requires a registered local HTTPS route and a pinned certificate |
 
 ## Use the CLI
 
@@ -127,6 +138,8 @@ $runporter 工作机 Preview images/icon.png
 | Images | `image` reads non-interlaced PNG and JPEG files up to 1 MiB and 8 megapixels. The device decodes the file in a disposable process using WebAssembly without host access. Only the JPEG thumbnail (at most 44,000 bytes) travels through the tunnel for this tool. Each MCP response still fits in 64 KiB. |
 | Device information | `info` shares connection facts by default. Set `policy.views` to `{"info":true}` on both peers and increment the policy revision to report OS, architecture, Node version, memory and available disk figures. |
 | Git | `git_status` and `git_diff` compare selected live files to an owner-reviewed commit baseline. Remote requests cannot inspect the index, invoke hooks or open `.git`. |
+| Git snapshots | Optional `--metadata` exports branch, selected commit history and authorized changes for `git_branch`, `git_history` and `git_changes`. Results describe the time of export. |
+| macOS and Linux desktops | `present-screen` requires separate local capture and sharing consent. See [remote assistance](docs/runporter-workflows.en.md#remote-assistance). |
 | Windows desktop | `windows`, `window_capture` and `screenshot` require [additional sharing permissions](docs/runporter-views.en.md). |
 
 ### Git baseline
@@ -154,7 +167,7 @@ The baseline contains source text. It accepts up to 16 UTF-8 files, 128 KiB each
 
 ## Security
 
-- **Start with synthetic data.** This version is for controlled environments. The service listens only on loopback and needs trusted forwarding across machines. Give callers only the request endpoint. Keep approvals, administration and device credentials separate. See [account isolation](docs/runporter-access.md) and the [permission matrix](docs/runporter-permissions.md).
+- **Start with synthetic data.** This version is for controlled environments. The service defaults to loopback. Use trusted forwarding or explicitly opt in to direct, certificate-pinned WSS. Give callers only the request endpoint. Keep approvals, administration and device credentials separate. See [account isolation](docs/runporter-access.md) and the [permission matrix](docs/runporter-permissions.md).
 - **Limit access to sensitive data.** A host may send file contents and task output to a model provider. MCP caps each response at 64 KiB. Repeated requests can still retrieve an entire authorized file.
 - **Save drafts before disconnecting.** Sessions sharing an endpoint share the in-memory draft. Disconnecting, going offline or reloading permissions discards it. The device owner should review or export changes first. If a device is lost, [revoke its enrollment](docs/runporter-headless.md#调用降权与撤销).
 

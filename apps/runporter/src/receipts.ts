@@ -101,6 +101,8 @@ export function checkReceipt(
   id: string,
 ) {
   const r = plan.request;
+  if (info.kind === 'content' && r.action === 'download' && r.range)
+    valid(info.length > 0 && info.length <= 65536);
   if (info.kind === 'inspection') {
     valid(r.action === 'inspect' && info.result.type === r.view);
     if (info.result.type === 'windows')

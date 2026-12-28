@@ -30,7 +30,7 @@ internal sealed class Tree : IDisposable
     static readonly Regex Reserved = new(
         @"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]) *(?:\.|$)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-    static void Component(string name)
+    internal static void Component(string name)
     {
         Check(name.Length is > 0 and <= 255 && name[^1] != ' ' && name[^1] != '.' &&
             name.IsNormalized() && !Reserved.IsMatch(name) &&
@@ -128,7 +128,7 @@ internal sealed class Tree : IDisposable
     }
 
     // FILE_ID_BOTH_DIR_INFO. Use a fresh directory handle per enumeration.
-    static List<string> List(SafeFileHandle h)
+    static List<string> List(SafeFileHandle h, int maxEntries)
     {
         var names = new List<string>();
         var buffer = new byte[65536];
@@ -154,7 +154,7 @@ internal sealed class Tree : IDisposable
                 catch (DecoderFallbackException) { name = null; }
                 if (name != "." && name != "..")
                 {
-                    Check(++visited <= 1024, "limit");
+                    Check(++visited <= maxEntries, "limit");
                     if (name != null && (flags & (0x400 | 0x1000 | 0x40000 | 0x400000)) == 0)
                     {
                         try { Component(name); names.Add(name); }
@@ -198,17 +198,23 @@ internal sealed class Tree : IDisposable
                 }
             }
             var before = Snapshot(h);
+            if (reference.TryGetProperty("version", out var expected))
+                Check(expected.GetString() == before.Version, "conflict");
             if (op == "inspect")
                 return new { kind = before.Directory ? "directory" : "file", size = before.Size,
                     version = before.Version, links = 1, changed = before.Changed.ToString(), executable = false };
             Check(reference.GetProperty("version").GetString() == before.Version, "conflict");
             Check(before.Directory == (op == "list"), "type");
             object result;
-            if (op == "list") result = List(h);
+            if (op == "list") {
+                int bound=request.TryGetProperty("maxEntries",out var requested) ? requested.GetInt32() : 1024;
+                Check(bound is >0 and <=8192,"limit");
+                result = List(h, Math.Max(bound,1024));
+            }
             else
             {
                 long offset = op == "chunk" ? request.GetProperty("offset").GetInt64() : 0;
-                Check(offset >= 0 && offset <= before.Size && (offset <= 32 * 1024 * 1024 || offset >= before.Size - 262144), "limit");
+                Check(offset >= 0 && offset <= before.Size && (offset <= 8192L * 1024 * 1024 || offset >= before.Size - 262144), "limit");
                 Check(op == "chunk" || before.Size <= 1024 * 1024, "limit");
                 int size = (int)Math.Min(before.Size - offset, op == "chunk" ? 65536 : 1024 * 1024);
                 var data = new byte[size];

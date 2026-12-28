@@ -87,11 +87,12 @@ internal static class Owner
         catch { tree.Dispose(); throw; }
     }
 
+    static bool History(string? name) => name is not null && System.Text.RegularExpressions.Regex.IsMatch(name, @"\Ahistory(?:-[a-f0-9]{64})?\z");
     static void Contents(Tree tree, string path, SecurityIdentifier sid, bool history)
     {
         foreach (var name in Directory.EnumerateFileSystemEntries(path).Select(Path.GetFileName))
         {
-            if (!history && name == "history") continue;
+            if (!history && History(name)) continue;
             try
             {
                 using var file = tree.StateFile(name!, StateAccess.Inspect);
@@ -116,18 +117,50 @@ internal static class Owner
     public static void Guard(string home, SecurityIdentifier sid)
     {
         using var tree = Open(home, sid, true);
-        string path = Path.Combine(home, "history");
-        Directory.CreateDirectory(path);
-        using var history = new Tree(path, false);
-        Private(history.Handles[^1], sid, true);
+        var histories = new HashSet<string> { "history" };
+        foreach(var file in Directory.EnumerateFileSystemEntries(home))
+            if (History(Path.GetFileName(file))) histories.Add(Path.GetFileName(file));
+        // Only derive directory names from a pinned private config, never a path from JSON.
+        if (File.Exists(Path.Combine(home, "device.json")))
+        {
+            using var config = tree.StateFile("device.json", StateAccess.Read);
+            Private(config, sid, false);
+            long length = RandomAccess.GetLength(config);
+            Check(length is > 0 and <= 1048576, "private-config");
+            var bytes = new byte[length];
+            Check(RandomAccess.Read(config, bytes, 0) == length, "private-config");
+            using var doc = JsonDocument.Parse(bytes);
+            if (doc.RootElement.TryGetProperty("workspaces", out var slots))
+            {
+                Check(slots.GetArrayLength() <= 15, "private-config");
+                foreach (var slot in slots.EnumerateArray())
+                {
+                    var workspace = slot.GetProperty("policy").GetProperty("grant").GetProperty("workspace").GetString()!;
+                    histories.Add("history-" + Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(workspace))).ToLowerInvariant());
+                }
+            }
+        }
+        Check(histories.Count <= 32,"private-config");
         Contents(tree, home, sid, false);
-        Contents(history, path, sid, true);
-        // Hold non-delete-sharing handles until the owner has closed SQLite.
         using var runtime = Database(tree, home, "runtime.sqlite", sid);
         using var control = Database(tree, home, "control.sqlite", sid);
-        using var files = Database(history, path, "files.sqlite", sid);
-        Console.WriteLine(JsonSerializer.Serialize(new { sid = sid.Value, location = tree.Location }));
-        Console.OpenStandardInput().ReadByte();
+        var pins = new Stack<IDisposable>();
+        try
+        {
+            foreach (var name in histories)
+            {
+                string path = Path.Combine(home, name);
+                Directory.CreateDirectory(path);
+                var history = new Tree(path, false);
+                pins.Push(history);
+                Private(history.Handles[^1], sid, true);
+                Contents(history, path, sid, true);
+                pins.Push(Database(history, path, "files.sqlite", sid));
+            }
+            Console.WriteLine(JsonSerializer.Serialize(new { sid = sid.Value, location = tree.Location, histories }));
+            Console.OpenStandardInput().ReadByte();
+        }
+        finally { foreach (var pin in pins) pin.Dispose(); }
     }
 
     public static void Read(string home, string name, string expected, SecurityIdentifier sid)

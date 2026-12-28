@@ -120,7 +120,12 @@ export function fileJournal(directory: string, policy: FilePolicy) {
       generation: number,
       plan: FilePlan | CommandPlan,
       bytes: number,
-      options: { pending?: boolean; callerUid?: number; executorUid?: number } = {},
+      options: {
+        pending?: boolean;
+        callerUid?: number;
+        executorUid?: number;
+        executorSid?: string;
+      } = {},
     ) {
       requireFile(z.uuid().safeParse(id).success, 'invalid-id');
       let changed;
@@ -150,6 +155,7 @@ export function fileJournal(directory: string, policy: FilePolicy) {
             JSON.stringify({
               callerUid: options.callerUid,
               executorUid: options.executorUid,
+              executorSid: options.executorSid,
               additional:
                 plan.request.action === 'read'
                   ? plan.request.additional?.map(
@@ -193,7 +199,13 @@ export function fileJournal(directory: string, policy: FilePolicy) {
         throw new FileFault('audit-unavailable');
       }
     },
-    authorize(id: string, decision: Authorization, reason: string, executorUid?: number) {
+    authorize(
+      id: string,
+      decision: Authorization,
+      reason: string,
+      executorUid?: number,
+      executorSid?: string,
+    ) {
       try {
         const changed = db
           .prepare(
@@ -206,6 +218,7 @@ export function fileJournal(directory: string, policy: FilePolicy) {
               approverUid: decision.approverUid,
               reason,
               executorUid,
+              executorSid,
             }),
             id,
           ).changes;

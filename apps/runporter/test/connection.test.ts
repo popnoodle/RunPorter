@@ -42,6 +42,41 @@ async function service(t: TestContext) {
   return { port, ports, upgrades: () => upgrades, config: { url, fingerprint } };
 }
 
+test('non-loopback WSS cannot omit opt-in or pin, mandatory proxy remains pin-bound', () => {
+  for (const host of ['example.invalid', '192.0.2.1', '[2001:db8::1]', 'localhost']) {
+    const url = 'wss://' + host + '/ws';
+    const fingerprint = 'a'.repeat(64);
+    const config = { url, network: { mode: 'direct' as const } };
+    assert.throws(() => serviceDialer(config), /public-pin-required/);
+    assert.throws(() => serviceDialer({ ...config, fingerprint }), /public-pin-required/);
+    assert.throws(() => serviceDialer({ url, network: { mode: 'proxy' } }), /public-pin-required/);
+    assert.throws(
+      () => serviceDialer({ ...config, public: true, fingerprint: ':' + fingerprint }),
+      /Invalid SHA-256 pin/,
+    );
+    serviceDialer({ ...config, fingerprint, public: true });
+    serviceDialer({ url, network: { mode: 'proxy' }, fingerprint });
+  }
+  for (const host of ['127.0.0.1', '[::1]'])
+    serviceDialer({ url: 'wss://' + host + '/ws', network: { mode: 'direct' } });
+});
+
+test('opt-in public dialing never falls back to proxy or unpinned HTTPS', async (t) => {
+  const { config, upgrades } = await service(t);
+  const direct = { ...config, public: true as const, network: { mode: 'direct' as const } };
+  for (const invalid of [
+    { fingerprint: undefined },
+    { url: config.url + '/other' },
+    { network: { mode: 'proxy' as const } },
+  ])
+    assert.throws(() => serviceDialer({ ...direct, ...invalid }), /public-pin-required/);
+  await assert.rejects(serviceDialer({ ...direct, fingerprint: '0'.repeat(64) })());
+  assert.equal(upgrades(), 0);
+  const socket = await serviceDialer(direct)();
+  assert.equal(upgrades(), 1);
+  socket.terminate();
+});
+
 test('only explicit routes and WSS are accepted, verification precedes the upgrade', async (t) => {
   const { config, ports, upgrades } = await service(t);
   const direct = { ...config, network: { mode: 'direct' } as const };

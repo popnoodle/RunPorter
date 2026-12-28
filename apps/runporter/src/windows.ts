@@ -1,17 +1,25 @@
 import { execFileSync, spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { Duplex } from 'node:stream';
 import { once } from 'node:events';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
-import { FileFault, requireFile } from './file-policy.ts';
+import { builderGrant, FileFault, requireFile } from './file-policy.ts';
 import { attachStore, location } from './posix-store.ts';
 import { validUid } from './peer.ts';
 
 const sid = z.string().regex(/^S-1-5-21-(?:[0-9]+-){3}[1-9][0-9]*$/);
 const pipe = z.string().regex(/^runporter-[a-z0-9-]{1,64}$/);
-export const windowsAccount = z.strictObject({ mode: z.literal('windows-readonly'), sid, pipe });
+const builder = z.strictObject({ sid, pipe: pipe.refine((s) => s.startsWith('runporter-build-')) });
+export const windowsAccount = z.strictObject({
+  mode: z.literal('windows-readonly'),
+  sid,
+  pipe,
+  builder: builder.optional(),
+});
 export type WindowsAccount = z.infer<typeof windowsAccount>;
 
 // Never resolve dotnet from the project, inherited PATH, or the working directory.
@@ -54,7 +62,11 @@ export function native(command: string, args: string[] = [], input?: Buffer) {
   }
 }
 
-const homeReport = z.strictObject({ sid, location });
+const homeReport = z.strictObject({
+  sid,
+  location,
+  histories: z.array(z.string().regex(/^history(?:-[a-f0-9]{64})?$/)).max(32),
+});
 const homes = new Map<string, z.infer<typeof homeReport>>();
 // The native guard owns non-delete-sharing handles to the validated chain,
 // history and databases. EOF releases them even if Node exits unexpectedly.
@@ -106,19 +118,92 @@ export function windowsPrivate(path: string) {
 }
 
 export function workerRid(account: WindowsAccount) {
-  // Compatibility label for v8 audit/approval packets only. Authentication
+  // Compatibility label for numeric audit fields only. Authentication
   // always compares full SIDs on the actual local pipe, never this RID.
   const rid = Number(account.sid.split('-').at(-1));
   requireFile(validUid(rid), 'execution-account-required');
   return rid;
 }
+export async function launchWindowsBuild(
+  approved: z.infer<typeof builder>,
+  raw: object,
+  signal: AbortSignal,
+  progress?: (streams: unknown) => void,
+) {
+  const { executable, options } = host();
+  builder.parse(approved);
+  const { probe, input, sha256, files, version, grant, manifest, ...spec } = raw as Record<
+    string,
+    unknown
+  >;
+  requireFile(
+    input === '' &&
+      grant &&
+      typeof grant === 'object' &&
+      'spec' in grant &&
+      JSON.stringify(grant.spec) === JSON.stringify(spec) &&
+      spec.programSha256 &&
+      typeof spec.programSha256 === 'string' &&
+      !signal.aborted,
+    'invalid-task',
+  );
+  const child = spawn(executable, [helper, 'build-bridge', approved.pipe, approved.sid], {
+    ...options,
+    stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  let watchdog: NodeJS.Timeout | undefined;
+  const cancel = () => {
+    child.stdin.end('cancel\n');
+    watchdog = setTimeout(() => child.kill(), 15000);
+  };
+  signal.addEventListener('abort', cancel, { once: true });
+  const timer = setTimeout(
+    () => child.kill(),
+    probe ? 20000 : Number(spec.timeoutSeconds) * 1000 + 30000,
+  );
+  child.stdin.on('error', () => child.kill());
+  const closed = once(child, 'close').catch(() => {});
+  const lines = createInterface({ input: child.stdout });
+  try {
+    child.stdin.write(
+      JSON.stringify(grant) +
+        '\n' +
+        JSON.stringify({ manifest, probe, version, files: probe ? [] : files }) +
+        '\n',
+    );
+    for await (const line of lines) {
+      const value = JSON.parse(line);
+      if (value?.cancelled === true)
+        throw new FileFault(signal.aborted ? 'cancelled' : 'executor-unavailable');
+      if ('progress' in Object(value)) {
+        if (!signal.aborted) progress?.(value.progress);
+        continue;
+      }
+      return { result: value, version: spec.programSha256, token: '' };
+    }
+    throw new FileFault('executor-unavailable');
+  } finally {
+    clearTimeout(timer);
+    clearTimeout(watchdog);
+    signal.removeEventListener('abort', cancel);
+    lines.close();
+    child.stdin.destroy();
+    child.kill();
+    await closed;
+  }
+}
+
 export function openWindows(
   roots: readonly string[],
   account: WindowsAccount,
   home: string,
   disconnected?: () => void,
 ) {
-  requireFile(windowsPrivate(home).sid !== account.sid, 'separate-sid-required');
+  const self = windowsPrivate(home).sid;
+  requireFile(
+    self !== account.sid && self !== account.builder?.sid && account.sid !== account.builder?.sid,
+    'separate-sid-required',
+  );
   const { executable, options } = host();
   const rid = workerRid(account);
   const child = spawn(executable, [helper, 'bridge', account.pipe, account.sid], {
@@ -126,7 +211,7 @@ export function openWindows(
     stdio: ['pipe', 'pipe', 'ignore'],
   });
   child.on('error', () => child.stdin.destroy());
-  const store = attachStore(
+  let store = attachStore(
     roots,
     rid,
     child.stdin,
@@ -137,6 +222,20 @@ export function openWindows(
     },
     once(child, 'close').catch(() => {}),
   );
+  store = store.then((opened) => {
+    opened.executorSid = account.sid;
+    return opened;
+  });
+  if (account.builder) {
+    const approved = account.builder;
+    store = store.then((store) => {
+      store.builderUid = workerRid({ ...approved, mode: 'windows-readonly' });
+      store.builderSid = approved.sid;
+      store.launch = (_ref, raw, signal, progress) =>
+        launchWindowsBuild(approved, raw, signal, progress);
+      return store;
+    });
+  }
   if (!disconnected) return store;
   return store.then((opened) => {
     // The worker's pipe is one-shot. A dead worker must not leave a
@@ -164,6 +263,21 @@ export function openWindows(
   });
 }
 
+export function draftPipe(binding: string, serve: boolean) {
+  requireFile(/^[0-9a-f]{64}$/.test(binding), 'binding');
+  const { executable, options } = host();
+  const child = spawn(
+    executable,
+    [helper, serve ? 'draft-server' : 'draft-client', 'runporter-draft-' + binding.slice(0, 48)],
+    { ...options, stdio: ['pipe', 'pipe', 'ignore'] },
+  );
+  const stream = Duplex.from({ readable: child.stdout, writable: child.stdin });
+  const kill = () => child.kill();
+  child.on('error', () => stream.destroy());
+  stream.on('error', kill);
+  const closed = once(child, 'close').catch(() => {});
+  return { stream, closed, kill };
+}
 export async function windowsCli(args: string[]) {
   if (args.length === 1 && args[0] === 'windows-doctor') {
     const report = JSON.parse(native('doctor').toString());
@@ -180,13 +294,34 @@ export async function windowsCli(args: string[]) {
     console.log(JSON.stringify({ node: process.versions.node, ...report, dpapi }));
     return report.standard === true ? 0 : 1;
   }
-  requireFile(args[0] === 'windows-worker' && args.length === 4, 'arguments');
+  const build = args[0] === 'windows-builder';
+  requireFile((build || args[0] === 'windows-worker') && args.length === 4, 'arguments');
+  let specs: string | undefined;
+  if (build) {
+    const { permission, compileProfile } = await import('./profile.ts');
+    const data = readFileSync(args[3]);
+    requireFile(data.length <= 1048576, 'limit');
+    const p = compileProfile(permission.parse(JSON.parse(data.toString())));
+    requireFile(p.windows && p.taskNames.length > 0 && p.taskNames.length <= 64, 'invalid-task');
+    specs = JSON.stringify(p.taskNames.map((task) => builderGrant(p, task)));
+    requireFile(Buffer.byteLength(specs) < 1048576, 'limit');
+  }
   const { executable, options } = host();
   const child = spawn(
     executable,
-    [helper, 'worker', pipe.parse(args[1]), sid.parse(args[2]), args[3]],
-    { ...options, stdio: 'inherit' },
+    [
+      helper,
+      build ? 'builder' : 'worker',
+      pipe.parse(args[1]),
+      sid.parse(args[2]),
+      ...(build ? [] : [args[3]]),
+    ],
+    { ...options, stdio: build ? ['pipe', 'inherit', 'inherit'] : 'inherit' },
   );
+  if (specs) {
+    child.stdin!.on('error', () => child.kill());
+    child.stdin!.end(specs + '\n');
+  }
   const stop = () => child.kill();
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);

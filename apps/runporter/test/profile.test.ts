@@ -106,6 +106,26 @@ test(
       );
       next.accept('device', { ...cfg, policy: { ...cfg.policy, revision: 2 } });
       assert.throws(() => next.accept('device', cfg), /stale-revision/);
+      const pinned = {
+        ...cfg,
+        policy: { ...cfg.policy, revision: 3 },
+        service: {
+          url: 'wss://build.example.invalid/ws',
+          fingerprint: 'a'.repeat(64),
+          network: { mode: 'proxy' as const },
+        },
+      };
+      next.accept('device', pinned);
+      for (const change of [
+        { fingerprint: 'b'.repeat(64) },
+        { url: 'wss://other.invalid/ws' },
+        { network: { mode: 'direct' as const }, public: true as const },
+      ]) {
+        assert.throws(
+          () => next.accept('device', { ...pinned, service: { ...pinned.service, ...change } }),
+          /stale-revision/,
+        );
+      }
     } finally {
       next.close();
     }

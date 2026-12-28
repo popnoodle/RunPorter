@@ -1,3 +1,5 @@
+import { truncateBgLogTail } from '../../../packages/protocol/src/views.ts';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { chmodSync } from 'node:fs';
 import { createServer, type Server, type Socket } from 'node:net';
@@ -54,6 +56,8 @@ export function checkLocalRoles(entries: LocalAccess[], live = false) {
   if (live) for (const directory of directories) checkDirectory(directory, own!);
 }
 type Backend = {
+  background?: (task: string) => void;
+  progress?: (id: string) => Promise<{ stdout: string; stderr: string } | null>;
   binding: () => unknown;
   file: (
     operation: Operation,
@@ -81,7 +85,21 @@ export function checkDispatch(expected: z.infer<typeof dispatchBinding>, current
     'stale-selection',
   );
 }
+const taskName = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/);
+export const jobRequest = z.discriminatedUnion('type', [
+  z.strictObject({
+    type: z.literal('job-start'),
+    task: taskName,
+    draftRevision: z.uuid().optional(),
+  }),
+  z.strictObject({
+    type: z.enum(['job-status', 'job-log', 'job-cancel']),
+    task: taskName,
+    jobId: z.uuid(),
+  }),
+]);
 const request = z.discriminatedUnion('type', [
+  ...jobRequest.options,
   z.strictObject({ type: z.literal('binding') }),
   z.strictObject({
     type: z.literal('command'),
@@ -118,6 +136,150 @@ function parse<T>(schema: z.ZodType<T>, message: unknown) {
 
 // One trusted UID -> one grant. All connections by this UID have the same base
 // grant. Only the optional, short-lived remembered decisions are per socket.
+// Per request socket directory, i.e. one caller UID and one workspace. Jobs
+// never survive a new tunnel generation or transfer a remembered approval.
+export function backgroundJobs(
+  backend: Backend,
+  desk: ReturnType<typeof approvalDesk>,
+  uid: number,
+) {
+  type Log = { stdout: string; stderr: string };
+  type Job = {
+    jobId: string;
+    task: string;
+    binding: z.infer<typeof dispatchBinding>;
+    requestId?: string;
+    phase: string;
+    stop: AbortController;
+    started: number;
+    ended?: number;
+    log?: Log;
+    exitCode?: number;
+    logId?: string;
+    failure?: string;
+  };
+  const jobs = new Map<string, Job>(),
+    active = new Set<Promise<void>>();
+  function prune() {
+    for (const [id, j] of jobs) {
+      if (j.ended && Date.now() - j.ended > 600000) {
+        jobs.delete(id);
+        continue;
+      }
+      try {
+        checkDispatch(j.binding, backend.binding());
+      } catch {
+        j.stop.abort();
+        jobs.delete(id);
+      }
+    }
+  }
+  const timer = setInterval(prune, 5000);
+  timer.unref();
+  async function handle(item: z.infer<typeof jobRequest>) {
+    prune();
+    const { task } = item;
+    let j: Job;
+    if (item.type === 'job-start') {
+      requireFile(backend.background, 'commands-disabled');
+      backend.background(task);
+      const { deviceId, workspace, revision, generation, policyDigest, phase } = dispatchBinding
+        .extend({ phase: z.literal('verified') })
+        .loose()
+        .parse(backend.binding());
+      requireFile(phase === 'verified' && active.size < 2, 'busy');
+      if (jobs.size >= 16) {
+        const oldest = [...jobs.values()].find((row) => row.ended);
+        requireFile(oldest, 'busy');
+        jobs.delete(oldest.jobId);
+      }
+      j = {
+        jobId: randomUUID(),
+        task,
+        binding: { deviceId, workspace, revision, generation, policyDigest },
+        phase: 'preparing',
+        stop: new AbortController(),
+        started: Date.now(),
+      };
+      jobs.set(j.jobId, j);
+      const caller = desk.caller(uid, j.stop.signal, (id, running) => {
+        j.requestId = id;
+        j.phase = running ? 'running' : 'approval';
+      });
+      const operation = { action: 'run' as const, task, draftRevision: item.draftRevision };
+      const work = (async () => {
+        try {
+          const { info, requestId } = await backend.file(operation, undefined, caller);
+          checkDispatch(j.binding, backend.binding());
+          requireFile(info.kind === 'executed', 'reply-type');
+          j.requestId = requestId;
+          j.exitCode = info.exitCode;
+          j.logId = info.logId;
+          j.phase = info.exitCode ? 'failed' : 'completed';
+          const retain = (raw: string) =>
+            Buffer.from(raw, 'base64').subarray(-4096).toString('base64');
+          j.log = { stdout: retain(info.stdout), stderr: retain(info.stderr) };
+        } catch (error) {
+          j.failure = error instanceof FileFault ? error.code : 'operation-failed';
+          // A stop request alone says nothing about the remote process tree.
+          j.phase =
+            j.failure === 'cancelled'
+              ? 'cancelled'
+              : j.stop.signal.aborted ||
+                  j.failure === 'unknown' ||
+                  j.failure === 'executor-unavailable'
+                ? 'unknown'
+                : 'failed';
+        } finally {
+          j.ended = Date.now();
+        }
+      })();
+      active.add(work);
+      void work.finally(() => active.delete(work));
+    } else {
+      const found = jobs.get(item.jobId);
+      requireFile(found?.task === task, 'no-job');
+      j = found;
+      if (item.type === 'job-cancel' && !j.ended) {
+        j.phase = 'cancelling';
+        j.stop.abort();
+      }
+    }
+    let log;
+    if (item.type === 'job-log') {
+      const value =
+        j.log ??
+        (j.phase === 'running' && j.requestId ? await backend.progress?.(j.requestId) : null);
+      if (value) {
+        const tail = (s: string) =>
+          truncateBgLogTail(Buffer.from(s, 'base64').subarray(-4096).toString(), 16000).text;
+        log = { stdout: tail(value.stdout), stderr: tail(value.stderr) };
+      }
+    }
+    checkDispatch(j.binding, backend.binding());
+    return {
+      jobId: j.jobId,
+      task,
+      requestId: j.requestId,
+      phase: j.phase,
+      started: j.started,
+      ended: j.ended,
+      exitCode: j.exitCode,
+      logId: j.logId,
+      failure: j.failure,
+      log,
+    };
+  }
+  return {
+    handle,
+    async close() {
+      clearInterval(timer);
+      for (const j of jobs.values()) j.stop.abort();
+      await Promise.allSettled(active);
+      jobs.clear();
+    },
+  };
+}
 export async function listenLocal(options: LocalAccess, backend: Backend) {
   const entry = access.parse(options);
   checkLocalRoles([entry], true);
@@ -128,6 +290,7 @@ export async function listenLocal(options: LocalAccess, backend: Backend) {
   ]);
   if (approverUid !== undefined) roles.set('approvals', approverUid);
   const desk = approvalDesk();
+  const jobs = backgroundJobs(backend, desk, callerUid);
   const listeners: Server[] = [];
   const clients = new Set<Socket>();
   const work = new Set<Promise<void>>();
@@ -168,6 +331,7 @@ export async function listenLocal(options: LocalAccess, backend: Backend) {
         const item = parse(request, message);
         if (item.type === 'binding') return backend.binding();
         if (item.type === 'status') return (await backend.status(item.requestId)) ?? null;
+        if (item.type !== 'file' && item.type !== 'command') return jobs.handle(item);
         let input: Buffer | undefined;
         if (item.data !== undefined) {
           input = Buffer.from(item.data, 'base64');
@@ -253,6 +417,7 @@ export async function listenLocal(options: LocalAccess, backend: Backend) {
     await Promise.all(
       listeners.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))),
     );
+    await jobs.close();
     await Promise.allSettled(work);
   }
   try {

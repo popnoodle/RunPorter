@@ -11,6 +11,7 @@ import {
   maxFrame,
   receiveFile,
   reconcileFile,
+  taskProgress,
   sendFile,
   splitFrame,
   type Binding,
@@ -88,7 +89,7 @@ function serveChannel(
     lifetime.abort();
     channel.close();
   };
-  const timer = setTimeout(reject, files ? 165000 : timeoutMs);
+  let timer = setTimeout(reject, files ? 165000 : timeoutMs);
   channel.on('error', reject);
   channel.once('close', () => {
     lifetime.abort();
@@ -116,6 +117,10 @@ function serveChannel(
           z.object({ capability: z.string() }).parse(packet.header).capability,
         );
         if (!selected) return reject();
+        if (z.object({ action: z.literal('file-decision') }).safeParse(packet.header).success) {
+          clearTimeout(timer);
+          timer = setTimeout(reject, 3765000);
+        }
         response = await receiveFile(id, selected, packet.header, packet.body, active, signal);
       }
       active.throwIfAborted();
@@ -272,6 +277,11 @@ export async function connectSsh(
       const response = await exchange(request, request.length, timeoutMs);
       if (!request.equals(response)) throw new Error('SSH probe mismatch');
     },
+    progress(journal: FileJournal, requestId: string) {
+      return taskProgress(id, journal, requestId, (payload) =>
+        exchange(payload, maxFrame, timeoutMs),
+      );
+    },
     reconcile(journal: FileJournal, requestId: string) {
       return reconcileFile(id, journal, requestId, (payload) =>
         exchange(payload, maxFrame, timeoutMs),
@@ -283,7 +293,7 @@ export async function connectSsh(
         journal,
         operation,
         bytes,
-        (payload, extended) => exchange(payload, maxFrame, extended ? 165000 : 40000),
+        (payload, extended) => exchange(payload, maxFrame, extended ? 3765000 : 40000),
         caller,
         signal,
       );

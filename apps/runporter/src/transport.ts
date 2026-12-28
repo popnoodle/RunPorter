@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
 import http2 from 'node:http2';
@@ -16,6 +17,7 @@ import { overlaps } from './posix-store.ts';
 import type { Caller } from './approvals.ts';
 import {
   requireFile,
+  fileCapabilityVersion,
   slotBinding,
   type Operation,
   type FileRequest,
@@ -26,14 +28,26 @@ import type { FileExecutor } from './files.ts';
 const protocol = 'runporter/1';
 const authority = 'ssh.invalid:22';
 const secret = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+const release = z
+  .string()
+  .regex(/^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-z0-9.-]+)?$/i)
+  .max(48);
+const runtimeVersion = release.parse(
+  JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version,
+);
+const machine = z.enum(['win32', 'darwin', 'linux']);
 const hello = z.strictObject({
   type: z.literal('online'),
+  version: release.optional(),
+  platform: machine.optional(),
   protocol: z.literal(protocol),
   deviceId: z.uuid(),
   token: secret,
   files: capability.optional(),
 });
-const withdraw = hello.omit({ files: true }).extend({ type: z.literal('self-revoke') });
+const withdraw = hello
+  .omit({ files: true, version: true, platform: true })
+  .extend({ type: z.literal('self-revoke') });
 const withdrawn = z.strictObject({ type: z.literal('revoked'), deviceId: z.uuid() });
 export class DeviceRefusal extends Error {}
 const offer = z.strictObject({
@@ -65,6 +79,8 @@ function bindCarrier(socket: WebSocket, end: () => void) {
 }
 
 type Link = {
+  version?: string;
+  platform?: z.infer<typeof machine>;
   lease: Lease;
   phase: 'control' | 'carrier' | 'verified';
   login: ReturnType<typeof ephemeralKey>;
@@ -112,6 +128,7 @@ export async function listenTransport(
   access?: LocalAccess,
   port = 0,
   additional: { files: FileJournal; access?: LocalAccess }[] = [],
+  listenAddress?: string,
 ) {
   const slots = files
     ? [{ files, access }, ...additional].map((slot) => ({
@@ -205,7 +222,14 @@ export async function listenTransport(
         { once: true },
       );
       const login = ephemeralKey(signal);
-      current = { lease, control: socket, login, phase: 'control' };
+      current = {
+        lease,
+        control: socket,
+        login,
+        phase: 'control',
+        version: request.data.version,
+        platform: request.data.platform,
+      };
       links.set(deviceId, current);
       send(socket, {
         type: 'offer',
@@ -216,7 +240,7 @@ export async function listenTransport(
       });
     };
   }
-  const gateway = await listenGateway({ session, tls, port });
+  const gateway = await listenGateway({ session, tls, port, host: listenAddress });
   const locals: Awaited<ReturnType<typeof listenLocal>>[] = [];
   async function fileStatus(deviceId: string, requestId: string, journal = files) {
     if (!journal || journal.policy.identity.deviceId !== deviceId)
@@ -289,15 +313,39 @@ export async function listenTransport(
     try {
       locals.push(
         await listenLocal(access, {
+          background: (task) => {
+            const plan = files.policy.commandPlan({ action: 'run', task }, true);
+            requireFile(
+              !!plan.command.outputs && !plan.command.outputs.length && plan.command.isolated,
+              'invalid-task',
+            );
+          },
+          progress: (id) => links.get(deviceId)?.ssh?.progress(files, id) ?? Promise.resolve(null),
           binding: () => ({
             deviceId,
             workspace: files.policy.identity.workspace,
             policyDigest: files.policy.capability,
+            runtime: {
+              protocol: fileCapabilityVersion,
+              serverVersion: runtimeVersion,
+              deviceVersion: links.get(deviceId)?.version,
+              platform: files.policy.views?.info
+                ? links.get(deviceId)?.platform
+                : files.policy.windows
+                  ? 'win32'
+                  : files.policy.taskNames.length
+                    ? files.policy.commandPlatform
+                    : undefined,
+              services: files.policy.views?.services?.map((s) => s.name),
+              isolatedPatches: files.policy.isolatedPatches,
+              tasks: files.policy.taskNames,
+              sandbox: files.policy.sandbox,
+            },
             views: {
               typedList: true,
               tail: true,
               info: !!files.policy.views?.info,
-              desktop: !!files.policy.views?.desktop,
+              desktop: !!(files.policy.views?.desktop || files.policy.views?.presenter),
             },
             alias: registry.lookup(deviceId)?.alias,
             phase: links.get(deviceId)?.phase ?? 'offline',
@@ -412,6 +460,10 @@ export async function connectDevice(
     send(control, {
       type: 'online',
       protocol,
+      ...(files ? { version: runtimeVersion } : {}),
+      ...(slots.some((s) => s.policy.views?.info)
+        ? { platform: machine.parse(process.platform) }
+        : {}),
       deviceId: enrollment.deviceId,
       token: enrollment.token,
       files: binding,

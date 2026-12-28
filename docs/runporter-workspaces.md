@@ -146,7 +146,7 @@ runporter draft-restore app src/main.c --draft-revision "$REV"
 }
 ```
 
-输入和排除项都是相对工作区的精确路径或整个目录，排除优先。快照包含必要的上级目录、工作目录和已登记的输出路径，原有文件读取规则仍然生效。选择输入可以跳过大型依赖目录和未授权的缓存。未配置时保持默认 256 项、4 MiB 合计、单文件 1 MiB。配置后最多 8192 项、32 MiB 合计，大文件也按块读取。同一设备进程中所有预检、待审批和执行中的快照按各自上限合计预留最多 64 MiB，序列化和执行器另占内存。快照在设备上生成，隧道只传任务参数和结果。改变任何配置都要两端同步递增 `policy.revision`。产物回写仍逐项校验并单独授权。
+输入和排除项都是相对工作区的精确路径或整个目录，排除优先。快照包含必要的上级目录、工作目录和已登记的输出路径，原有文件读取规则仍然生效。选择输入可以跳过大型依赖目录和未授权的缓存。未配置时保持默认 256 项、4 MiB 合计、单文件 1 MiB。配置后最多 8192 项、64 MiB 合计，大文件也按块读取。同一设备进程中所有预检、待审批和执行中的快照按各自上限合计预留最多 64 MiB，序列化和执行器另占内存。快照在设备上生成，隧道只传任务参数和结果。改变任何配置都要两端同步递增 `policy.revision`。产物回写仍逐项校验并单独授权。
 
 ```sh
 runporter run mac app build --tail 80
@@ -154,6 +154,8 @@ runporter task-log mac app build "$LOG_ID" --filter 'error:' --tail 20
 ```
 
 CLI 在标准错误输出 `logId` 和截断状态。MCP 用 `runporter --profile app mcp --task build` 启动后才提供 `runporter_run` 和 `runporter_task_log`，后者传入同一 `task` 和 `logId`。两个入口都先按字面量筛选每个输出流，再保留末尾 1–1000 行。日志查询仍按原任务规则授权，可触发审批，只回看已结束任务，不能重新执行或回写产物。
+
+Windows 后台构建的日志限制和配置见[跨设备开发与运维](runporter-workflows.md)。以下描述 POSIX 执行器。
 
 每个登记任务的 stdout 和 stderr 在设备内存各保留最近 256 KiB。任一流累计超过 32 MiB 时立即终止进程树，返回 `failure: "output-limit"`、退出码 125、`truncated: true` 和可回看的 `logId`，丢弃全部产物。普通 `exec` 仍在任一输出流超过 64 KiB 时终止。成功读取日志时，MCP 返回原任务退出码，CLI 将其写在标准错误中，查询本身按成功处理。任务和日志记录分开审计。固定任务返回 `manifest`，开启隔离补丁时还返回 `draftRevision`。历史日志保留原构建对应的两个值，查询时仅提供原任务及日志 ID 和所需的视图参数。归档过滤暂时不可用时，先保留真实退出码和原始日志，再尝试筛选内存末尾，返回 `viewError: "archive-unavailable"` 和 `truncated: true`。可用原 `logId` 再查，无需重复构建。
 

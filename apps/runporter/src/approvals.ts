@@ -17,6 +17,11 @@ export const review = z.strictObject({
   programVersion: digest.optional(),
   stdin: preview.optional(),
   executorUid: z.int().refine(validUid),
+  executorSid: z
+    .string()
+    .max(184)
+    .regex(/^S-1-5-21-(?:[0-9]+-){3}[1-9][0-9]*$/)
+    .optional(),
   target: z.string(),
   version: digest,
   destination: z.string().optional(),
@@ -233,6 +238,7 @@ export function approvalDesk(timeoutMs = 90000, rememberMs = 300000) {
           details.connectionId,
           details.generation,
           details.executorUid,
+          details.executorSid,
           details.target,
           details.operation.action,
         ]);

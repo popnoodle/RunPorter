@@ -8,7 +8,7 @@ import { X509Certificate } from 'node:crypto';
 import { fileJournal } from './file-journal.ts';
 import { FileFault, requireFile, sha256 } from './file-policy.ts';
 import { openFiles, type FileExecutor } from './files.ts';
-import { serveDraft } from './draft-control.ts';
+import { serveDraft, windowsDraft } from './draft-control.ts';
 import { peerUid } from './peer.ts';
 import {
   profiles,
@@ -62,6 +62,7 @@ async function serve(home: string, owner: Owner, signal: AbortSignal, report: Re
         { ...config.access, subject },
         config.port,
         slots,
+        config.publicListen,
       );
       try {
         report({ phase: 'listening', url: service.url, deviceId, revision, fingerprint });
@@ -197,6 +198,7 @@ async function online(
   const closeControl = await control(home, () => state, stop, slots);
   try {
     const files = await openFiles(policy, join(home, 'history'), config.account, home, stop);
+    let draftClose: (() => Promise<void>) | undefined;
     const extra: Awaited<ReturnType<typeof openFiles>>[] = [];
     try {
       for (const [i, slot] of (config.workspaces ?? []).entries()) {
@@ -207,10 +209,12 @@ async function online(
             join(home, 'history-' + sha256(current.identity.workspace)),
             slot.account,
             home,
+            stop,
           ),
         );
       }
       slots.push(files, ...extra);
+      if (policy.windows) draftClose = windowsDraft(slots, () => state.phase === 'verified');
       let retry = 250;
       while (!signal.aborted) {
         state = { deviceId, revision, phase: 'connecting' };
@@ -238,6 +242,7 @@ async function online(
         retry = Math.min(15000, retry * 2);
       }
     } finally {
+      await draftClose?.();
       await Promise.all([files, ...extra].map((f) => f.close()));
     }
   } finally {

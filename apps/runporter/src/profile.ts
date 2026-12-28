@@ -14,7 +14,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { serviceDialer } from './connection.ts';
+import { externalService, serviceDialer } from './connection.ts';
 import {
   inspections,
   commands,
@@ -71,6 +71,7 @@ export function migrateProfile(input: unknown) {
 const endpoint = z.strictObject({
   url: z.url().refine((s) => new URL(s).pathname === '/ws'),
   fingerprint: z.string().optional(),
+  public: z.literal(true).optional(),
   network: z.discriminatedUnion('mode', [
     z.strictObject({ mode: z.literal('direct') }),
     z.strictObject({ mode: z.literal('proxy'), url: z.string().optional() }),
@@ -85,6 +86,7 @@ const worker = z.union([
 export const serverConfig = z.strictObject({
   policy: permission,
   tls: z.strictObject({ cert: absolute, key: absolute }),
+  publicListen: z.union([z.ipv4(), z.ipv6()]).optional(),
   port: z.int().min(0).max(65535).default(0),
   access: role,
   workspaces: z
@@ -125,6 +127,36 @@ export function compileProfile({
   );
 }
 
+export function checkWindowsSlots(
+  workers: z.infer<typeof worker>[],
+  policies: ReturnType<typeof compileProfile>[],
+) {
+  requireFile(
+    workers.length === policies.length &&
+      workers.every(
+        (w, i) =>
+          'sid' in w &&
+          policies[i].windows &&
+          !/^runporter-(?:build|draft|view|auth)-/.test(w.pipe) &&
+          !!w.builder === !!policies[i].taskNames.length,
+      ),
+    'windows-account-required',
+  );
+  const accounts = workers.flatMap((w) =>
+    'sid' in w ? [w, ...(w.builder ? [w.builder] : [])] : [],
+  );
+  const pipes = accounts.map((w) => w.pipe);
+  const ids = accounts.map((w) => w.sid);
+  for (const policy of policies) {
+    const view = policy.views?.desktop;
+    if (view) {
+      requireFile(!ids.includes(view.ownerSid), 'separate-sid-required');
+      pipes.push(view.pipe);
+    }
+  }
+  checkWorkerUids(ids.map((s) => Number(s.split('-').at(-1))));
+  requireFile(new Set(pipes).size === pipes.length, 'separate-pipe-required');
+}
 type Config = z.infer<typeof serverConfig> | z.infer<typeof deviceConfig>;
 export function profiles(config: Config) {
   const policies = [config, ...(config.workspaces ?? [])].map((slot) =>
@@ -135,6 +167,16 @@ export function profiles(config: Config) {
     const roles = [config.access, ...(config.workspaces ?? []).map((slot) => slot.access)];
     checkLocalRoles(roles.map((entry, i) => ({ ...entry, subject: policies[i].identity.subject })));
   } else {
+    const service = config.service;
+    if (service.public)
+      requireFile(
+        service.network.mode === 'direct' &&
+          !!service.fingerprint &&
+          /^[a-f0-9]{64}$/i.test(service.fingerprint.replaceAll(':', '')) &&
+          /^wss:\/\/[^@?#\\\s/]+\/ws$/.test(service.url),
+        'public-pin-required',
+      );
+    serviceDialer(service);
     const workers = [config.account, ...(config.workspaces ?? []).map((slot) => slot.account)];
     if (
       process.platform === 'win32' ||
@@ -143,16 +185,13 @@ export function profiles(config: Config) {
     ) {
       requireFile(
         process.platform === 'win32' &&
-          workers.length === 1 &&
-          policies[0].windows &&
-          'sid' in workers[0] &&
-          policies[0].views?.desktop?.ownerSid !== workers[0].sid &&
-          policies[0].views?.desktop?.pipe !== workers[0].pipe &&
           !!config.service.fingerprint &&
           config.service.network.mode === 'direct' &&
-          /^wss:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/ws$/.test(config.service.url),
+          (config.service.public ||
+            /^wss:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/ws$/.test(config.service.url)),
         'windows-account-required',
       );
+      checkWindowsSlots(workers, policies);
       return policies;
     }
     checkWorkerUids(workers.map((w) => ('uid' in w ? w.uid : (process.getuid?.() ?? 0))));
@@ -299,7 +338,6 @@ export function deviceProfile(home: string) {
       .some((root) => home === root || home.startsWith(root + '/') || root.startsWith(home + '/')),
     'state-under-root',
   );
-  serviceDialer(config.service);
   return { config, enrollment, policy, all };
 }
 
@@ -325,6 +363,12 @@ export function runtimeLock(home: string) {
             config.policy,
             'account' in config ? config.account : config.access,
             ...(config.workspaces ?? []),
+            ...('access' in config && config.publicListen
+              ? [{ publicListen: config.publicListen, port: config.port }]
+              : 'account' in config &&
+                  (config.service.public || externalService(config.service.url))
+                ? [config.service]
+                : []),
           ]),
         );
         const prior = db

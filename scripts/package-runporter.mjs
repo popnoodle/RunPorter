@@ -65,7 +65,10 @@ try {
       ? ['throttle.ts', 'ssh2-hardening.ts', 'views.ts', 'hosts.ts', 'pictures.ts']
       : readdirSync(dir);
     for (const file of files) {
-      if (file.endsWith('.py') || (folder === 'bin' && file === 'thumbnail.mjs'))
+      if (
+        file.endsWith('.py') ||
+        (folder === 'bin' && ['thumbnail.mjs', 'manage.mjs'].includes(file))
+      )
         copyFileSync(join(dir, file), join(stage, folder, file));
       if (!file.endsWith('.ts')) continue;
       const parent =

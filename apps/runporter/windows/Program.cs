@@ -115,6 +115,63 @@ internal static class Program
             client != 0 && client == server, "pipe-peer");
     }
 
+    static void Authenticate(StreamReader input, NamedPipeServerStream pipe, SecurityIdentifier broker)
+    {
+        string? challenge = Line(input, 80);
+        VerifyWriter(pipe, broker);
+        Check(challenge != null && Regex.IsMatch(challenge, @"\Arunporter-auth-[a-f0-9]{32}\z"), "pipe-challenge");
+        using var callback = Connect(challenge!, broker);
+        Bind(pipe, callback);
+        callback.WriteByte(1);
+        Check(callback.ReadByte() == 1, "pipe-confirm");
+    }
+
+    static void BuildWorker(string id, SecurityIdentifier broker, SecurityIdentifier self)
+    {
+        Check(id.StartsWith("runporter-build-", StringComparison.Ordinal));
+        using var local = new StreamReader(Console.OpenStandardInput(), Utf8, false);
+        using var grants = JsonDocument.Parse(Line(local, 1024 * 1024)!);
+        var approved = grants.RootElement.EnumerateArray().Select(e=>e.GetRawText()).ToHashSet();
+        Check(approved.Count is > 0 and <= 64);
+        for (;;)
+        {
+            using var pipe = Listen(id, broker, self);
+            Console.WriteLine("{\"phase\":\"ready\"}");
+            pipe.WaitForConnection();
+            using var input = new StreamReader(pipe, Utf8, false, 65536, true);
+            try
+            {
+                Authenticate(input, pipe, broker);
+                // No source data until both owners' complete grants match.
+                var binding = Line(input, 1024 * 1024);
+                Check(binding != null && approved.Contains(binding), "unapproved-task");
+                using var grant = JsonDocument.Parse(binding!);
+                pipe.WriteByte(1);
+                using var doc = JsonDocument.Parse(Line(input, Build.MaxRequest)!,new JsonDocumentOptions{MaxDepth=9});
+                void Reply(object value) => pipe.Write(Utf8.GetBytes(JsonSerializer.Serialize(value) + "\n"));
+                bool Connected() => PeekNamedPipe(pipe.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, out var bytes, IntPtr.Zero) && bytes == 0;
+                try { Reply(Build.Run(doc.RootElement, grant.RootElement.GetProperty("spec"), self, Connected, Reply)); }
+                // Build.Run only signals cancellation after job and profile cleanup.
+                catch (OperationCanceledException) { Reply(new { cancelled = true }); }
+            }
+            catch (Exception e) { Console.Error.WriteLine(e is InvalidDataException ? e.Message : "build-unavailable"); }
+        }
+    }
+
+    static void OwnerChannel(string id, SecurityIdentifier self)
+    {
+        Check(id.StartsWith("runporter-draft-", StringComparison.Ordinal));
+        using var pipe=Listen(id, self, self);
+        Console.WriteLine("ready");
+        pipe.WaitForConnection();
+        using var input = new StreamReader(pipe,Utf8,false,4096,true);
+        Authenticate(input,pipe,self);
+        Console.WriteLine(Line(input,65536) ?? throw new InvalidDataException());
+        using var replies = new StreamReader(Console.OpenStandardInput(),Utf8,false);
+        while (Line(replies,65536) is string line)
+            pipe.Write(Utf8.GetBytes(line+"\n"));
+    }
+
     static void Worker(string id, SecurityIdentifier broker, SecurityIdentifier worker, string root)
     {
         using var tree = new Tree(root, true);
@@ -123,15 +180,7 @@ internal static class Program
         pipe.WaitForConnection();
         using var input = new StreamReader(pipe, Utf8, false, 4096, true);
         void Reply(object value) => pipe.Write(Utf8.GetBytes(JsonSerializer.Serialize(value) + "\n"));
-        string? challenge = Line(input, 80);
-        VerifyWriter(pipe, broker);
-        Check(challenge != null && Regex.IsMatch(challenge, @"\Arunporter-auth-[a-f0-9]{32}\z"), "pipe-challenge");
-        using (var callback = Connect(challenge!, broker))
-        {
-            Bind(pipe, callback);
-            callback.WriteByte(1);
-            Check(callback.ReadByte() == 1, "pipe-confirm");
-        }
+        Authenticate(input, pipe, broker);
         bool first = true;
         while (NextRequest(input, pipe) is string line)
         {
@@ -191,7 +240,7 @@ internal static class Program
         pipe.Write(Utf8.GetBytes(result + "\n"));
     }
 
-    static void Bridge(string id, SecurityIdentifier worker, SecurityIdentifier broker, bool presenter=false)
+    static void Bridge(string id, SecurityIdentifier worker, SecurityIdentifier broker, bool presenter=false, bool build=false)
     {
         using var pipe = Connect(id, worker);
         // Never send a root or request until the actual server also proves
@@ -209,6 +258,33 @@ internal static class Program
         using var source = new StreamReader(Console.OpenStandardInput(), Utf8, false);
         using var input = new StreamReader(pipe, Utf8, false, 4096, true);
         using var output = new StreamWriter(pipe, Utf8, 4096, true) { AutoFlush = true, NewLine = "\n" };
+        if(worker == broker) {
+            Check(id.StartsWith("runporter-draft-",StringComparison.Ordinal));
+            output.WriteLine(Line(source,65536) ?? throw new InvalidDataException());
+            while(Line(input,65536) is string row) {
+                Console.WriteLine(row);
+                if(row == "{\"done\":true}" || row.StartsWith("{\"error\":",StringComparison.Ordinal)) return;
+            }
+            throw new InvalidDataException("draft-closed");
+        }
+        if(build) {
+            Check(id.StartsWith("runporter-build-", StringComparison.Ordinal));
+            output.WriteLine(Line(source,1024 * 1024) ?? throw new InvalidDataException());
+            Check(pipe.ReadByte() == 1,"unapproved-task");
+            output.WriteLine(Line(source, Build.MaxRequest) ?? throw new InvalidDataException());
+            // Keep reading replies after the parent requests cancellation.
+            // EOF also requests cleanup if the parent disappears.
+            _ = Task.Run(() => {
+                try { source.Read(); pipe.WriteByte(1); }
+                catch (Exception) { /* The pipe is already closing. */ }
+            });
+            while(Line(input, 1024*1024) is string response)
+            {
+                Console.WriteLine(response);
+                if(!response.StartsWith("{\"progress\":",StringComparison.Ordinal)) return;
+            }
+            throw new InvalidDataException("build-closed");
+        }
         while (Line(source, 65536) is string line)
         {
             output.WriteLine(line);
@@ -255,6 +331,10 @@ internal static class Program
             }
             switch (args)
             {
+                case ["draft-server", var pipe]: OwnerChannel(pipe,self); break;
+                case ["draft-client", var pipe]: Bridge(pipe,self,self); break;
+                case ["builder", var pipe, var broker]: BuildWorker(pipe, Peer(broker), self); break;
+                case ["build-bridge", var pipe, var worker]: Bridge(pipe, Peer(worker), self, false, true); break;
                 case ["worker", var pipe, var broker, var root]: Worker(pipe, Peer(broker), self, root); break;
                 case ["bridge", var pipe, var worker]: Bridge(pipe, Peer(worker), self); break;
                 case ["home", var home]: Owner.Guard(home, self); break;

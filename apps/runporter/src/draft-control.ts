@@ -1,7 +1,9 @@
 // Device-local, after peer UID verification. No new tunnel operations, and no
 // destination path or filesystem write operation in this protocol.
+import { draftPipe } from './windows.ts';
+import { type Duplex } from 'node:stream';
 import { once } from 'node:events';
-import { connect, type Socket } from 'node:net';
+import { connect } from 'node:net';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { jsonByteLength } from '../../../packages/protocol/src/views.ts';
@@ -39,7 +41,7 @@ const limit = 65536;
 const chunk = 32768;
 let reading = false;
 
-export async function serveDraft(socket: Socket, input: Buffer, slots: FileExecutor[]) {
+export async function serveDraft(socket: Duplex, input: Buffer, slots: FileExecutor[]) {
   const { binding, workspace, query } = message.parse(JSON.parse(input.toString()));
   requireFile(binding === slotBinding(slots.map((s) => s.policy)), 'policy-mismatch');
   const slot = slots.find((s) => s.policy.identity.workspace === workspace);
@@ -77,6 +79,62 @@ export async function serveDraft(socket: Socket, input: Buffer, slots: FileExecu
   socket.end('{"done":true}\n');
 }
 
+// One authenticated owner request per local pipe. Keep source bytes out of
+// the control database, the network protocol and the command line.
+export function windowsDraft(slots: FileExecutor[], verified: () => boolean) {
+  const binding = slotBinding(slots.map((slot) => slot.policy));
+  if (!binding || !slots.some((s) => s.ownerDraft)) return async () => {};
+  let current: ReturnType<typeof draftPipe> | undefined,
+    stopped = false;
+  const serve = async () => {
+    while (!stopped) {
+      const chan = (current = draftPipe(binding, true));
+      let timeout: NodeJS.Timeout | undefined;
+      try {
+        let data = Buffer.alloc(0),
+          ready = false;
+        for await (const chunk of chan.stream.iterator({ destroyOnReturn: false })) {
+          data = Buffer.concat([data, chunk]);
+          requireFile(data.length < 65545, 'limit');
+          if (!ready && data.includes(10)) {
+            requireFile(
+              data.toString('ascii', 0, data.indexOf(10)).trim() === 'ready',
+              'private-home',
+            );
+            ready = true;
+            data = data.subarray(data.indexOf(10) + 1);
+          }
+          if (!data.includes(10)) continue;
+          requireFile(ready && verified(), 'offline');
+          timeout = setTimeout(chan.kill, 20000);
+          try {
+            await serveDraft(chan.stream, data, slots);
+          } catch (e) {
+            chan.stream.end(
+              JSON.stringify({ error: e instanceof FileFault ? e.code : 'invalid-request' }) + '\n',
+            );
+          }
+          await chan.closed;
+          break;
+        }
+      } catch {
+        /* Recreate the one-shot endpoint. No response on identity failure. */
+      } finally {
+        clearTimeout(timeout);
+        chan.kill();
+        await chan.closed;
+      }
+      if (!stopped) await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  };
+  const loop = serve();
+  return async () => {
+    stopped = true;
+    current?.kill();
+    await loop;
+  };
+}
+
 const rowSchema = z.union([
   z.strictObject({ draftRevision: z.uuid() }),
   z.strictObject({ file: entry }),
@@ -93,12 +151,21 @@ export function draftClient(home: string, policies: FilePolicy[], workspace: str
   async function call(command: Query) {
     const request = message.parse({ binding, workspace, query: command });
     requireFile(jsonByteLength(request) < limit, 'limit');
-    const socket = connect(join(home, 'control.sock'));
+    if (process.platform === 'win32') await new Promise((resolve) => setTimeout(resolve, 200));
+    const windows = process.platform === 'win32' ? draftPipe(binding!, false) : undefined;
+    const local = windows ? undefined : connect(join(home, 'control.sock'));
+    const socket = local ?? windows!.stream;
+    const timeout = setTimeout(() => {
+      windows?.kill();
+      socket.destroy();
+    }, 20000);
     socket.on('error', () => socket.destroy());
-    socket.setTimeout(15000, () => socket.destroy());
+    local?.setTimeout(15000, () => socket.destroy());
     try {
-      await once(socket, 'connect', { signal: AbortSignal.timeout(5000) });
-      requireFile((await peerUid(socket)) === process.getuid!(), 'unverified-peer');
+      if (local) {
+        await once(local, 'connect', { signal: AbortSignal.timeout(5000) });
+        requireFile((await peerUid(local)) === process.getuid!(), 'unverified-peer');
+      }
       socket.write(JSON.stringify(request) + '\n');
       const files: z.infer<typeof entry>[] = [];
       const roots: z.infer<typeof location>[] = [];
@@ -146,7 +213,9 @@ export function draftClient(home: string, policies: FilePolicy[], workspace: str
       requireFile(done && !pending.length, 'control-closed');
       return { draftRevision, files, roots, data };
     } finally {
+      clearTimeout(timeout);
       socket.destroy();
+      windows?.kill();
     }
   }
   return {

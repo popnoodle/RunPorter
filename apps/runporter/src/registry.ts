@@ -31,10 +31,10 @@ export function privateDatabase(
   if (process.platform === 'win32') {
     // The guard created and pinned both databases before returning the home.
     const home = name === 'files.sqlite' ? dirname(directory) : directory;
-    windowsPrivate(home);
+    const { histories } = windowsPrivate(home);
     if (
       name === 'devices.sqlite' ||
-      (name === 'files.sqlite' && directory !== join(home, 'history'))
+      (name === 'files.sqlite' && !histories.some((name) => directory === join(home, name)))
     )
       throw new Error('Unpinned Windows database');
     return join(directory, name);

@@ -7,6 +7,7 @@ import { WebSocket } from 'ws';
 export type ServiceConfig = {
   url: string;
   fingerprint?: string;
+  public?: true;
   network: { mode: 'direct' } | { mode: 'proxy'; url?: string };
 };
 
@@ -30,6 +31,25 @@ function endpoint(value: string, protocol: 'wss:' | 'http:') {
 }
 
 const hostname = (url: URL) => url.hostname.replace(/^\[|\]$/g, '');
+
+// CCDT proxy-bridge certificateMatches, shared by the WSS dialer and the
+// fixed HTTPS preview. Never write request data to a peer before checking it.
+export function certificatePin(value: unknown) {
+  if (
+    typeof value === 'string' &&
+    /^(?:[a-f0-9]{64}|(?:[a-f0-9]{2}:){31}[a-f0-9]{2})$/i.test(value)
+  )
+    return value.replaceAll(':', '').toLowerCase();
+}
+export function certificateMatches(observed: unknown, trusted: unknown) {
+  const pin = certificatePin(trusted);
+  return pin !== undefined && certificatePin(observed) === pin;
+}
+
+export function externalService(value: string) {
+  const host = hostname(endpoint(value, 'wss:'));
+  return host !== '::1' && !(isIP(host) === 4 && host.startsWith('127.'));
+}
 
 // An exclusion must never silently change a mandatory proxy into a direct connection.
 // Check both spellings, including for loopback. Unknown exclusion syntax fails closed.
@@ -77,13 +97,25 @@ function tunnel(proxy: URL, target: URL, signal: AbortSignal) {
 
 // Construct once per service. Login, probes, control, carrier and retries all dial the
 // same endpoint with the same policy. There is no alternate route on any error.
-export function serviceDialer({ url, network, fingerprint }: ServiceConfig, env = process.env) {
+export function serviceDialer(
+  { url, network, fingerprint, public: exposed }: ServiceConfig,
+  env = process.env,
+) {
   const target = endpoint(url, 'wss:');
   if (network?.mode !== 'direct' && network?.mode !== 'proxy')
     throw new Error('An explicit network policy is required');
-  const pin = fingerprint?.replaceAll(':', '').toLowerCase();
-  if (pin !== undefined && !/^[a-f\d]{64}$/.test(pin)) throw new Error('Invalid SHA-256 pin');
+  const pin = certificatePin(fingerprint);
+  if (fingerprint !== undefined && !pin) throw new Error('Invalid SHA-256 pin');
+  if (exposed && (!pin || network.mode !== 'direct' || target.pathname !== '/ws'))
+    throw new Error('public-pin-required');
+  // A hostname (including localhost) is never proof of a literal loopback route.
+  if (
+    externalService(url) &&
+    (!pin || (network.mode === 'direct' && !exposed) || target.pathname !== '/ws')
+  )
+    throw new Error('public-pin-required');
   const required = network.mode === 'proxy';
+  if (required && !pin) throw new Error('public-pin-required');
   const configured = required ? network.url : undefined;
   const host = hostname(target);
   return async function dial(cancel?: AbortSignal) {
@@ -113,10 +145,7 @@ export function serviceDialer({ url, network, fingerprint }: ServiceConfig, env 
       });
       socket = secure;
       await once(secure, 'secureConnect', { signal });
-      if (
-        pin !== undefined &&
-        secure.getPeerCertificate().fingerprint256.replaceAll(':', '').toLowerCase() !== pin
-      )
+      if (pin !== undefined && !certificateMatches(secure.getPeerCertificate().fingerprint256, pin))
         throw new Error('Service certificate pin mismatch');
       secure.setKeepAlive(true, 30_000);
       const ws = new WebSocket(target, {

@@ -54,6 +54,9 @@ test(
       'tail',
       'image',
       'info',
+      'git_branch',
+      'git_changes',
+      'git_history',
       'git_status',
       'git_diff',
     ];
@@ -213,6 +216,27 @@ test('MCP never exposes discard or lets a replay select a different draft', asyn
         logId: 'd89222a8-cba2-4d47-80f2-339196d22b56',
         draftRevision: 'd89222a8-cba2-4d47-80f2-339196d22b56',
       },
+    }),
+  );
+});
+test('only the named task can opt in to background MCP tools', posix, async (t) => {
+  const allowed = await connect(t, ['--task', 'compile', '--background']);
+  const blocked = await connect(t, ['--task', 'compile']);
+  const names = (await allowed.listTools()).tools.filter((t) =>
+    t.name.startsWith('runporter_job_'),
+  );
+  assert.equal(names.length, 4);
+  assert.ok(!(await blocked.listTools()).tools.some((t) => t.name.startsWith('runporter_job_')));
+  await assert.rejects(
+    allowed.callTool({
+      name: 'runporter_job_start',
+      arguments: { device: 'test', workspace: 'demo', task: 'other' },
+    }),
+  );
+  await assert.rejects(
+    allowed.callTool({
+      name: 'runporter_job_start',
+      arguments: { device: 'test', workspace: 'demo', task: 'compile', args: ['x'] },
     }),
   );
 });

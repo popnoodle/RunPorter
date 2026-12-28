@@ -14,7 +14,7 @@ import { skillTools } from './skill-mcp.ts';
 import { request } from './request.ts';
 
 export const mcpUsage =
-  'runporter mcp [--task <registered-task>] [--allow-patch]\nrunporter mcp --skill <profile[,profile...]> [--desktop]';
+  'runporter mcp [--task <registered-task> [--background]] [--allow-patch]\nrunporter mcp --skill <profile[,profile...]> [--desktop]';
 const version = '2025-11-25';
 const versions = new Set([version, '2025-06-18', '2025-03-26', '2024-11-05']);
 const target = { device: z.string().min(1), workspace: z.string().min(1) };
@@ -30,6 +30,11 @@ const names = {
     'Read up to 16 authorized UTF-8 files in one call. Resume any truncated windows individually.',
   search:
     'Find literal text. context includes surrounding lines in merged blocks. offset skips matches.',
+  job_start:
+    'Start the fixed, isolated task without waiting. Use job_status or job_log with the returned jobId.',
+  job_status: 'Get background task state, exit code and final logId.',
+  job_log: 'Get bounded, untrusted stdout and stderr tails while a task runs.',
+  job_cancel: 'Cancel one background task by jobId.',
   task_log:
     'View a previous registered task log by logId. Filter literal lines, then take the tail. Never reruns the task.',
   run: 'Run the registered task. For edited drafts supply the latest draftRevision from apply_patch or stat. Outputs may require separate approval.',
@@ -44,7 +49,7 @@ const envelope = z.object({
 });
 type Id = string | number;
 
-function tools(task?: string, patches = false) {
+function tools(task?: string, patches = false, background = false) {
   const schemas = new Map<Name, z.ZodObject>([['devices', z.strictObject({})]]);
   schemas.set('list', z.strictObject({ ...target, path, ...pagination }));
   schemas.set('stat', z.strictObject({ ...target, path }));
@@ -90,6 +95,12 @@ function tools(task?: string, patches = false) {
     z.strictObject({ ...target, paths: z.array(path).min(1).max(16), ...pagination }),
   );
   if (task) {
+    if (background) {
+      const one = { ...target, task: z.literal(task) };
+      schemas.set('job_start', z.strictObject({ ...one, draftRevision: z.uuid().optional() }));
+      for (const name of ['job_status', 'job_log', 'job_cancel'] as const)
+        schemas.set(name, z.strictObject({ ...one, jobId: z.uuid() }));
+    }
     const options = { ...target, task: z.literal(task), ...logView };
     schemas.set('run', z.strictObject({ ...options, draftRevision: z.uuid().optional() }));
     schemas.set('task_log', z.strictObject({ ...options, logId: z.uuid() }));
@@ -99,8 +110,10 @@ function tools(task?: string, patches = false) {
     description: names[name],
     inputSchema: z.toJSONSchema(schema, { target: 'draft-7' }),
     annotations: {
-      readOnlyHint: name !== 'run' && name !== 'apply_patch',
-      destructiveHint: name === 'run' || name === 'apply_patch',
+      readOnlyHint:
+        name !== 'job_start' && name !== 'job_cancel' && name !== 'run' && name !== 'apply_patch',
+      destructiveHint:
+        name === 'job_start' || name === 'job_cancel' || name === 'run' || name === 'apply_patch',
       openWorldHint: false,
     },
   }));
@@ -113,7 +126,7 @@ function tools(task?: string, patches = false) {
     if (!parsed.success) return;
     const { device, workspace, diff, ...args } = parsed.data;
     const operation =
-      name === 'devices'
+      name === 'devices' || name.startsWith('job_')
         ? undefined
         : name === 'run' || name === 'task_log'
           ? commandRequest.parse({ action: 'run', ...args })
@@ -137,6 +150,10 @@ function tools(task?: string, patches = false) {
     signal.addEventListener('abort', close, { once: true });
     try {
       signal.throwIfAborted();
+      if (name.startsWith('job_')) {
+        const { result, error } = await client.call({ type: name.replace('_', '-'), ...args });
+        return error ? { error } : result;
+      }
       if (!operation) {
         const { policyDigest: _localOnly, ...visible } = client.bound;
         return { devices: [visible] };
@@ -209,6 +226,11 @@ export async function mcp(args: string[]) {
     console.error(mcpUsage);
     return 2;
   }
+  const background = !skill && args.includes('--background');
+  if (background) {
+    args = args.toSpliced(args.indexOf('--background'), 1);
+    if (!args.includes('--task')) return 2;
+  }
   const patches = !skill && args.includes('--allow-patch');
   if (patches) args = args.toSpliced(args.indexOf('--allow-patch'), 1);
   if (
@@ -221,7 +243,9 @@ export async function mcp(args: string[]) {
   }
   let instance;
   try {
-    instance = skill ? skillTools(args[1].split(','), desktop) : tools(args[1], patches);
+    instance = skill
+      ? skillTools(args[1].split(','), desktop)
+      : tools(args[1], patches, background);
   } catch {
     console.error('Invalid RunPorter Skill registry');
     return 2;

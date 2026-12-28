@@ -43,9 +43,20 @@ node --test apps/runporter/test/mcp.test.ts
 | --- | --- | --- | --- |
 | Linux x86_64 | 服务端、CLI / MCP、设备端 | 文件读写、隔离补丁、构建与测试 | [多账号配置](docs/runporter-headless.md#登记与启动) · [任务隔离](docs/runporter-linux.md) |
 | macOS arm64 | 服务端、CLI / MCP、设备端 | 文件读写、隔离补丁、构建与测试 | [构建与修复全流程](docs/runporter-build-guide.md) · [任务隔离](docs/runporter-macos.md) |
-| Windows x64 | 原生只读设备端 | 单个本地 NTFS 项目的检索、读取、下载和[经确认的窗口共享](docs/runporter-views.md) | [连接 Linux 服务](docs/runporter-windows.md) · [连接 macOS 服务](docs/runporter-mac-windows.md) |
+| Windows x64 | 原生设备端，默认只读 | 独立 NTFS 工作区、可选隔离草稿、实验性固定构建和[经确认的窗口共享](docs/runporter-views.md) | [连接 Linux 服务](docs/runporter-windows.md) · [连接 macOS 服务](docs/runporter-mac-windows.md) |
 
-表中列出已实测的角色和能力。Windows 设备端尚未开放写入、补丁或任务执行。其他平台上的客户端可以通过受信的远程会话使用服务主机上的 CLI 或 MCP。
+Windows 文件账号始终只读。隔离构建使用另一标准账号，已实测 Go 编译。当前测试机的 MSVC、Node 和 .NET 在后台沙箱内启动失败，Unity 待验收。其他平台可通过可信远程会话使用服务主机上的 CLI 或 MCP。
+
+## 后台任务与设备管理
+
+[跨设备配置与验收](docs/runporter-workflows.md)覆盖安装、升级、回滚、自启、多工作区、设备直连和本地交付。此分支使用文件能力版本 11，服务和设备要配套升级。保留只读策略即可沿用现有权限。
+
+| 需求 | 入口 |
+| --- | --- |
+| 查看设备、版本和授权 | `runporter fleet`，随后用 `--profile` 选定项目 |
+| 运行固定后台任务 | `mcp --task compile --background`，用 `job_start`、`job_status`、`job_log` 和 `job_cancel`。编辑需另加 `--allow-patch` |
+| 拉取产物和观察变化 | CLI 用 `fetch` 分块下载和续传，`watch` 轮询文件版本 |
+| 查看开发服务 | `preview` 仅请求已登记且绑定证书指纹的本地 HTTPS 路由 |
 
 ## 用 CLI 操作项目
 
@@ -127,6 +138,8 @@ $runporter 工作机 查看 images/icon.png
 | 图片 | `image` 读取授权的 PNG（非交错）和 JPEG，原图最多 1 MiB、800 万像素。设备端独立进程在无宿主接口的 WebAssembly 环境中解码，`image` 只传回最多 44,000 字节的 JPEG 缩略图，MCP 响应仍限 64 KiB。 |
 | 设备信息 | `info` 默认只显示连接信息。在两端的 `policy.views` 设置 `{"info":true}` 并递增授权版本后，返回系统、架构、Node 版本、内存和可用的磁盘容量。 |
 | Git | `git_status` 和 `git_diff` 对照本地审阅的提交基线，仅比较指定文件和当前工作区。不会读取远端索引、执行钩子或开放 `.git`。 |
+| Git 导出快照 | 基线导出时可选 `--metadata`。`git_branch`、`git_history`、`git_changes` 分别查看导出时的分支、选定文件的历史和授权范围内的变更。 |
+| macOS 与 Linux 桌面 | `present-screen` 需要登录用户在本机确认截取与发送，详见[桌面确认](docs/runporter-workflows.md#5-远程辅助)。 |
 | Windows 桌面 | `windows`、`window_capture` 和 `screenshot` 需要额外授权，详见[窗口共享](docs/runporter-views.md)。 |
 
 ### Git 基线
@@ -154,7 +167,7 @@ runporter skill bind-base app --alias 工作机 --root src --project 文档=docs
 
 ## 权限与安全
 
-- **先用合成数据验证。** 当前版本用于受控环境。服务只监听回环地址，跨机连接需可信转发。调用账号只使用请求入口，审批、管理与设备凭据分开保管。详见[身份隔离](docs/runporter-access.md)与[权限矩阵](docs/runporter-permissions.md)。
+- **先用合成数据验证。** 当前版本用于受控环境。服务默认只监听回环地址。跨机可使用可信转发或显式配置固定证书指纹的 WSS 直连。调用账号只使用请求入口，审批、管理与设备凭据分开保管。详见[身份隔离](docs/runporter-access.md)与[权限矩阵](docs/runporter-permissions.md)。
 - **按数据敏感度授权。** 宿主可能把读取的文件和任务输出发送给模型服务。MCP 单次响应上限为 64 KiB，允许读取的内容可以分次取回。
 - **断开前保留草稿。** 同一入口的会话共享内存草稿。断线、下线或重载授权会丢弃草稿，设备所有者应提前审阅或导出。设备丢失时可[撤销登记](docs/runporter-headless.md#调用降权与撤销)。
 

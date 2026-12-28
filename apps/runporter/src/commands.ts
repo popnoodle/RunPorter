@@ -3,6 +3,7 @@ import { BG_LOG_FILE_LIMIT } from '../../../packages/protocol/src/views.ts';
 import { z } from 'zod';
 import {
   FileFault,
+  builderGrant,
   maxBytes,
   requireFile,
   sha256,
@@ -129,7 +130,10 @@ export async function commandPreflight(
   signal: AbortSignal,
   pin?: { revision: string; check: () => void },
 ) {
-  requireFile(process.platform === policy.commandPlatform, 'missing-isolation');
+  requireFile(
+    process.platform === policy.commandPlatform && (!policy.windows || !!store.builderUid),
+    'missing-isolation',
+  );
   const spec = plan.command;
   const directory = await store.inspect(plan.source, false);
   requireFile(directory.kind === 'directory', 'cwd');
@@ -138,8 +142,12 @@ export async function commandPreflight(
     ? await capture(policy, store, signal, spec)
     : { entries: new Map<string, Entry>(), files: [] };
   if (spec.isolated) requireFile(entries.get(ref.path)?.ref.version === ref.version, 'cwd');
+  const manifest = sha256(JSON.stringify(files));
   const job = {
     ...spec,
+    ...(policy.windows && plan.request.action === 'run'
+      ? { grant: builderGrant(policy, plan.request.task), manifest }
+      : {}),
     ...(spec.diskLogs ? { logBytes: BG_LOG_FILE_LIMIT } : {}),
     cwd: ref.path,
     files,
@@ -147,7 +155,7 @@ export async function commandPreflight(
     sha256: sha256(frozen),
   };
   requireFile(
-    Buffer.byteLength(JSON.stringify(job)) < (spec.snapshot ? 48 : 9) * maxBytes,
+    Buffer.byteLength(JSON.stringify(job)) < (spec.snapshot ? 96 : 9) * maxBytes,
     'snapshot-limit',
   );
   const probe = await store.launch(ref, { ...job, probe: true }, signal);
@@ -156,11 +164,14 @@ export async function commandPreflight(
     'missing-isolation',
   );
   const details = {
-    executorUid: store.uid,
+    executorUid: store.builderUid ?? store.uid,
+    ...(store.builderSid || store.executorSid
+      ? { executorSid: store.builderSid ?? store.executorSid }
+      : {}),
     target: policy.target(ref),
     version: ref.version,
     treeCount: files.length,
-    manifest: sha256(JSON.stringify(files)),
+    manifest,
     ...(pin ? { draftRevision: pin.revision } : {}),
     reason: plan.reason,
     ask: plan.ask,
@@ -174,6 +185,7 @@ export async function commandPreflight(
   async function execute(
     active: AbortSignal,
     onArchive?: (token: string) => void,
+    progress?: (streams: unknown) => void,
   ): Promise<z.infer<typeof executed>> {
     // Re-check all approved source identities, not only the working directory.
     for (const { ref, metadata } of entries.values()) {
@@ -188,6 +200,7 @@ export async function commandPreflight(
       ref,
       { ...job, probe: false, version: probe.version },
       active,
+      progress,
     );
     if (spec.diskLogs) onArchive?.(token);
     const { changes: raw, ...output } = execution.parse(result);

@@ -1,4 +1,6 @@
 // Device-only facts. No hostnames, user names, process inventory, environment or paths.
+import { webPreview } from './web-preview.ts';
+import { requestScreen } from './presenter.ts';
 import { freemem, totalmem, release } from 'node:os';
 import { statfsSync } from 'node:fs';
 import { z } from 'zod';
@@ -20,6 +22,11 @@ const facts = z.strictObject({
   runtime: z.enum(['windows-readonly', 'darwin-worktree', 'posix']),
 });
 const view = z.discriminatedUnion('type', [
+  z.strictObject({
+    type: z.literal('web'),
+    status: z.int().min(200).max(299),
+    text: z.string().max(24000),
+  }),
   z.strictObject({ type: z.literal('info'), facts }),
   z.strictObject({ type: z.literal('windows'), windows: z.array(viewLabel).max(1) }),
   z.strictObject({
@@ -69,6 +76,37 @@ export async function inspectDevice(
         },
       },
     });
+  }
+  if (op.view === 'web') {
+    const service = policy.views?.services?.find(
+      (s) => s.name === op.service && s.project === op.path,
+    );
+    requireFile(service, 'view-disabled');
+    return inspection.parse({
+      kind: 'inspection',
+      result: await webPreview(service, context.signal),
+    });
+  }
+  if (op.view === 'screenshot' && policy.views?.presenter) {
+    const owner = policy.views.presenter;
+    requireFile(owner.project === op.path && !busy && Date.now() >= nextCapture, 'view-disabled');
+    busy = true;
+    nextCapture = Date.now() + 10000;
+    try {
+      const value = await requestScreen(
+        owner,
+        {
+          ...policy.identity,
+          project: op.path,
+          generation: context.generation,
+          requestId: context.requestId,
+        },
+        context.signal,
+      );
+      return inspection.parse({ kind: 'inspection', result: value });
+    } finally {
+      busy = false;
+    }
   }
   const desktop = policy.views?.desktop;
   requireFile(

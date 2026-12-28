@@ -168,6 +168,7 @@ export async function openFiles(
       process.platform === 'win32' && policy.windows && 'sid' in account && home,
       'windows-account-required',
     );
+    requireFile(!!account.builder === !!policy.taskNames.length, 'execution-account-required');
     return bindFiles(
       policy,
       directory,
@@ -395,6 +396,7 @@ export async function bindFiles(
       destination: destination && policy.target(destination.ref),
       destinationVersion: destination?.ref.version,
       executorUid: store.uid,
+      executorSid: store.executorSid,
       reason: plan.reason,
       ask: plan.ask,
       treeCount: tree.length,
@@ -467,6 +469,16 @@ export async function bindFiles(
         }
         case 'read':
         case 'download': {
+          if (request.action === 'download' && request.range) {
+            const { offset, version } = request.range;
+            requireFile(
+              version === ref.version && offset < metadata.size && metadata.size <= 8 * 1024 ** 3,
+              'conflict',
+            );
+            const data = await store.chunk(ref, offset);
+            requireFile(data.length === Math.min(65536, metadata.size - offset), 'conflict');
+            return result({ kind: 'content', length: data.length, sha256: sha256(data) }, data);
+          }
           if (request.action === 'read' && request.tail)
             return result(await readTail(store, source, active, request.tail, request.filter));
           if (request.action === 'read' && request.additional) {
@@ -569,7 +581,10 @@ export async function bindFiles(
         requireFile(!consumed, 'consumed');
         consumed = true;
         if (!reviewing)
-          journal.start(requestId, generation, plan, frozen.length, { executorUid: store.uid });
+          journal.start(requestId, generation, plan, frozen.length, {
+            executorUid: store.uid,
+            executorSid: store.executorSid,
+          });
         let release: (() => void) | undefined;
         let tracked = false;
         try {
@@ -636,7 +651,13 @@ export async function bindFiles(
 
   const running = new Map<
     string,
-    { generation: number; controller: AbortController; done: Promise<void>; finish: () => void }
+    {
+      progress?: unknown;
+      generation: number;
+      controller: AbortController;
+      done: Promise<void>;
+      finish: () => void;
+    }
   >();
   // A cancellation can cross a large request on another SSH channel.
   const cancelled = new Map<string, number>();
@@ -694,7 +715,10 @@ export async function bindFiles(
         requireFile(!consumed, 'consumed');
         consumed = true;
         if (!reviewing)
-          journal.start(requestId, generation, plan, frozen.length, { executorUid: store.uid });
+          journal.start(requestId, generation, plan, frozen.length, {
+            executorUid: details.executorUid,
+            executorSid: details.executorSid,
+          });
         let archive: string | undefined;
         try {
           requireFile(Date.now() < deadline, 'expired');
@@ -703,9 +727,16 @@ export async function bindFiles(
           pin?.check();
           // Even memory-only replay must revalidate the linked checkout.
           if (run?.logId && policy.worktree) await store.inspect(plan.source, false);
-          const info = await execute(active, (token) => {
-            archive = token;
-          });
+          const info = await execute(
+            active,
+            (token) => {
+              archive = token;
+            },
+            (streams) => {
+              const item = running.get(requestId);
+              if (item && item.generation === generation) item.progress = streams;
+            },
+          );
           checkLease?.();
           if (run) {
             requireFile(!active.aborted, 'cancelled');
@@ -812,7 +843,8 @@ export async function bindFiles(
       if (!readVersion)
         journal.start(requestId, generation, patchPlan ?? plan, held?.length ?? prepared.length, {
           pending: true,
-          executorUid: store.uid,
+          executorUid: details.executorUid,
+          executorSid: details.executorSid,
         });
       const ticket = randomUUID();
       const active = AbortSignal.any([signal, lifetime.signal]);
@@ -956,6 +988,10 @@ export async function bindFiles(
     },
     decide,
     status: journal.status,
+    progress(id: string, generation: number) {
+      const current = running.get(id);
+      return current?.generation === generation ? (current.progress ?? null) : null;
+    },
     clearSession() {
       logs.clear();
       drafts?.clear();

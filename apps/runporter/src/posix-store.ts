@@ -178,7 +178,16 @@ export async function attachStore(
   return {
     uid,
     locations,
-    async launch(ref: CheckedRef, job: object, signal: AbortSignal) {
+    builderUid: undefined as number | undefined,
+    executorSid: undefined as string | undefined,
+    builderSid: undefined as string | undefined,
+    async launch(
+      ref: CheckedRef,
+      job: object,
+      signal: AbortSignal,
+      progress?: (streams: unknown) => void,
+    ) {
+      let update = 0;
       requireFile(!signal.aborted, 'cancelled');
       const { token, version } = await send<{ token: string; version: string }>({
         op: 'launch',
@@ -187,7 +196,13 @@ export async function attachStore(
       });
       for (;;) {
         if (!signal.aborted) await delay(30);
-        const result = await send<unknown>({ op: 'poll', token, cancel: signal.aborted });
+        const preview = !!progress && Date.now() >= update;
+        const result = await send<unknown>({ op: 'poll', token, cancel: signal.aborted, preview });
+        if (preview) update = Date.now() + 500;
+        if (result && typeof result === 'object' && 'progress' in result) {
+          progress?.(result.progress);
+          continue;
+        }
         if (result !== null) return { result, version, token };
       }
     },

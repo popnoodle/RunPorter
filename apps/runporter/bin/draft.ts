@@ -1,15 +1,36 @@
 // Local device owner only. A reviewed change is never an operation that a
 // tunnel, an approval client or the daemon can ask a worker to publish.
+import { applyPatch, createTwoFilesPatch, parsePatch, reversePatch } from 'diff';
+import fs, {
+  closeSync,
+  fstatSync,
+  fsyncSync,
+  ftruncateSync,
+  lstatSync,
+  openSync,
+  realpathSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { basename, dirname, isAbsolute } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
 import { truncateBgCommandPreview } from '../../../packages/protocol/src/views.ts';
 import { draftClient } from '../src/draft-control.ts';
-import { FileFault, maxBytes, requireFile, sha256 } from '../src/file-policy.ts';
+import {
+  FileFault,
+  maxBytes,
+  requireFile,
+  sha256,
+  slotBinding,
+  type FilePolicy,
+} from '../src/file-policy.ts';
 import { checkDirectory } from '../src/peer.ts';
 import {
   containsLocation,
@@ -17,10 +38,11 @@ import {
   stateLocations,
   type RootLocation,
 } from '../src/posix-store.ts';
-import { deviceProfile, stateDirectory } from '../src/profile.ts';
+import { deviceProfile, withStateDirectory, deviceConfig, compileProfile } from '../src/profile.ts';
 import { display, output } from './request.ts';
 
 export const draftUsage = [
+  'runporter review-patch <device.json> <workspace> <clean-checkout> <single-file.patch> <sha256> [--reverse] [--git C:\\absolute\\git.exe]',
   'runporter draft-status <workspace>',
   'runporter draft-diff <workspace> [path] [--draft-revision UUID]',
   'runporter draft-export <workspace> [path] --draft-revision UUID --output /absolute/new.patch',
@@ -52,6 +74,75 @@ function outside(home: string, roots: RootLocation[], directory: string, newFile
   return target;
 }
 
+const digest = z.string().regex(/^[a-f0-9]{64}$/);
+const origin = z.strictObject({
+  deviceId: z.uuid(),
+  workspace: z.string().min(1),
+  revision: z.int().positive(),
+  policyDigest: digest,
+  draftRevision: z.uuid(),
+});
+const metadata = origin.extend({ path: z.string(), before: digest, after: digest });
+type PatchMeta = z.infer<typeof metadata>;
+export function patchBinding(policy: FilePolicy, draftRevision: string) {
+  requireFile(policy.windows && policy.isolatedPatches, 'patch-disabled');
+  const { deviceId, workspace, revision } = policy.identity;
+  return origin.parse({
+    deviceId,
+    workspace,
+    revision,
+    policyDigest: policy.capability,
+    draftRevision,
+  });
+}
+export function readWindowsPatch(diff: Buffer, policy: FilePolicy, hash: string) {
+  requireFile(diff.length <= 48 * maxBytes && sha256(diff) === hash, 'digest');
+  const newline = diff.indexOf(10);
+  requireFile(
+    newline > 10 && newline < 8192 && diff.toString('utf8', 0, 10) === 'RunPorter ',
+    'invalid-patch',
+  );
+  const meta = metadata.parse(JSON.parse(diff.toString('utf8', 10, newline)));
+  const binding = patchBinding(policy, meta.draftRevision);
+  requireFile(
+    JSON.stringify(origin.strip().parse(meta)) === JSON.stringify(binding),
+    'patch-binding',
+  );
+  policy.plan({ action: 'apply_patch', path: meta.path, version: meta.before }, true);
+  return meta;
+}
+export function windowsPatch(
+  path: string,
+  original: Buffer,
+  updated: Buffer,
+  binding: z.infer<typeof origin>,
+) {
+  requireFile(
+    !/[\p{C}]/u.test(path) &&
+      !path.startsWith('/') &&
+      !path.split('/').some((x) => !x || x === '.' || x === '..' || x.toLowerCase() === '.git'),
+    'unsafe-path',
+  );
+  const text = (data: Buffer) =>
+    new TextDecoder('utf8', { fatal: true, ignoreBOM: true }).decode(data);
+  const patch = createTwoFilesPatch(
+    'a/' + path,
+    'b/' + path,
+    text(original),
+    text(updated),
+    '',
+    '',
+    { context: 3, timeout: 5000, maxEditLength: 32768 },
+  );
+  requireFile(patch, 'diff-limit');
+  const meta = JSON.stringify({
+    ...origin.parse(binding),
+    path,
+    before: sha256(original),
+    after: sha256(updated),
+  });
+  return Buffer.from('RunPorter ' + meta + '\ndiff --git a/' + path + ' b/' + path + '\n' + patch);
+}
 function gitDiff(home: string, path: string, original: Buffer, updated: Buffer) {
   try {
     const data = execFileSync(
@@ -108,6 +199,7 @@ async function review(
   file: Entry,
   revision: string,
   head: z.infer<typeof checkout>,
+  reverse = false,
 ) {
   requireFile(process.stdin.isTTY && process.stderr.isTTY, 'terminal-required');
   const prompt = createInterface({ input: process.stdin, output: process.stderr, terminal: false });
@@ -135,6 +227,7 @@ async function review(
           commit: head.commit,
           path: file.path,
           draftRevision: revision,
+          reverse,
           before: file.before,
           after: file.after,
           diffSha256: sha256(diff),
@@ -150,6 +243,264 @@ async function review(
   } finally {
     prompt.close();
   }
+}
+
+// Reject extra headers, changes to modes, multiple files and any result
+// that differs from the owner's exact before/after bytes, before invoking Git.
+export function checkWindowsPatch(diff: Buffer, current: Buffer, meta: PatchMeta, reverse = false) {
+  requireFile(
+    current.length <= 8 * maxBytes && sha256(current) === (reverse ? meta.after : meta.before),
+    'target-conflict',
+  );
+  const text = (bytes: Buffer) =>
+    new TextDecoder('utf8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  const files = parsePatch(text(diff));
+  requireFile(files.length === 1, 'one-file-only');
+  const patched = applyPatch(text(current), reverse ? reversePatch(files[0]) : files[0], {
+    autoConvertLineEndings: false,
+  });
+  requireFile(
+    typeof patched === 'string' &&
+      Buffer.byteLength(patched) <= 8 * maxBytes &&
+      sha256(patched) === (reverse ? meta.before : meta.after),
+    'invalid-patch',
+  );
+  const result = Buffer.from(patched);
+  requireFile(
+    windowsPatch(
+      meta.path,
+      reverse ? result : current,
+      reverse ? current : result,
+      origin.strip().parse(meta),
+    ).equals(diff),
+    'invalid-patch',
+  );
+  return result;
+}
+
+// Offline developer operation. Neither service account needs write access,
+// and the network protocol has no call for publication or Git execution.
+export async function reviewPatch([config, workspace, target, file, hash, ...extra]: string[]) {
+  const { values } = parseArgs({
+    args: extra,
+    options: { reverse: { type: 'boolean' }, git: { type: 'string' } },
+  });
+  const reverse = !!values.reverse;
+  const git = values.git ?? join(process.env.ProgramFiles!, 'Git', 'cmd', 'git.exe');
+  requireFile(
+    process.stdin.isTTY && process.stderr.isTTY && process.platform === 'win32',
+    'terminal-required',
+  );
+  requireFile(
+    [config, target, file, git].every((p) => isAbsolute(p) && /^[A-Za-z]:\\/.test(p)) &&
+      basename(git).toLowerCase() === 'git.exe' &&
+      realpathSync.native(git) === git &&
+      lstatSync(git).isFile(),
+    'arguments',
+  );
+  const device = deviceConfig.parse(JSON.parse(readFileSync(config, 'utf8')));
+  const policies = [device, ...(device.workspaces ?? [])].map((slot) =>
+    compileProfile(slot.policy),
+  );
+  const policy = policies.find((p) => p.identity.workspace === workspace);
+  slotBinding(policies);
+  requireFile(policy?.windows && policy.isolatedPatches, 'patch-disabled');
+  const location = '/' + target[0] + target.slice(2).replaceAll('\\', '/');
+  const key = (p: string) => p.normalize('NFC').toLowerCase().replace(/\/+$/, '') + '/';
+  for (const p of policies)
+    for (const root of p.roots)
+      requireFile(
+        !key(location).startsWith(key(root)) && !key(root).startsWith(key(location)),
+        'overlapping-workspaces',
+      );
+  requireFile(lstatSync(file).isFile() && lstatSync(file).size <= 48 * maxBytes, 'limit');
+  const diff = readFileSync(file);
+  const meta = readWindowsPatch(diff, policy, hash);
+  const { head, publish } = prepareWindowsReview(git, target, diff, meta, reverse);
+  await review(
+    diff,
+    target,
+    { ...meta, version: hash, length: diff.length },
+    meta.draftRevision,
+    head,
+    reverse,
+  );
+  publish();
+  display({ workspace, draftRevision: meta.draftRevision, path: meta.path, reverse, staged: true });
+}
+
+// Git only touches an isolated index. The verified bytes and the candidate
+// index are published under Git's exclusive lock after a second validation.
+export function prepareWindowsReview(
+  git: string,
+  target: string,
+  diff: Buffer,
+  meta: PatchMeta,
+  reverse = false,
+) {
+  const gitDir = join(target, '.git');
+  const index = join(gitDir, 'index');
+  const args = ['apply', '--cached', '--whitespace=nowarn', ...(reverse ? ['--reverse'] : [])];
+  const run = (fields: string[], input?: Buffer, candidate = index) =>
+    execFileSync(
+      git,
+      [
+        '--no-pager',
+        '--literal-pathspecs',
+        '-c',
+        'core.hooksPath=',
+        '-c',
+        'core.fsmonitor=false',
+        '-c',
+        'core.autocrlf=false',
+        ...fields,
+      ],
+      {
+        cwd: target,
+        input,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        encoding: 'utf8',
+        maxBuffer: 65536,
+        timeout: 20000,
+        env: {
+          SystemRoot: process.env.SystemRoot,
+          GIT_INDEX_FILE: candidate,
+          GIT_OPTIONAL_LOCKS: '0',
+          GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_NO_LAZY_FETCH: '1',
+          GIT_TERMINAL_PROMPT: '0',
+          GIT_ALLOW_PROTOCOL: '',
+        },
+      },
+    );
+  const path = join(target, meta.path);
+  function verifyIndex(candidate: string, bytes: Buffer) {
+    const hash = run(['hash-object', '--no-filters', '--stdin'], bytes).trim();
+    const row = run(['ls-files', '--stage', '-z', '--', meta.path], undefined, candidate);
+    requireFile(
+      /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(hash) &&
+        /^100(?:644|755) /.test(row) &&
+        row.slice(7) === hash + ' 0\t' + meta.path + '\0',
+      'index-conflict',
+    );
+    return row.slice(0, 6);
+  }
+  function validate() {
+    for (const p of [target, gitDir, index, path])
+      requireFile(realpathSync.native(p) === p && !lstatSync(p).isSymbolicLink(), 'target');
+    const stat = lstatSync(path);
+    requireFile(
+      lstatSync(join(target, '.git')).isDirectory() &&
+        lstatSync(index).isFile() &&
+        lstatSync(index).nlink === 1 &&
+        lstatSync(index).size <= 64 * maxBytes &&
+        stat.isFile() &&
+        stat.nlink === 1 &&
+        stat.size <= 8 * maxBytes,
+      'target',
+    );
+    const original = readFileSync(path);
+    const updated = checkWindowsPatch(diff, original, meta, reverse);
+    const mode = verifyIndex(index, original);
+    const head = run(['rev-parse', '--verify', 'HEAD^{commit}']).trim();
+    const branch = run(['branch', '--show-current']).trim() || null;
+    const status = run([
+      'status',
+      '--porcelain=v1',
+      '-z',
+      '--no-renames',
+      '--ignore-submodules=all',
+      '--untracked-files=no',
+    ]);
+    requireFile(
+      !run(['rev-parse', '--show-prefix']).trim() &&
+        realpathSync.native(run(['rev-parse', '--absolute-git-dir']).trim()) === gitDir &&
+        (!status || (reverse && status === 'M  ' + meta.path + '\0')),
+      'target-conflict',
+    );
+    const row = run(['apply', '--numstat', '-z', '-'], diff);
+    requireFile(row.replace(/^\d+\t\d+\t/, '') === meta.path + '\0', 'one-file-only');
+    run([...args, '--check', '-'], diff);
+    const indexData = readFileSync(index);
+    return {
+      original,
+      updated,
+      mode,
+      indexData,
+      stat,
+      head: checkout.parse({
+        commit: head,
+        branch,
+        stamp: sha256(
+          JSON.stringify([branch, head, stat.ino, stat.mtimeMs, stat.size, sha256(indexData)]),
+        ),
+      }),
+    };
+  }
+  const { head } = validate();
+  function publish() {
+    const lock = index + '.lock';
+    const temp = join(gitDir, 'rp-index-' + randomBytes(16).toString('hex'));
+    let held: number | undefined = openSync(lock, 'wx', 0o600);
+    let published = false;
+    try {
+      const checked = validate();
+      requireFile(checked.head.stamp === head.stamp, 'target-conflict');
+      writeFileSync(temp, checked.indexData, { flag: 'wx', mode: 0o600 });
+      run([...args, '-'], diff, temp);
+      requireFile(verifyIndex(temp, checked.updated) === checked.mode, 'index-conflict');
+      writeFileSync(held, readFileSync(temp));
+      fsyncSync(held);
+      closeSync(held);
+      held = undefined;
+      requireFile(validate().head.stamp === head.stamp, 'target-conflict');
+      const fd = openSync(path, 'r+');
+      const replace = (bytes: Buffer) => {
+        let offset = 0;
+        while (offset < bytes.length) {
+          const n = writeSync(fd, bytes, offset, bytes.length - offset, offset);
+          requireFile(n > 0, 'verify-checkout');
+          offset += n;
+        }
+        ftruncateSync(fd, bytes.length);
+        fsyncSync(fd);
+      };
+      try {
+        const now = fstatSync(fd);
+        requireFile(
+          now.nlink === 1 &&
+            now.ino === checked.stat.ino &&
+            now.dev === checked.stat.dev &&
+            readFileSync(fd).equals(checked.original),
+          'target-conflict',
+        );
+        try {
+          replace(checked.updated);
+          requireFile(
+            lstatSync(path).ino === now.ino &&
+              fstatSync(fd).nlink === 1 &&
+              readFileSync(path).equals(checked.updated) &&
+              readFileSync(index).equals(checked.indexData),
+            'verify-checkout',
+          );
+          fs.renameSync(lock, index);
+          published = true;
+        } catch (error) {
+          replace(checked.original);
+          throw error;
+        }
+      } finally {
+        closeSync(fd);
+      }
+    } finally {
+      if (held !== undefined) closeSync(held);
+      if (!published) rmSync(lock, { force: true });
+      rmSync(temp, { force: true });
+      rmSync(temp + '.lock', { force: true });
+    }
+  }
+  return { head, publish };
 }
 
 function parse([command, workspace, ...args]: string[]) {
@@ -187,8 +538,20 @@ function parse([command, workspace, ...args]: string[]) {
 }
 
 export async function draftCli(args: string[]) {
+  return withStateDirectory((home) => draftIn(home, args));
+}
+async function draftIn(home: string, args: string[]) {
   const { command, workspace, rev, path, destination, target } = parse(args);
-  const home = stateDirectory();
+  const win = process.platform === 'win32';
+  if (win)
+    requireFile(
+      !target &&
+        (!destination ||
+          (dirname(destination) === home &&
+            /^[a-zA-Z0-9_-]{1,80}\.(patch|diff)$/.test(basename(destination)) &&
+            !/^(?:con|prn|aux|nul|com\d|lpt\d)\./i.test(basename(destination)))),
+      'private-export-required',
+    );
   const { all } = deviceProfile(home);
   const client = draftClient(home, all, workspace);
   const { draftRevision, files, roots } = await client.status(
@@ -206,20 +569,27 @@ export async function draftCli(args: string[]) {
       destination && isAbsolute(destination) && /\.(patch|diff)$/.test(destination),
       'output',
     );
-  const location = destination
-    ? outside(home, roots, dirname(destination), true)
-    : target
-      ? outside(home, roots, target)
-      : undefined;
+  const location = win
+    ? undefined
+    : destination
+      ? outside(home, roots, dirname(destination), true)
+      : target
+        ? outside(home, roots, target)
+        : undefined;
   const changes = files.filter(
     (f) => (path === undefined || f.path === path) && f.before !== f.after,
   );
   requireFile(changes.length || (command === 'draft-diff' && path === undefined), 'no-change');
+  const slot = all.find((p) => p.identity.workspace === workspace);
+  requireFile(slot, 'workspace-binding');
+  if (win && destination) requireFile(changes.length === 1, 'one-file-only');
   const parts: Buffer[] = [];
   let total = 0;
   for (const file of changes) {
     const { original, updated } = await client.change(file, draftRevision);
-    const patch = gitDiff(home, file.path, original, updated);
+    const patch = win
+      ? windowsPatch(file.path, original, updated, patchBinding(slot, draftRevision))
+      : gitDiff(home, file.path, original, updated);
     total += patch.length;
     requireFile(total <= 64 * maxBytes, 'diff-limit');
     if (target) {
@@ -239,6 +609,19 @@ export async function draftCli(args: string[]) {
   requireFile((await client.status()).draftRevision === draftRevision, 'conflict');
   const data = Buffer.concat(parts, total);
   if (destination) {
+    if (win) {
+      // Only publish a new patch inside the device owner's pinned private
+      // directory. No mutation of either checkout by a service account.
+      writeFileSync(destination, data, { flag: 'wx', flush: true });
+      display({
+        workspace,
+        draftRevision,
+        exported: changes.length,
+        length: total,
+        sha256: sha256(data),
+      });
+      return;
+    }
     outside(home, roots, dirname(destination), true);
     localOwner(
       '--local-export',

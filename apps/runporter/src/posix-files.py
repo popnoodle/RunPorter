@@ -436,7 +436,7 @@ def execute(roots, req):
         require("version" in req["ref"], "missing-version")
         if op == "chunk":
             offset = req["offset"]
-            require(type(offset) is int and 0 <= offset and (offset <= 32 * LIMIT or
+            require(type(offset) is int and 0 <= offset and (offset <= 8192 * LIMIT or
                     target.stat.st_size - 262144 <= offset < target.stat.st_size), "limit")
             with target.opened() as fd:
                 data = os.pread(fd, 65536, offset)
@@ -489,7 +489,7 @@ def command(roots, req, jobs):
     if req["op"] == "filter-log":
         return jobs.filtered(req["token"], req["filter"])
     if req["op"] == "poll":
-        return jobs.poll(req["token"], req["cancel"])
+        return jobs.poll(req["token"], req["cancel"], req.get("preview", False))
     job = req["job"]
     name = job["program"]
     folder_name, leaf = os.path.split(name)
@@ -591,7 +591,7 @@ def requests(source, jobs):
     # A single reader owns all buffering after the handshake. Poll the next
     # expiry even between fragments, without a timer thread racing fork().
     data = bytearray()
-    limit = (49 if jobs else 2) * LIMIT
+    limit = (97 if jobs else 2) * LIMIT
     while True:
         wait = jobs.prune() if jobs else None
         if wait is not None and not select.select([source], [], [], wait)[0]:

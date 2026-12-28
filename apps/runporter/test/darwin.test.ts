@@ -19,7 +19,7 @@ import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { fileJournal } from '../src/file-journal.ts';
-import { sendFile, receiveFile, splitFrame } from '../src/file-frames.ts';
+import { sendFile, receiveFile, splitFrame, taskProgress } from '../src/file-frames.ts';
 import { filePolicy, FileFault, type DeviceCommands } from '../src/file-policy.ts';
 import { bindFiles, openFiles, type FileExecutor, type FileResult } from '../src/files.ts';
 import { directory, openTestFiles, openStore } from './file-fixture.ts';
@@ -309,6 +309,46 @@ test(
     await waitForChild(direct, path, new AbortController(), true);
   },
 );
+
+test('live task tails cross authenticated frames only in the active generation', mac, async (t) => {
+  const { open } = setup(t, { live: task('echo first; echo second >&2; sleep 2; echo done', 10) });
+  const files = await open();
+  const identity = {
+    deviceId: files.policy.identity.deviceId,
+    connectionId: randomUUID(),
+    generation: 3,
+  };
+  const requestId = randomUUID();
+  const journal = fileJournal(join(directory(t).dir, 'caller'), files.policy);
+  t.after(() => journal.close());
+  const run = files.run({ action: 'run', task: 'live' }, undefined, { requestId, generation: 3 });
+  const read = (generation: number) =>
+    taskProgress({ ...identity, generation }, journal, requestId, (frame) => {
+      const { header, body } = splitFrame(frame);
+      return receiveFile(
+        { ...identity, generation },
+        files,
+        header,
+        body,
+        new AbortController().signal,
+      );
+    });
+  let seen = false;
+  for (let i = 0; i < 16; i++) {
+    await delay(100);
+    const tail = await read(3);
+    if (tail?.stdout && tail.stderr) {
+      assert.match(Buffer.from(tail.stdout, 'base64').toString(), /first/);
+      assert.match(Buffer.from(tail.stderr, 'base64').toString(), /second/);
+      assert.equal(await read(4), null);
+      seen = true;
+      break;
+    }
+  }
+  await run;
+  assert(seen);
+  assert.equal(await read(3), null);
+});
 
 test(
   'registered task rotates logs, filters before tail and never executes during log lookup',
@@ -701,20 +741,23 @@ test(
     const file = join(root, 'sample');
     writeFileSync(file, 'original\n');
     const service = fileJournal(join(dir, 'service'), spec);
-    const worker = await openStore(spec.roots, 'workspace');
+    t.after(() => service.close());
     let attempts = 0,
       views = 0;
-    const executor = await bindFiles(spec, join(dir, 'device'), async () => ({
-      ...worker,
-      async filterLog(token, filter) {
-        if (!views++) throw new FileFault('busy');
-        return worker.filterLog(token, filter);
-      },
-      async forgetLogs(tokens) {
-        if (!attempts++) throw new FileFault('busy');
-        await worker.forgetLogs(tokens);
-      },
-    }));
+    const executor = await bindFiles(spec, join(dir, 'device'), async () => {
+      const worker = await openStore(spec.roots, 'workspace');
+      return {
+        ...worker,
+        async filterLog(token, filter) {
+          if (!views++) throw new FileFault('busy');
+          return worker.filterLog(token, filter);
+        },
+        async forgetLogs(tokens) {
+          if (!attempts++) throw new FileFault('busy');
+          await worker.forgetLogs(tokens);
+        },
+      };
+    });
     const id = { deviceId: binding.deviceId, generation: 1, connectionId: randomUUID() };
     const active = new AbortController().signal;
     const exchange = (bytes: Buffer) => {

@@ -14,7 +14,9 @@ Codex → request.sock → runporter serve  ← WSS / SSH ← runporter online
                                                        windows-worker → NTFS
 ```
 
-**P0 只支持读取。** 一个 Windows 设备进程绑定一个项目、一对不同 SID 和一个请求入口。支持 list、stat、read、search、batch-read 及 CLI 的只读下载。两端都拒绝写入、删除、补丁、审批绕过、额外读取根、Shell 和构建任务。不要照搬 Mac 的 `darwin-worktree`、`commands`、`--allow-patch` 或 `--task` 示例。
+**本页只配置只读模式。** 一个 Windows 设备进程绑定一个项目、一对不同 SID 和一个请求入口。支持 list、stat、read、search、batch-read 及 CLI 的只读下载。两端都拒绝写入、删除、补丁、审批绕过、额外读取根、Shell 和构建任务。不要照搬 Mac 的 `darwin-worktree`、`commands`、`--allow-patch` 或 `--task` 示例。
+
+如需独立工作区、固定任务和草稿交付，先完成只读验收，再参见[跨设备开发与运维](runporter-workflows.md)。启用实验性构建需要独立的普通账号，原文件账号仍然只读。
 
 ## 1. 准备账号与安装包
 
