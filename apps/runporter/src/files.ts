@@ -1,3 +1,4 @@
+import { openWindows, windowsPrivate, type WindowsAccount } from './windows.ts';
 import { taskLogs } from './task-logs.ts';
 import { budget, cost, paging, windowInfo, windowed, searchInfo, textReader } from './text.ts';
 import { randomUUID } from 'node:crypto';
@@ -136,9 +137,22 @@ const result = (info: FileInfo, data = empty): FileResult => ({ info, data });
 export async function openFiles(
   policy: FilePolicy,
   directory: string,
-  account: AccountSocket | { mode: 'darwin-worktree' },
+  account: AccountSocket | { mode: 'darwin-worktree' } | WindowsAccount,
   home?: string,
+  disconnected?: () => void,
 ) {
+  if (process.platform === 'win32' || policy.windows || 'sid' in account) {
+    requireFile(
+      process.platform === 'win32' && policy.windows && 'sid' in account && home,
+      'windows-account-required',
+    );
+    return bindFiles(
+      policy,
+      directory,
+      () => openWindows(policy.roots, account, home, disconnected),
+      home,
+    );
+  }
   requireFile(policy.worktree === 'mode' in account, 'execution-account-required');
   if ('mode' in account)
     return bindFiles(policy, directory, () => openWorktree(policy.roots), home);
@@ -158,7 +172,10 @@ export async function bindFiles(
     !policy.roots.some((root) => state === root || state.startsWith(root + '/')),
     'state-under-root',
   );
-  const privateRoots = stateLocations(home ? [home, state] : [state]);
+  const privateRoots =
+    process.platform === 'win32' && home
+      ? [windowsPrivate(home).location]
+      : stateLocations(home ? [home, state] : [state]);
   const physical = await start();
   const drafts = policy.isolatedPatches ? draftStore(physical) : undefined;
   const store = drafts?.store ?? physical;
@@ -303,7 +320,21 @@ export async function bindFiles(
           if (error instanceof FileFault && !mutation) continue;
           throw error;
         }
-        const child = await inspect(next.source, mutation);
+        let child;
+        try {
+          child = await inspect(next.source, mutation);
+        } catch (error) {
+          // Only hide unaddressable NTFS children during enumeration. Explicit
+          // requests, stale versions, I/O errors and traversal limits still fail.
+          if (
+            policy.windows &&
+            !mutation &&
+            error instanceof FileFault &&
+            ['hard-link', 'alias', 'unsafe-path', 'explicit-deny'].includes(error.code)
+          )
+            continue;
+          throw error;
+        }
         requireFile(child.metadata.kind !== 'missing', 'conflict');
         await visit(child, path);
       }

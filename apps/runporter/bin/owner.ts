@@ -2,12 +2,12 @@ import { unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { DeviceRegistry } from '../src/registry.ts';
 import {
-  credential,
+  localDeviceId,
+  credentialFile,
   deviceProfile,
-  load,
   register,
   runtimeLock,
-  stateDirectory,
+  withStateDirectory,
 } from '../src/profile.ts';
 import { deviceStatus, runDaemon } from '../src/runtime.ts';
 import { selfRevoke } from '../src/transport.ts';
@@ -27,7 +27,10 @@ export async function ownerCli([command, ...args]: string[]) {
     console.error(ownerUsage);
     return 2;
   }
-  const home = stateDirectory();
+  return withStateDirectory((home) => executeOwner(home, command, args));
+}
+
+async function executeOwner(home: string, command: string, args: string[]) {
   if (command === 'serve' || command === 'online') {
     await runDaemon(command, home, display);
     return 0;
@@ -51,12 +54,13 @@ export async function ownerCli([command, ...args]: string[]) {
         registry.close();
       }
     } else if (command === 'logout' || command === 'self-revoke') {
-      const { deviceId } = load(home, 'credential.json', credential);
+      let deviceId = localDeviceId(home);
       if (command === 'self-revoke') {
         const { config, enrollment } = deviceProfile(home);
+        deviceId = enrollment.deviceId;
         await selfRevoke(config.service, enrollment);
       }
-      unlinkSync(join(home, 'credential.json'));
+      unlinkSync(join(home, credentialFile));
       display({ deviceId, revoked: command === 'self-revoke', registered: false });
     } else return 2;
     return 0;

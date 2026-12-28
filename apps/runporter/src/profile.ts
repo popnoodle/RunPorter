@@ -7,9 +7,11 @@ import {
   openSync,
   readFileSync,
   writeFileSync,
+  existsSync,
 } from 'node:fs';
+import { native, windowsAccount, windowsHome, windowsPrivate } from './windows.ts';
 import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { serviceDialer } from './connection.ts';
@@ -26,6 +28,7 @@ const permission = z.strictObject({
   grant: grant.extend({ deviceId: z.uuid() }),
   roots: z.strictObject({
     workspace: absolute,
+    windows: z.literal(true).optional(),
     readRoots: z.record(z.string(), absolute).optional(),
     outside: z.array(absolute).optional(),
   }),
@@ -67,6 +70,7 @@ const endpoint = z.strictObject({
 });
 const role = access.omit({ subject: true });
 const worker = z.union([
+  windowsAccount,
   z.strictObject({ uid: z.int().refine(validUid), socket: absolute }),
   z.strictObject({ mode: z.literal('darwin-worktree') }),
 ]);
@@ -116,6 +120,23 @@ export function profiles(config: Config) {
     checkLocalRoles(roles.map((entry, i) => ({ ...entry, subject: policies[i].identity.subject })));
   } else {
     const workers = [config.account, ...(config.workspaces ?? []).map((slot) => slot.account)];
+    if (
+      process.platform === 'win32' ||
+      policies.some((p) => p.windows) ||
+      workers.some((w) => 'sid' in w)
+    ) {
+      requireFile(
+        process.platform === 'win32' &&
+          workers.length === 1 &&
+          policies[0].windows &&
+          'sid' in workers[0] &&
+          !!config.service.fingerprint &&
+          config.service.network.mode === 'direct' &&
+          /^wss:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/ws$/.test(config.service.url),
+        'windows-account-required',
+      );
+      return policies;
+    }
     checkWorkerUids(workers.map((w) => ('uid' in w ? w.uid : (process.getuid?.() ?? 0))));
     const sockets = workers.flatMap((w) => ('socket' in w ? [w.socket] : []));
     requireFile(
@@ -125,6 +146,17 @@ export function profiles(config: Config) {
     );
   }
   return policies;
+}
+
+export async function withStateDirectory<T>(use: (home: string) => Promise<T> | T) {
+  if (process.platform !== 'win32') return use(stateDirectory());
+  const home = process.env.RUNPORTER_HOME ?? join(homedir(), '.runporter');
+  const release = await windowsHome(home);
+  try {
+    return await use(home);
+  } finally {
+    await release();
+  }
 }
 
 export function stateDirectory() {
@@ -144,6 +176,10 @@ export function stateDirectory() {
 }
 
 export function privateBytes(path: string) {
+  if (process.platform === 'win32') {
+    const { location } = windowsPrivate(dirname(path));
+    return native('read', [dirname(path), basename(path), location.chain.join(',')]);
+  }
   const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   try {
     const st = fstatSync(fd);
@@ -166,8 +202,59 @@ export function load<T>(home: string, name: string, schema: z.ZodType<T>) {
   );
 }
 
+export const credentialFile = process.platform === 'win32' ? 'credential.dpapi' : 'credential.json';
+// Outside DPAPI only the non-secret ID is available for local control.
+// Older raw DPAPI blobs have no offline ID. Never accept metadata as proof.
+const envelope = z.strictObject({ version: z.literal(1), deviceId: z.uuid(), sealed: z.base64() });
+function storedCredential(home: string) {
+  const bytes = privateBytes(join(home, credentialFile));
+  if (bytes[0] !== 123) return { deviceId: null, bytes };
+  const record = envelope.parse(JSON.parse(bytes.toString()));
+  return { deviceId: record.deviceId, bytes: Buffer.from(record.sealed, 'base64') };
+}
+export function localDeviceId(home: string) {
+  if (process.platform !== 'win32') return readCredential(home).deviceId;
+  windowsPrivate(home);
+  if (!existsSync(join(home, credentialFile))) return null;
+  try {
+    return storedCredential(home).deviceId;
+  } catch {
+    return null;
+  }
+}
+export function readCredential(home: string) {
+  if (process.platform !== 'win32') return load(home, credentialFile, credential);
+  const stored = storedCredential(home);
+  const data = native('unprotect', [], stored.bytes);
+  try {
+    const value = credential.parse(JSON.parse(data.toString()));
+    requireFile(stored.deviceId === null || stored.deviceId === value.deviceId, 'binding');
+    return value;
+  } finally {
+    data.fill(0);
+  }
+}
+
 export function register(home: string, packet: unknown) {
   const value = credential.parse(packet);
+  if (process.platform === 'win32') {
+    windowsPrivate(home);
+    const bytes = Buffer.from(JSON.stringify(value));
+    try {
+      const sealed = native('protect', [], bytes).toString('base64');
+      writeFileSync(
+        join(home, credentialFile),
+        JSON.stringify({ version: 1, deviceId: value.deviceId, sealed }),
+        {
+          flag: 'wx',
+          flush: true,
+        },
+      );
+    } finally {
+      bytes.fill(0);
+    }
+    return { deviceId: value.deviceId };
+  }
   const fd = openSync(
     join(home, 'credential.json'),
     constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
@@ -183,7 +270,7 @@ export function register(home: string, packet: unknown) {
 }
 
 export function deviceProfile(home: string) {
-  const enrollment = load(home, 'credential.json', credential);
+  const enrollment = readCredential(home);
   const config = load(home, 'device.json', deviceConfig);
   const all = profiles(config);
   const policy = all[0];

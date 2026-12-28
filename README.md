@@ -1,8 +1,8 @@
 # RunPorter
 
-简体中文 · [English](README.en.md) · [快速开始](#快速开始) · [接入 Codex](#接入-codex) · [多项目切换](#多项目切换) · [权限与沙箱](docs/runporter-permissions.md) · [跨机实测](docs/runporter-macos.md#第-8-版验收)
+简体中文 · [English](README.en.md) · [快速开始](#快速开始) · [Windows 原生设备](#windows-原生设备) · [接入 Codex](#接入-codex) · [多项目切换](#多项目切换) · [权限与沙箱](docs/runporter-permissions.md) · [跨机实测](docs/runporter-macos.md#第-8-版验收)
 
-**在云端跑 Codex，用自己的 Mac 或 Linux 开发机编译和测试。**
+**在云端跑 Codex，用自己的 Mac 或 Linux 开发机编译和测试，也能只读检索 Windows 项目。**
 
 RunPorter 是一个无界面的远程执行服务。Linux VPS 上的 Codex 可以通过 MCP 读取你授权的源码，用 Mac 上现成的 Clang 和 SDK 运行预先登记的构建任务，再根据报错修改代码。
 
@@ -28,9 +28,19 @@ RunPorter 是一个无界面的远程执行服务。Linux VPS 上的 Codex 可�
 
 原仓库和授权工作树保持原样。服务端拒绝了对 `Makefile`、自定义构建配置和 `.git` 的补丁，设备端拒绝了指向工作区外的符号链接。
 
+## Windows 原生设备
+
+Windows x64 可以将**一个本地 NTFS 项目**以只读方式接入 Linux 服务。支持列目录、查询元数据、按行读取、批量读取、上下文搜索和 CLI 下载。写入、补丁、构建任务和 Shell 均禁用。
+
+1. **安装**　在 Mac 或 Linux 上按[打包步骤](#1-准备两台机器并打包)生成独立包。Windows 安装 Node.js 24 和 x64 .NET 8 SDK。校验归档的 SHA-256，解压到两个运行账号都无法修改的目录，再从解压后的 `runporter` 目录运行 `.\windows\Install.ps1`。
+2. **验证两个普通账号**　分别运行 `node bin/runporter windows-doctor`。两边的 SID 必须不同，均需显示 `standard: true`，管理账号还需显示 `dpapi: true`。用文件账号运行 `node windows/verify.mjs worker <管理账号SID>`，再用管理账号执行脚本打印的命令，确认两边都显示 `PASS`。
+3. **接入 VPS**　按[Windows 配置指南](docs/runporter-windows.md#3-配置-google-vps-服务)登记设备、生成只读策略、设置 SSH 转发并核对 TLS 指纹。管理账号用用户级 DPAPI 保护令牌，文件账号通过双向核验身份的本机命名管道接收请求。VPS 上的 Codex 只需启用[六个只读 MCP 工具](docs/runporter-windows.md#6-在-vps-上验收-cli-和-codex)。
+
+[三端实测](docs/runporter-windows.md#windows-加固后验收记录)中，Mac、Windows 和 Google VPS 上的 Codex 均能读取普通文件并搜索中文路径，访问私有文件和硬链接均被拒绝。已验证提升权限的管理员被拒绝，UAC 未提升管理员会话仍待实测。
+
 ## 快速开始
 
-下面用一个故意编译失败的 C 文件跑通全过程。先让 VPS 上的 CLI 看到错误，再让 Codex 修复，最后在 Mac 上审阅。只想本机试用，可以在第 1 步打包后停下。
+下面以 Google VPS 和 Mac 为例，用一个故意编译失败的 C 文件跑通全过程。先让 VPS 上的 CLI 看到错误，再让 Codex 修复，最后在 Mac 上审阅。只想本机试用，可以在第 1 步打包后停下。
 
 [安装与账号](#2-安装并分配-vps-账号) · [选择项目](#3-选择项目和状态目录) · [设备登记](#4-登记-mac-并配置工作区) · [启动与转发](#5-启动服务和隧道) · [CLI 验证](#6-从-vps-读取文件和失败日志) · [本机审阅](#在-mac-上审阅和应用) · [更新与撤销](#策略更新与撤销) · [排错](#常见问题)
 
@@ -562,7 +572,7 @@ runporter profile remove app
 - **账号与审批**　只把 `request.sock` 交给宿主。密钥、登记凭据和状态目录留在授权工作区外。共享同一入口的会话可见同一份草稿。[审批方式和沙箱范围](docs/runporter-permissions.md)分别设置。已派发的操作不会在重连后自动重放。
 - **构建入口**　用 `patchPaths` 列出允许修改的文件，用 `entryPaths` 声明任务脚本和配置。隔离补丁模式禁止通用命令及产物回写。其他工作区可单独授权 CLI [上传、写入、移动或删除文件](docs/runporter-files.md)，也可显式启用 `exec`。
 - **文件与日志**　MCP 单条响应最多 64 KiB。CLI 整文件传输上限为 1 MiB，隔离补丁可修改最多 8 MiB 的文件。长日志可启用[限额归档](docs/runporter-workspaces.md#构建快照和任务日志)，按关键字或尾部行数查询，无需重新构建。
-- **部署范围**　已验证 [Linux x86_64 多账号隔离](docs/runporter-linux.md)和 [macOS arm64 离线编译](docs/runporter-macos.md)。Mac 可选[同 UID 链接工作树](docs/runporter-workspaces.md#macos-工作树和工具链)，这种模式下管理进程和执行器共享本机身份。Windows 执行后端、macOS 生产多账号部署和公网直接部署尚未验收。
+- **部署范围**　已验证 [Linux x86_64 多账号隔离](docs/runporter-linux.md)和 [macOS arm64 离线编译](docs/runporter-macos.md)。Mac 可选[同 UID 链接工作树](docs/runporter-workspaces.md#macos-工作树和工具链)，这种模式下管理进程和执行器共享本机身份。[Windows x64](docs/runporter-windows.md) 已验证原生只读文件操作。Windows 命令执行、macOS 生产多账号部署和公网直接部署尚未验收。
 
 从旧版升级到[第 8 版文件能力](docs/runporter-workspaces.md#一台设备挂接多个工作区)时，请同步更新服务端和设备端，核对任务的 `entryPaths` 并递增两端策略版本。
 

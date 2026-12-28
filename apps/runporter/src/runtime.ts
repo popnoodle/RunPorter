@@ -1,3 +1,4 @@
+import { windowsStatus, windowsControl } from './windows-control.ts';
 import { once } from 'node:events';
 import { chmodSync, existsSync, lstatSync, unlinkSync } from 'node:fs';
 import { connect, createServer, type Socket } from 'node:net';
@@ -11,7 +12,8 @@ import { serveDraft } from './draft-control.ts';
 import { peerUid } from './peer.ts';
 import {
   profiles,
-  credential,
+  readCredential,
+  localDeviceId,
   deviceProfile,
   load,
   privateBytes,
@@ -84,6 +86,7 @@ export async function control(
   stop: () => void,
   slots: FileExecutor[] = [],
 ) {
+  if (process.platform === 'win32') return windowsControl(home, state, stop);
   const path = join(home, 'control.sock');
   requireFile(Buffer.byteLength(path) <= 100, 'socket-path');
   if (existsSync(path)) {
@@ -142,7 +145,8 @@ export async function control(
 }
 
 export async function deviceStatus(home: string, stop = false) {
-  const { deviceId } = load(home, 'credential.json', credential);
+  if (process.platform === 'win32') return windowsStatus(home, localDeviceId(home), stop);
+  const { deviceId } = readCredential(home);
   const offline = { deviceId, phase: 'offline' };
   const path = join(home, 'control.sock');
   if (!existsSync(path)) return offline;
@@ -192,7 +196,7 @@ async function online(
   const slots: FileExecutor[] = [];
   const closeControl = await control(home, () => state, stop, slots);
   try {
-    const files = await openFiles(policy, join(home, 'history'), config.account, home);
+    const files = await openFiles(policy, join(home, 'history'), config.account, home, stop);
     const extra: Awaited<ReturnType<typeof openFiles>>[] = [];
     try {
       for (const [i, slot] of (config.workspaces ?? []).entries()) {
@@ -228,7 +232,7 @@ async function online(
           if (error instanceof DeviceRefusal) throw error;
         }
         if (signal.aborted) break;
-        state = { deviceId, revision, phase: 'offline' };
+        state = { deviceId, revision, phase: policy.windows ? 'connecting' : 'offline' };
         report({ ...state, retryMs: retry });
         await delay(retry, undefined, { signal }).catch(() => {});
         retry = Math.min(15000, retry * 2);

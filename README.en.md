@@ -1,8 +1,8 @@
 # RunPorter
 
-[简体中文](README.md) · English · [Quick start](#quick-start) · [Connect Codex](#connect-codex) · [Switch projects](#switch-projects) · [Permissions](docs/runporter-permissions.md) · [Cross-machine tests](docs/runporter-macos.md#第-8-版验收)
+[简体中文](README.md) · English · [Quick start](#quick-start) · [Windows](#native-windows-device) · [Connect Codex](#connect-codex) · [Switch projects](#switch-projects) · [Permissions](docs/runporter-permissions.md) · [Cross-machine tests](docs/runporter-macos.md#第-8-版验收)
 
-**Run Codex in the cloud. Build and test on your own Mac or Linux machine.**
+**Run Codex in the cloud. Build and test on your own Mac or Linux machine. Read Windows projects remotely.**
 
 RunPorter is a headless remote execution service. Codex on a Linux VPS can use MCP to read source files you authorize and run a build you registered on your Mac. The build uses the Mac’s Clang toolchain and SDK. Codex can then use the compiler diagnostics to fix the code.
 
@@ -28,9 +28,19 @@ We ran Codex once on the Mac and once on a Google VPS. Both sessions built on th
 
 The original repository and the enrolled worktree stayed unchanged. The service denied patches to `Makefile`, a custom build configuration and `.git`. The device rejected a symbolic link pointing outside the workspace.
 
+## Native Windows device
+
+Connect **one local NTFS project** on Windows x64 to the Linux service in read-only mode. You can list directories, inspect metadata, read lines or batches of files, search with context and download files via the CLI. Writes, patches, build tasks and shell access are disabled.
+
+1. **Install.** [Build the standalone archive](#1-prepare-both-machines-and-build-the-package) on macOS or Linux. Install Node.js 24 and the x64 .NET 8 SDK on Windows. Verify the SHA-256 digest, extract the archive into a directory neither runtime account can modify and run `.\windows\Install.ps1` from the extracted `runporter` directory.
+2. **Verify two standard accounts.** Run `node bin/runporter windows-doctor` as each account. Check for distinct SIDs and `standard: true` on both. The manager also needs `dpapi: true`. Run `node windows/verify.mjs worker <manager-sid>` as the worker, then run the printed command as the manager. Both should print `PASS`.
+3. **Connect to the VPS.** Follow the [Windows guide (Chinese)](docs/runporter-windows.md#3-配置-google-vps-服务) to enroll the device, generate the read-only policy, set up SSH forwarding and verify the TLS fingerprint. The manager protects its token with current-user DPAPI. Both ends of the local named pipe verify the other account’s identity. Enable only the [six read-only MCP tools](docs/runporter-windows.md#6-在-vps-上验收-cli-和-codex) for Codex on the VPS.
+
+In [live tests](docs/runporter-windows.md#windows-加固后验收记录), Codex on Mac, Windows and Google VPS read ordinary files and searched files with Chinese names. All three clients were denied access to private files and hard links. The device rejected an elevated administrator. A session with a UAC-filtered administrator token still needs a live test.
+
 ## Quick start
 
-Use a C file that fails to compile to test the whole workflow. Reproduce the failure from the VPS, let Codex fix it, then review the change on your Mac. For a local smoke test, stop after packaging in step 1.
+The following example uses a Google VPS, a Mac and a C file that fails to compile. Reproduce the failure from the VPS, let Codex fix it, then review the change on your Mac. For a local smoke test, stop after packaging in step 1.
 
 [Accounts](#2-install-and-separate-vps-accounts) · [Project selection](#3-select-a-project-and-state-directory) · [Enrollment](#4-enroll-the-mac-and-configure-the-workspace) · [Service and tunnel](#5-start-the-service-and-tunnel) · [CLI test](#6-read-the-file-and-diagnose-the-failure-from-the-vps) · [Local review](#review-and-apply-on-the-mac) · [Revocation](#update-policy-and-revoke-access) · [Troubleshooting](#troubleshooting)
 
@@ -562,7 +572,7 @@ After pausing with `offline`, check that the certificate is still valid. Repeat 
 - **Accounts and approvals** — Give the host only `request.sock`. Keep keys, enrollment credentials and state directories outside the workspace. Sessions sharing an endpoint can see the same draft. Configure [approvals and sandboxing](docs/runporter-permissions.md) independently. Reconnecting never replays dispatched operations.
 - **Build inputs** — List editable files in `patchPaths` and declare task scripts and configuration in `entryPaths`. Draft mode disables general commands and artifact writeback. Other workspaces can separately authorize [CLI uploads, writes, moves and deletions](docs/runporter-files.md) or explicitly enable `exec`.
 - **Files and logs** — Each MCP response is capped at 64 KiB. Whole-file CLI transfers are limited to 1 MiB. Draft patches support files up to 8 MiB. Enable [bounded log archives](docs/runporter-workspaces.md#构建快照和任务日志) for long builds and filter or tail the logs without rerunning the task.
-- **Deployment** — Tests cover [separate accounts on Linux x86_64](docs/runporter-linux.md) and [offline compilation on macOS arm64](docs/runporter-macos.md). The optional [same-UID Mac worktree](docs/runporter-workspaces.md#macos-工作树和工具链) runs the manager and worker under the same local identity. Windows execution, production deployments with separate macOS accounts and direct public exposure remain unverified.
+- **Deployment** — Tests cover [separate accounts on Linux x86_64](docs/runporter-linux.md) and [offline compilation on macOS arm64](docs/runporter-macos.md). The optional [same-UID Mac worktree](docs/runporter-workspaces.md#macos-工作树和工具链) runs the manager and worker under the same local identity. [Windows x64](docs/runporter-windows.md) has passed read-only NTFS tests. Windows command execution, production deployments with separate macOS accounts and direct public exposure remain unverified.
 
 When upgrading to [file capability version 8](docs/runporter-workspaces.md#一台设备挂接多个工作区), update the service and device together, review each task’s `entryPaths` and increment the policy revision on both sides.
 

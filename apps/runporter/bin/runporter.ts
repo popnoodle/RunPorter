@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { windowsCli } from '../src/windows.ts';
 import { profilesCli, profilesUsage, selectProfile } from './profiles.ts';
 import { mcp, mcpUsage } from './mcp.ts';
 import { migrateProfile } from '../src/profile.ts';
@@ -13,6 +14,26 @@ import { connectAccount } from '../src/peer.ts';
 
 const named = process.argv[2] === '--profile' ? (process.argv.splice(2, 2)[1] ?? '') : undefined;
 const [, , command, uid, path, ...extra] = process.argv;
+if (
+  process.platform === 'win32' &&
+  command &&
+  ![
+    '--help',
+    'help',
+    '-h',
+    'register',
+    'online',
+    'status',
+    'offline',
+    'logout',
+    'self-revoke',
+    'windows-worker',
+    'windows-doctor',
+  ].includes(command)
+) {
+  console.error('Windows supports the read-only device role only.');
+  process.exit(2);
+}
 const caller =
   [
     'mcp',
@@ -99,7 +120,14 @@ async function approvals() {
     socket.destroy();
   }
 }
-if (command === '--help' || command === 'help' || !command) {
+if (command === 'windows-worker' || command === 'windows-doctor') {
+  try {
+    process.exitCode = await windowsCli(process.argv.slice(2));
+  } catch (error) {
+    console.error(error instanceof FileFault ? error.code : 'windows-helper-unavailable');
+    process.exitCode = 1;
+  }
+} else if (command === '--help' || command === '-h' || command === 'help' || !command) {
   displayHelp();
 } else if (command === 'profile') {
   try {
@@ -180,6 +208,12 @@ if (command === '--help' || command === 'help' || !command) {
   }
 }
 function displayHelp() {
+  if (process.platform === 'win32') {
+    console.log(
+      'runporter windows-doctor | windows-worker <pipe> <broker-sid> <NTFS-directory>\nrunporter register | online | status | offline | logout | self-revoke',
+    );
+    return;
+  }
   console.log(
     [
       ownerUsage,

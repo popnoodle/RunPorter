@@ -9,3 +9,6 @@ package-lock.json
 *.yml
 *.html
 *.yaml
+apps/runporter/windows/bin
+apps/runporter/windows/obj
+apps/runporter/windows/out

@@ -6,6 +6,8 @@
 *.local.json
 **/credentials.json
 **/credential.json
+**/credential.dpapi
+.runporter-*/
 **/auth.json
 **/device.json
 **/server.json

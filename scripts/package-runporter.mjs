@@ -89,6 +89,12 @@ try {
       );
     }
   }
+  // Ship reviewed Windows sources only. Never copy local bin/obj or a developer's published DLLs.
+  mkdirSync(join(stage, 'windows'));
+  for (const name of readdirSync(join(source, 'windows'))) {
+    if (/\.(cs|csproj|ps1|mjs)$/.test(name))
+      copyFileSync(join(source, 'windows', name), join(stage, 'windows', name));
+  }
   chmodSync(join(stage, 'bin/runporter'), 0o755);
   mkdirSync(dist, { recursive: true });
   // Ship the narrow lock and sources. Installation never needs a build step.

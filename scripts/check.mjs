@@ -15,7 +15,7 @@ const git = (...args) =>
   });
 
 const files = git('ls-files', '-z').split('\0').filter(Boolean);
-const textFile = /\.(?:md|mjs|cjs|ts|tsx|html|css|json|txt|sh|ps1|py|toml)$/;
+const textFile = /\.(?:md|mjs|cjs|ts|tsx|html|css|json|txt|sh|ps1|py|toml|cs|csproj)$/;
 // Read the index, including partially staged files, in one Git process. Input names
 // are NUL-delimited. Output sizes count bytes, including in non-ASCII text.
 const staged = files.filter((file) => textFile.test(file));
@@ -38,9 +38,9 @@ function nextBlob(file) {
   return blobs.toString('utf8', start, limit);
 }
 const privatePath =
-  /(^|\/)(?:\.local|\.runporter|\.codex|\.ssh|node_modules|dist|coverage)(?:\/|$)|(^|\/)\.env(?:\.|$)|\.local\.json$|\.(?:pem|key|p12|pfx)$/i;
+  /(^|\/)(?:\.local|\.runporter(?:-[a-zA-Z0-9_-]+)?|\.codex|\.ssh|node_modules|dist|coverage)(?:\/|$)|(^|\/)\.env(?:\.|$)|\.local\.json$|\.(?:pem|key|p12|pfx)$/i;
 const privateState =
-  /(?:^|\/)(?:auth|credentials?|device|server)\.json$|\.sqlite(?:-journal|-shm|-wal)?$/i;
+  /(?:^|\/)(?:auth|credentials?|device|server)\.json$|\.dpapi$|\.sqlite(?:-journal|-shm|-wal)?$/i;
 // The one-time enrollment JSON can be pasted into docs or saved under a different name.
 const secretToken =
   /\bsk-(?:ant-)?[A-Za-z0-9_-]{20,}|["']token["']\s*:\s*["'][A-Za-z0-9_-]{43}["']/;
@@ -107,6 +107,8 @@ for (const path of [
   '.env',
   'config/runtime.local.json',
   '.runporter/device.json',
+  '.runporter-win/policy.json',
+  'device/credential.dpapi',
   '.codex/auth.json',
   '.ssh/config',
   'device/credential.json',

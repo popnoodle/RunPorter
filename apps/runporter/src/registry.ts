@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { windowsPrivate } from './windows.ts';
 import { DatabaseSync } from 'node:sqlite';
 
 export type Device = Readonly<{
@@ -27,6 +28,17 @@ export function privateDatabase(
   directory: string,
   name: 'devices.sqlite' | 'files.sqlite' | 'runtime.sqlite',
 ) {
+  if (process.platform === 'win32') {
+    // The guard created and pinned both databases before returning the home.
+    const home = name === 'files.sqlite' ? dirname(directory) : directory;
+    windowsPrivate(home);
+    if (
+      name === 'devices.sqlite' ||
+      (name === 'files.sqlite' && directory !== join(home, 'history'))
+    )
+      throw new Error('Unpinned Windows database');
+    return join(directory, name);
+  }
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const dir = lstatSync(directory);
   const uid = process.getuid?.();

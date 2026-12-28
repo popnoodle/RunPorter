@@ -225,6 +225,7 @@ export type FilePlan = {
   reusable: boolean;
 };
 export type FileRoots = {
+  windows?: true;
   workspace: string;
   readRoots?: Record<string, string>;
   outside?: string[];
@@ -358,6 +359,24 @@ export function takesInput(request: Operation) {
   );
 }
 
+// Both peers reject ambiguous Win32 spellings before any OS call. The
+// worker additionally checks the exact normalized long name on the handle.
+function checkWindowsPath(value: string) {
+  if (value === '.') return;
+  requireFile(
+    value.normalize('NFC') === value &&
+      value
+        .split('/')
+        .every(
+          (name) =>
+            name &&
+            !/[<>"?|]|[ .]$/.test(name) &&
+            !/^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]) *(?:\.|$)/i.test(name),
+        ),
+    'unsafe-path',
+  );
+}
+
 // Each peer compiles its own trusted binding. No filesystem calls or host path
 // normalization here: both peers reason about the device's POSIX path keys.
 export function filePolicy(
@@ -400,6 +419,23 @@ export function filePolicy(
     );
   requireFile(Number.isSafeInteger(revision) && revision > 0, 'revision');
   const workspace = absolute.parse(roots.workspace);
+  const windows = roots.windows === true;
+  if (windows) {
+    requireFile(
+      /^\/[A-Z]\//.test(workspace) &&
+        !enabled &&
+        !roots.outside &&
+        !roots.readRoots &&
+        scope.minSandbox === 'read-only' &&
+        !scope.readRoots.length &&
+        !policy.readRoots.length &&
+        policy.sandbox === 'read-only' &&
+        policy.approvalMode !== 'bypass',
+      'unsafe-windows-policy',
+    );
+    checkWindowsPath(workspace.slice(3));
+    requireFile(!sensitive.test(workspace), 'explicit-deny');
+  }
   const readRoots = Object.entries(roots.readRoots ?? {}).map(([id, root]) => ({
     id,
     root: absolute.parse(root),
@@ -428,9 +464,19 @@ export function filePolicy(
   };
   // Require the same generation of role, physical root and receipt checks.
   const capability = sha256(
-    JSON.stringify({ version: 8, identity, policy, workspace, readRoots, enrolled, enabled }),
+    JSON.stringify({
+      version: 8,
+      identity,
+      policy,
+      workspace,
+      readRoots,
+      enrolled,
+      enabled,
+      windows: roots.windows,
+    }),
   );
   function locate(value: string) {
+    if (windows) checkWindowsPath(value);
     const full = value.startsWith('/') ? value : workspace + '/' + value;
     const internal = inside(workspace, full);
     const relative = internal ? full.slice(workspace.length + 1) || '.' : null;
@@ -439,7 +485,7 @@ export function filePolicy(
     requireFile(root >= 0, 'outside-workspace');
     const ref = { root, path: full.slice(enrolled[root].length + 1) || '.' };
     const common = { path: relative, protected: sensitive.test(full), network: false };
-    if (worktree || patches) requireFile(!common.protected, 'explicit-deny');
+    if (windows || worktree || patches) requireFile(!common.protected, 'explicit-deny');
     const targets = matching.length
       ? matching.map((r) => ({ ...common, readRoot: r.id }))
       : [common];
@@ -454,6 +500,7 @@ export function filePolicy(
     const request = parsed.data;
     const { action } = request;
     const mutation = !readActions.has(action);
+    if (windows) requireFile(!mutation, 'read-only');
     if (action === 'apply_patch') {
       requireFile(!protectedInput?.(request.path), 'protected-build-input');
       requireFile(patches?.includes(request.path), 'patch-disabled');
@@ -596,6 +643,7 @@ export function filePolicy(
   return Object.freeze({
     commandPlan,
     commandPlatform,
+    windows,
     worktree,
     isolatedPatches: !!patches,
     operation,
