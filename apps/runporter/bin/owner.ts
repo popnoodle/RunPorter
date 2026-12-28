@@ -1,5 +1,6 @@
 import { unlinkSync } from 'node:fs';
 import { join } from 'node:path';
+import { configureWindowsServer } from '../src/windows-setup.ts';
 import { DeviceRegistry } from '../src/registry.ts';
 import {
   localDeviceId,
@@ -15,6 +16,7 @@ import { display, readInput } from './request.ts';
 
 export const ownerUsage = [
   'runporter enroll <alias>  (write one device credential to a private pipe)',
+  'runporter configure-windows-server <device-id> </C/project> <caller-uid> <admin-uid> <socket-dir> [port]',
   'runporter serve           (read server.json)',
   'runporter register        (read the device credential from stdin)',
   'runporter online          (read device.json)',
@@ -23,7 +25,11 @@ export const ownerUsage = [
 ].join('\n');
 
 export async function ownerCli([command, ...args]: string[]) {
-  if (args.length !== (command === 'enroll' ? 1 : 0)) {
+  if (
+    command === 'configure-windows-server'
+      ? ![5, 6].includes(args.length)
+      : args.length !== (command === 'enroll' ? 1 : 0)
+  ) {
     console.error(ownerUsage);
     return 2;
   }
@@ -42,7 +48,9 @@ async function executeOwner(home: string, command: string, args: string[]) {
   if (command === 'self-revoke' || command === 'logout') await deviceStatus(home, true);
   const lock = runtimeLock(home);
   try {
-    if (command === 'register') {
+    if (command === 'configure-windows-server') {
+      display(configureWindowsServer(home, args));
+    } else if (command === 'register') {
       if (process.stdin.isTTY) throw new Error('private-pipe');
       display(register(home, JSON.parse((await readInput('-', 4096)).toString())));
     } else if (command === 'enroll') {

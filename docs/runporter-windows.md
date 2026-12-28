@@ -2,6 +2,8 @@
 
 [中文首页](../README.md) · [English overview](../README.en.md#native-windows-device) · [运行包](runporter-headless.md#独立安装) · [文件与日志](runporter-workspaces.md#按行读取与搜索)
 
+如果服务和 Codex 都在本机 Mac，请使用[Mac 直连 Windows 指南](runporter-mac-windows.md)。两条路线共用下面的 Windows 安装与本机自测，SSH 转发方向不同。
+
 本页从空白测试目录开始，让 Google Compute Engine 上的 Codex 读取 Windows 本机 NTFS 文件。无需 WSL、Electron 或在 Windows 上安装 Codex。先用合成文件跑完验收，确认授权范围后再换工程。
 
 ```text

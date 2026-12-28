@@ -2,7 +2,7 @@
 
 [实施计划](runporter-plan.md) · [本机身份与审批](runporter-access.md) · [文件操作](runporter-files.md) · [权限矩阵](runporter-permissions.md#权限验收矩阵)
 
-阶段 2 的 macOS 后端默认关闭。已在 macOS 26.6.2 arm64、本地 APFS、Node 24.22.2 和系统 Python 3.9.6 上验证。服务端可以运行在 Linux 上。尚未部署常驻服务，尚未验收 Intel Mac 或 macOS 多账号端到端流程。
+阶段 2 的 macOS 后端默认关闭。已在 macOS 26.6.2 arm64、本地 APFS、Node 24.22.2 和系统 Python 3.9.6 上验证。服务端可以运行在 Linux 上。尚未部署常驻服务，尚未验收 Intel Mac 或 macOS 设备多账号端到端流程。Mac 作为服务端的独立 UID 验收见[本机 Codex 读取 Windows](runporter-mac-windows.md)。
 
 | 设备授权 | 普通命令 `exec` | 登记任务 `run` |
 | --- | --- | --- |

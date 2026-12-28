@@ -91,7 +91,14 @@ export async function entry(role: 'request' | 'management', uid: number, path: s
     return JSON.parse(value.value);
   }
   try {
-    if ((await receive()).ready !== role) throw new Error('wrong-entry');
+    // A peer that never sends its authenticated greeting must not hang the
+    // caller. Long-running requests have their own deadlines after this.
+    const timer = setTimeout(close, 5000);
+    try {
+      if ((await receive()).ready !== role) throw new Error('wrong-entry');
+    } finally {
+      clearTimeout(timer);
+    }
     async function call(message: object) {
       socket.write(JSON.stringify(message) + '\n');
       for (;;) {

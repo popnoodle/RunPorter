@@ -25,7 +25,7 @@ npm ci --ignore-scripts --omit=dev --omit=optional --no-audit --no-fund
 ./bin/runporter --help
 ```
 
-macOS 可用 `shasum -a 256 -c` 校验。下文以安装到 `/opt/runporter` 并已将其 `bin` 加入 PATH 为例。两端都需要 `/usr/bin/python3`。Linux 沙箱还需要支持非特权用户命名空间、Landlock 和 libseccomp。
+macOS 可用 `shasum -a 256 -c` 校验。下文以安装到 `/opt/runporter` 并已将其 `bin` 加入 PATH 为例。POSIX 两端需要系统 Python 3。macOS 校验本地套接字身份时优先使用受信的 Command Line Tools Python，未安装时使用 `/usr/bin/python3`。Mac 同时运行服务和 Codex 时，参照[直连 Windows 的双机配置](runporter-mac-windows.md)。Linux 沙箱还需要支持非特权用户命名空间、Landlock 和 libseccomp。
 
 ## 登记与启动
 

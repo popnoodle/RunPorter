@@ -167,7 +167,16 @@ if (command === 'windows-worker' || command === 'windows-doctor') {
 } else if (command === 'mcp') {
   process.exitCode = await mcp(process.argv.slice(3));
 } else if (
-  ['enroll', 'register', 'serve', 'online', 'offline', 'logout', 'self-revoke'].includes(command) ||
+  [
+    'enroll',
+    'configure-windows-server',
+    'register',
+    'serve',
+    'online',
+    'offline',
+    'logout',
+    'self-revoke',
+  ].includes(command) ||
   (command === 'status' && process.argv.length === 3)
 ) {
   try {

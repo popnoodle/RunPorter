@@ -11,7 +11,7 @@ RunPorter is a headless remote execution service. Codex on a Linux VPS can use M
 Terminals and CI can use the CLI without a model account. The standalone package has no Electron or model SDK dependency.
 
 > [!IMPORTANT]
-> This version is for controlled testing. The Linux service listens only on loopback. Set up trusted forwarding between machines and test permissions in a disposable repository with synthetic data. The caller receives authorized file contents and task output. A model host may send those results to its provider.
+> This version is for controlled testing. The Mac and Linux services listen only on loopback. Set up trusted forwarding between machines and test permissions in a disposable repository with synthetic data. The caller receives authorized file contents and task output. A model host may send those results to its provider.
 
 ## A build failure across two machines
 
@@ -30,11 +30,14 @@ The original repository and the enrolled worktree stayed unchanged. The service 
 
 ## Native Windows device
 
-Connect **one local NTFS project** on Windows x64 to the Linux service in read-only mode. You can list directories, inspect metadata, read lines or batches of files, search with context and download files via the CLI. Writes, patches, build tasks and shell access are disabled.
+Connect **one local NTFS project** on Windows x64 to a Mac or Linux service in read-only mode. You can list directories, inspect metadata, read lines or batches of files, search with context and download files via the CLI. Writes, patches, build tasks and shell access are disabled.
 
 1. **Install.** [Build the standalone archive](#1-prepare-both-machines-and-build-the-package) on macOS or Linux. Install Node.js 24 and the x64 .NET 8 SDK on Windows. Verify the SHA-256 digest, extract the archive into a directory neither runtime account can modify and run `.\windows\Install.ps1` from the extracted `runporter` directory.
 2. **Verify two standard accounts.** Run `node bin/runporter windows-doctor` as each account. Check for distinct SIDs and `standard: true` on both. The manager also needs `dpapi: true`. Run `node windows/verify.mjs worker <manager-sid>` as the worker, then run the printed command as the manager. Both should print `PASS`.
-3. **Connect to the VPS.** Follow the [Windows guide (Chinese)](docs/runporter-windows.md#3-配置-google-vps-服务) to enroll the device, generate the read-only policy, set up SSH forwarding and verify the TLS fingerprint. The manager protects its token with current-user DPAPI. Both ends of the local named pipe verify the other account’s identity. Enable only the [six read-only MCP tools](docs/runporter-windows.md#6-在-vps-上验收-cli-和-codex) for Codex on the VPS.
+3. **Choose one server.** Use separate enrollments and ports for different installations.
+
+- **Local Mac and Codex.** Follow the [two-machine guide (Chinese)](docs/runporter-mac-windows.md) to initialize the read-only policy with `configure-windows-server` and run `serve` on your Mac. Codex uses the local request socket. Windows connects over reverse SSH forwarding. We verified all six tools, access denials, reconnection and revocation without a VPS.
+- **Google VPS and Codex.** Follow the [Windows guide (Chinese)](docs/runporter-windows.md#3-配置-google-vps-服务) to enroll the device, generate the read-only policy, set up SSH forwarding and verify the TLS fingerprint. The manager protects its token with current-user DPAPI. Both ends of the local named pipe verify the other account’s identity. Enable only the [six read-only MCP tools](docs/runporter-windows.md#6-在-vps-上验收-cli-和-codex) for Codex on the VPS.
 
 In [live tests](docs/runporter-windows.md#windows-加固后验收记录), Codex on Mac, Windows and Google VPS read ordinary files and searched files with Chinese names. All three clients were denied access to private files and hard links. The device rejected an elevated administrator. A session with a UAC-filtered administrator token still needs a live test.
 

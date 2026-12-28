@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { lstatSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import { dirname, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,26 +20,52 @@ export function checkWorkerUids(uids: number[]) {
   );
 }
 
+// On macOS /usr/bin/python3 can launch xcodebuild to discover the SDK.
+// Headless accounts may never complete that step. Use the installed CLT
+// interpreter directly, with no environment override or PATH lookup.
+function peerInterpreter() {
+  const tools = '/Library/Developer/CommandLineTools';
+  const python = tools + '/usr/bin/python3';
+  if (process.platform !== 'darwin' || !existsSync(python)) return '/usr/bin/python3';
+  const executable = realpathSync(python);
+  requireFile(executable.startsWith(tools + '/'), 'untrusted-interpreter');
+  for (let item = executable; item !== '/'; item = dirname(item)) {
+    const stat = lstatSync(item);
+    requireFile(
+      stat.uid === 0 &&
+        !(stat.mode & 0o022) &&
+        (item === executable ? stat.isFile() : stat.isDirectory()),
+      'untrusted-interpreter',
+    );
+  }
+  return executable;
+}
+
 // Only pass a duplicate of the actual accepted/connected fd to the kernel
 // credential reader. It never consumes data or relies on a client-supplied PID.
 export async function peerUid(socket: Socket) {
-  const child = spawn('/usr/bin/python3', ['-I', '-S', '-B', reader], {
+  const child = spawn(peerInterpreter(), ['-I', '-S', '-B', reader], {
     env: { PATH: '/usr/bin:/bin' },
     cwd: '/',
     stdio: ['ignore', 'pipe', 'ignore', socket],
-    timeout: 3000,
   });
   let output = '';
   child.stdout!.on('data', (chunk) => {
     output += chunk;
   });
-  const [code] = await once(child, 'close');
-  const uid = Number(output);
-  requireFile(
-    code === 0 && /^\d+\n$/.test(output) && validUid(uid) && !socket.destroyed,
-    'unverified-peer',
-  );
-  return uid;
+  try {
+    // A launcher may leave a descendant holding stdout even after it exits.
+    const [code] = await once(child, 'close', { signal: AbortSignal.timeout(3000) });
+    const uid = Number(output);
+    requireFile(
+      code === 0 && /^\d+\n$/.test(output) && validUid(uid) && !socket.destroyed,
+      'unverified-peer',
+    );
+    return uid;
+  } finally {
+    child.stdout!.destroy();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+  }
 }
 
 export function checkDirectory(directory: string, uid: number) {

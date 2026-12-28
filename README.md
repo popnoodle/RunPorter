@@ -11,7 +11,7 @@ RunPorter 是一个无界面的远程执行服务。Linux VPS 上的 Codex 可�
 终端和 CI 也可以直接使用 CLI，无需模型账号。独立运行包不依赖 Electron 或模型 SDK。
 
 > [!IMPORTANT]
-> 当前版本用于受控测试。Linux 服务只监听回环地址，跨机连接需要可信转发。请先用临时仓库和合成数据验证授权。调用者能看到获准读取的内容和任务输出，模型宿主可能把这些数据发送给模型服务。
+> 当前版本用于受控测试。Mac 和 Linux 服务都只监听回环地址，跨机连接需要可信转发。请先用临时仓库和合成数据验证授权。调用者能看到获准读取的内容和任务输出，模型宿主可能把这些数据发送给模型服务。
 
 ## 一次跨机修复
 
@@ -30,11 +30,14 @@ RunPorter 是一个无界面的远程执行服务。Linux VPS 上的 Codex 可�
 
 ## Windows 原生设备
 
-Windows x64 可以将**一个本地 NTFS 项目**以只读方式接入 Linux 服务。支持列目录、查询元数据、按行读取、批量读取、上下文搜索和 CLI 下载。写入、补丁、构建任务和 Shell 均禁用。
+Windows x64 可以将**一个本地 NTFS 项目**以只读方式接入 Mac 或 Linux 服务。支持列目录、查询元数据、按行读取、批量读取、上下文搜索和 CLI 下载。写入、补丁、构建任务和 Shell 均禁用。
 
 1. **安装**　在 Mac 或 Linux 上按[打包步骤](#1-准备两台机器并打包)生成独立包。Windows 安装 Node.js 24 和 x64 .NET 8 SDK。校验归档的 SHA-256，解压到两个运行账号都无法修改的目录，再从解压后的 `runporter` 目录运行 `.\windows\Install.ps1`。
 2. **验证两个普通账号**　分别运行 `node bin/runporter windows-doctor`。两边的 SID 必须不同，均需显示 `standard: true`，管理账号还需显示 `dpapi: true`。用文件账号运行 `node windows/verify.mjs worker <管理账号SID>`，再用管理账号执行脚本打印的命令，确认两边都显示 `PASS`。
-3. **接入 VPS**　按[Windows 配置指南](docs/runporter-windows.md#3-配置-google-vps-服务)登记设备、生成只读策略、设置 SSH 转发并核对 TLS 指纹。管理账号用用户级 DPAPI 保护令牌，文件账号通过双向核验身份的本机命名管道接收请求。VPS 上的 Codex 只需启用[六个只读 MCP 工具](docs/runporter-windows.md#6-在-vps-上验收-cli-和-codex)。
+3. **选择服务端**　两种方案选一种即可，使用各自独立的登记和端口。
+
+- **本机 Mac + 本机 Codex**　按[无需 VPS 的双机指南](docs/runporter-mac-windows.md)在 Mac 上运行 `serve`，用 `configure-windows-server` 初始化只读策略。Codex 只连接本机请求套接字，Windows 通过 SSH 反向转发接入。已实测六个只读工具、拒绝访问、重连和撤销。
+- **Google VPS + Codex**　按[Windows 配置指南](docs/runporter-windows.md#3-配置-google-vps-服务)登记设备、生成只读策略、设置 SSH 转发并核对 TLS 指纹。管理账号用用户级 DPAPI 保护令牌，文件账号通过双向核验身份的本机命名管道接收请求。VPS 上的 Codex 只需启用[六个只读 MCP 工具](docs/runporter-windows.md#6-在-vps-上验收-cli-和-codex)。
 
 [三端实测](docs/runporter-windows.md#windows-加固后验收记录)中，Mac、Windows 和 Google VPS 上的 Codex 均能读取普通文件并搜索中文路径，访问私有文件和硬链接均被拒绝。已验证提升权限的管理员被拒绝，UAC 未提升管理员会话仍待实测。
 
