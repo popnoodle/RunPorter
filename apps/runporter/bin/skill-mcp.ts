@@ -1,0 +1,261 @@
+import { z } from 'zod';
+import { fileRequest, FileFault, pagination, requireFile, viewLabel } from '../src/file-policy.ts';
+import { tailView } from '../src/text.ts';
+import { scopePath, selector, selectionManager, skillRegistry } from './skill.ts';
+import { request } from './request.ts';
+import { dispatchBinding } from '../src/local.ts';
+import {
+  binary,
+  gitView,
+  namePattern,
+  picture,
+  walker,
+  walkOptions,
+  type Send,
+} from './skill-views.ts';
+
+const path = z
+  .string()
+  .min(1)
+  .max(4096)
+  .describe('Exact workspace-relative path starting at the selected root.');
+const selected = {
+  selection: z.uuid().describe('Opaque selection returned by runporter_devices for this project.'),
+};
+const at = { ...selected, path };
+const definitions = {
+  devices: [
+    selector,
+    'List trusted devices with {} or select one with target (alias, profile) and optional project. Every discovery invalidates the previous selection.',
+  ],
+  list: [z.strictObject({ ...at, ...pagination }), 'List one directory.'],
+  stat: [z.strictObject(at), 'Get file or directory metadata.'],
+  read: [
+    z.strictObject({
+      ...at,
+      ...pagination,
+      column: pagination.offset,
+      version: z
+        .string()
+        .regex(/^[a-f0-9]{64}$/)
+        .optional(),
+    }),
+    'Read UTF-8 lines. Resume with nextOffset, nextColumn and version.',
+  ],
+  batch_read: [
+    z.strictObject({ ...selected, paths: z.array(path).min(1).max(16), ...pagination }),
+    'Read up to 16 files.',
+  ],
+  search: [
+    z.strictObject({
+      ...at,
+      ...pagination,
+      query: z.string().min(1).max(512),
+      context: z.int().min(0).max(20).optional(),
+    }),
+    'Literal text search with optional context.',
+  ],
+  tree: [
+    z.strictObject({ ...at, ...walkOptions }),
+    'List a bounded directory tree. Repeat the same options with the returned cursor.',
+  ],
+  find: [
+    z.strictObject({ ...at, ...walkOptions, pattern: namePattern }),
+    'Find names recursively with * and ? wildcards. Use exclude for unwanted names. Repeat with cursor.',
+  ],
+  tail: [
+    z.strictObject({
+      ...at,
+      lines: z.int().min(1).max(1000).optional(),
+      filter: z
+        .string()
+        .min(1)
+        .max(256)
+        .regex(/^[^\0\r\n]+$/)
+        .optional(),
+    }),
+    'Read last matching lines of a UTF-8 log. Default 50, bounded scan from EOF.',
+  ],
+  image: [z.strictObject(at), 'Preview a PNG or JPEG file as a bounded thumbnail.'],
+  info: [z.strictObject(selected), 'Read connection facts and any authorized remote system facts.'],
+  git_status: [
+    z.strictObject(selected),
+    'Compare only owner-selected live files against an exported Git HEAD. Not the full index.',
+  ],
+  git_diff: [
+    z.strictObject(at),
+    'Unified diff of one selected file against the approved Git baseline.',
+  ],
+  windows: [z.strictObject(selected), 'List locally shared window labels only.'],
+  window_capture: [
+    z.strictObject({ ...selected, window: viewLabel }),
+    'Ask the local presenter to preview and share one image of the specified window.',
+  ],
+  screenshot: [
+    z.strictObject(selected),
+    'Request a primary-screen image only on explicit user request. Requires separate local preview and approval.',
+  ],
+} as const;
+type Name = keyof typeof definitions;
+
+export function skillTools(profiles: string[], desktop: boolean) {
+  const router = selectionManager(skillRegistry(profiles), async (profile) => {
+    const channel = await request(undefined, undefined, profile);
+    requireFile(channel, 'binding-mismatch');
+    try {
+      return channel.bound;
+    } finally {
+      channel.close();
+    }
+  });
+  const walk = walker();
+  const catalog = (Object.keys(definitions) as Name[])
+    .filter((name) => desktop || !['windows', 'window_capture', 'screenshot'].includes(name))
+    .map((name) => ({
+      name: 'runporter_' + name,
+      description: definitions[name][1],
+      inputSchema: z.toJSONSchema(definitions[name][0], { target: 'draft-7' }),
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    }));
+  async function call(params: Record<string, unknown>, signal: AbortSignal) {
+    const item = catalog.find((t) => t.name === params.name);
+    if (!item) return;
+    const name = item.name.slice('runporter_'.length) as Name;
+    // Even a malformed attempt to switch invalidates any prior authorization.
+    if (name === 'devices')
+      return router.select(params.arguments === undefined ? {} : params.arguments, signal);
+    const parsed = definitions[name][0].safeParse(params.arguments ?? {});
+    if (!parsed.success) return;
+    requireFile('selection' in parsed.data, 'select-project');
+    const args = parsed.data;
+    const { selection, ...fields } = args;
+    const { profile, root, controller, bound } = router.verify(selection);
+    const pinned = dispatchBinding.strip().safeParse(bound);
+    requireFile(pinned.success, 'upgrade-peers');
+    signal = AbortSignal.any([signal, controller.signal]);
+    const endpoint = await request(undefined, undefined, profile);
+    requireFile(endpoint, 'binding-mismatch');
+    const client = endpoint;
+    const check = () => {
+      signal.throwIfAborted();
+      router.verify(selection, client.bound);
+    };
+    signal.addEventListener('abort', client.close, { once: true });
+    // While a user is reviewing a frame there may be no file traffic.
+    const monitor =
+      name === 'window_capture' || name === 'screenshot'
+        ? setInterval(() => {
+            try {
+              check();
+            } catch {
+              controller.abort();
+            }
+          }, 250)
+        : undefined;
+    try {
+      check();
+      const capabilities = client.bound.views;
+      const send: Send = async (op) => {
+        check();
+        const operation = fileRequest.parse(op);
+        scopePath(root, operation.path);
+        if (operation.action === 'read')
+          for (const extra of operation.additional ?? []) scopePath(root, extra);
+        const { result, error, requestId } = await client.call({
+          type: 'file',
+          operation,
+          ifBound: pinned.data,
+        });
+        check();
+        if (error) throw new FileFault(error, 0, requestId);
+        return result;
+      };
+      async function dispatch() {
+        if (name === 'find' || name === 'tree')
+          return walk(selection, root, fields, send, !!capabilities?.typedList);
+        if (name === 'git_status' || name === 'git_diff')
+          return gitView(
+            profile,
+            root,
+            name === 'git_diff'
+              ? scopePath(root, definitions.git_diff[0].parse(args).path)
+              : undefined,
+            send,
+            bound,
+          );
+        if (name === 'image') {
+          const { path } = definitions.image[0].parse(args);
+          requireFile(/\.(png|jpe?g)$/i.test(path), 'unsupported-image');
+          const { info } = await send({ action: 'inspect', view: 'image', path });
+          requireFile(info.kind === 'inspection' && info.result.type === 'image', 'invalid-view');
+          return picture(info.result.jpeg);
+        }
+        if (name === 'tail') {
+          const { path, lines = 50, filter } = definitions.tail[0].parse(args);
+          if (capabilities?.tail)
+            return (await send({ action: 'read', path, tail: lines, filter })).info;
+          const r = await send({ action: 'read', path });
+          const bytes = binary(r);
+          requireFile(r.info.kind === 'content', 'invalid-reply');
+          return tailView(
+            bytes.subarray(-262144),
+            r.info.sha256,
+            bytes.length > 262144,
+            lines,
+            filter,
+          );
+        }
+        if (
+          name === 'windows' ||
+          name === 'screenshot' ||
+          name === 'window_capture' ||
+          name === 'info'
+        ) {
+          if (name === 'info' && !capabilities?.info)
+            return {
+              phase: client.bound.phase,
+              workspace: profile.workspace,
+              system: 'not-shared',
+            };
+          requireFile(name === 'info' || capabilities?.desktop, 'view-disabled');
+          const { info } = await send({
+            action: 'inspect',
+            path: root,
+            view: name,
+            window:
+              name === 'window_capture'
+                ? definitions.window_capture[0].parse(args).window
+                : undefined,
+          });
+          requireFile(info.kind === 'inspection' && info.result.type === name, 'invalid-view');
+          if ('jpeg' in info.result) return picture(info.result.jpeg);
+          return info.result;
+        }
+        const batch = name === 'batch_read' ? definitions.batch_read[0].parse(args) : undefined;
+        const op = batch
+          ? {
+              action: 'read',
+              path: batch.paths[0],
+              additional: batch.paths.slice(1),
+              offset: batch.offset,
+              limit: batch.limit,
+            }
+          : { action: name, ...(name === 'read' ? { offset: 0 } : {}), ...fields };
+        const { info, requestId } = await send(fileRequest.parse(op));
+        requireFile(info.kind !== 'content', 'invalid-reply');
+        return info.kind === 'window' ? { ...info, requestId } : { info, requestId };
+      }
+      const result = await dispatch();
+      const fresh = await client.call({ type: 'binding' });
+      requireFile(fresh.result, 'stale-selection');
+      router.verify(selection, fresh.result);
+      check();
+      return result;
+    } finally {
+      clearInterval(monitor);
+      signal.removeEventListener('abort', client.close);
+      client.close();
+    }
+  }
+  return { catalog, call };
+}

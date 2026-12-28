@@ -1048,3 +1048,74 @@ test(
     assert.equal(readFileSync(file, 'utf8'), 'external\n');
   },
 );
+
+test(
+  'inspection cancellation follows the request ID and discards late image receipts',
+  posix,
+  async (t) => {
+    const { dir } = directory(t);
+    const identity = { subject: 'caller', deviceId: randomUUID(), workspace: 'demo' };
+    const p = filePolicy(
+      { ...identity, minSandbox: 'read-only', maxApprovalMode: 'auto', readRoots: [] },
+      { ...identity, approvalMode: 'auto', sandbox: 'read-only', onAsk: 'deny' },
+      { workspace: '/C/demo', windows: true },
+      3,
+      undefined,
+      {
+        desktop: {
+          project: 'src',
+          window: 'Test',
+          pipe: 'runporter-view-test',
+          ownerSid: 'S-1-5-21-1-2-3-1001',
+        },
+      },
+    );
+    const id = { deviceId: p.identity.deviceId, connectionId: randomUUID(), generation: 7 };
+    const journal = fileJournal(join(dir, 'history'), p);
+    t.after(() => journal.close());
+    const control = new AbortController();
+    const actions: string[] = [];
+    let target = '';
+    await assert.rejects(
+      sendFile(
+        id,
+        journal,
+        { action: 'inspect', view: 'window_capture', path: 'src', window: 'Test' },
+        undefined,
+        async (data) => {
+          const { action, requestId } = splitFrame(data).header as {
+            action: string;
+            requestId: string;
+          };
+          actions.push(action);
+          if (action === 'file') {
+            target = requestId;
+            control.abort();
+          } else assert.equal(requestId, target);
+          const body = Buffer.from(
+            JSON.stringify({
+              kind: 'inspection',
+              result: { type: 'window_capture', jpeg: '/9j/2Q==' },
+            }),
+          );
+          return frame(
+            {
+              ...id,
+              action: 'file-result',
+              format: 'metadata',
+              capability: p.capability,
+              requestId,
+              length: body.length,
+              sha256: sha256(body),
+            },
+            body,
+          );
+        },
+        approvalDesk().caller(123, control.signal),
+      ),
+      /cancelled/,
+    );
+    assert.deepEqual(actions, ['file', 'command-cancel']);
+    assert.equal(journal.status(target)?.state, 'cancelled');
+  },
+);

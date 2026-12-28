@@ -1,10 +1,10 @@
 # RunPorter — 通用跨平台远程设备执行服务
 
-**分阶段实施中，尚未部署。** [RunPorter](../README.md) 基于 CC Desk Tunnel（CCDT）裁剪，计划提供一套可独立安装的设备服务。普通终端、CI、Claude Code、Codex、Antigravity 等都通过相同的接口调用。调用方自行管理模型、登录和对话。RunPorter 管理设备、授权、执行、审计与撤销。无需模型账号、Agent SDK、桌面界面或特定会话管理器。
+**已在受控环境完成跨机部署和验收。** [RunPorter](../README.md) 基于 CC Desk Tunnel（CCDT）裁剪，提供一套可独立安装的设备服务。普通终端、CI、Claude Code、Codex、Antigravity 等都通过相同的接口调用。调用方自行管理模型、登录和对话。RunPorter 管理设备、授权、执行、审计与撤销。无需模型账号、Agent SDK、桌面界面或特定会话管理器。
 
 基线为 [上游 16cdf21](https://github.com/sun168567/cc-desk-tunnel/commit/16cdf217872f76bf4b316f58df5371b3ce59a935)，领先 v0.3.33 共 25 个提交。两者的协议常量均为 38，兼容性由实测确认。RunPorter 的 `main` 收录已合并的阶段成果，保留上游 LICENSE 和 NOTICE。
 
-## 实施进度（2026 年 12 月 26 日）
+## 实施进度
 
 [独立工作区](../apps/runporter/package.json)已完成阶段 1 的原版对照里程碑。阶段 2 已接入[结构化文件操作与路径预检](runporter-files.md)、[本地身份、执行账号与人工审批](runporter-access.md)以及 [Linux](runporter-linux.md) 和 [macOS](runporter-macos.md) 的命令与隔离任务。新协议默认只开放探针。阶段 3 的 POSIX 独立包、阶段 4 的 CLI 和受限 MCP 已可在测试环境运行。见[无界面安装、CLI 与 MCP](runporter-headless.md)。
 
@@ -20,6 +20,20 @@
 | 阶段 2 macOS 命令 | [macOS 执行器](../apps/runporter/src/darwin-command.py)使用独立工作副本、Seatbelt 和进程组监管。预检和实际启动均验证隔离。普通命令与固定任务复用审批、取消和产物回写流程。 | 已验证 macOS 26.6.2 arm64。依赖私有接口，内存按组采样。同 UID 测试夹具未覆盖生产多账号，Intel Mac、Windows 和实时输入尚未验收。 |
 | 阶段 3 无界面运行 | [服务与设备](../apps/runporter/src/runtime.ts)使用独立配置和凭据目录。[打包脚本](../scripts/package-runporter.mjs)生成可脱离仓库安装的运行包，含 Windows 只读设备源码，已在 Linux 完成多账号端到端测试。 | Mac、Windows 和 Google VPS 上的 Codex 已通过 [Windows x64 只读设备跨机验收](runporter-windows.md#windows-加固后验收记录)。保留原仓库的 Desktop 与兼容测试，独立包不依赖 Desktop。 |
 | 阶段 4 CLI 与宿主 | [文件 CLI](../apps/runporter/bin/request.ts)和[受限 MCP](../apps/runporter/bin/mcp.ts)复用请求入口。模拟宿主及[真实 Codex 交互验收](runporter-headless.md#codex-交互验收记录)均通过。 | 真实调用覆盖 Linux 同机和 Linux 到 Mac 跨机读取、单次批准的固定任务及路径拒绝。本机和 Google VPS 上的 Codex 另已通过[隔离写入、Clang 编译与诊断修复](runporter-macos.md#隔离补丁与编译验收)。设备所有者另已在临时 Git 仓库通过[累计导出、撤销与本地应用](runporter-workspaces.md#本地审阅与交付)测试。macOS 生产多账号仍待验收。 |
+
+### Codex Skill 与 Windows 只读验收
+
+Mac 的 Codex 通过[单个受信 MCP 入口](../README.md#codex-skill)连接真实 Windows x64 项目。测试保留独立服务和管理 UID、两个 Windows 标准账号、NTFS 只读限制及额外路径拒绝。桌面测试使用单独的交互用户和[临时测试窗口](runporter-views.md)。
+
+| 检查 | 结果 |
+| --- | --- |
+| 设备和项目 | 中文别名选择、切换两个子项目成功。旧选择、跨项目读取和含越界路径的批量读取被拒绝。 |
+| 只读查询 | 目录树、按名查找、日志尾读、PNG 预览与授权后的设备信息返回成功。受保护路径继续拒绝。 |
+| Git | 两个经批准的样本与导出的 HEAD 比对，均识别为仅换行符差异。未读取仓库索引。重新绑定到其他根目录、工作区或策略的测试被拒绝。 |
+| 请求校验 | 同一条请求连接上，旧代次、旧版本、不同工作区和错误策略摘要均被拒绝，正确绑定可继续读取。无效的选择会撤销前一次选择。 |
+| 图片隔离 | 两端独立包都能在设备侧处理 4000 × 2000 PNG。Windows 真实项目图片通过缩略图接口返回 JPEG。设备端和回执端均检查目录项的属性权限。 |
+| 桌面 | 仅列出共享标签。客户端断开、MCP 取消和无效项目切换均将预览标为已取消。随后可再次查询窗口。首次预览超时未传图，用户再次请求并确认后，Codex 读出与蓝色测试窗口一致的随机数字。主屏幕请求被拒绝，未验收整屏传图。 |
+| 恢复 | 关闭前台程序，撤下临时策略，恢复原服务和设备版本，递增策略版本。关闭测试用 SSH 会话后，Codex 通过正式入口重新选择项目，完成文件属性检查和文件尾读。 |
 
 ### 跨机验收记录
 

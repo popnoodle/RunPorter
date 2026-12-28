@@ -101,6 +101,36 @@ export function checkReceipt(
   id: string,
 ) {
   const r = plan.request;
+  if (info.kind === 'inspection') {
+    valid(r.action === 'inspect' && info.result.type === r.view);
+    if (info.result.type === 'windows')
+      valid(info.result.windows.every((label) => label === policy.views?.desktop?.window));
+    if ('jpeg' in info.result) {
+      const bytes = Buffer.from(info.result.jpeg, 'base64');
+      valid(
+        bytes.length <= 44000 &&
+          bytes[0] === 255 &&
+          bytes[1] === 216 &&
+          bytes[2] === 255 &&
+          bytes.at(-2) === 255 &&
+          bytes.at(-1) === 217 &&
+          bytes.toString('base64') === info.result.jpeg,
+      );
+    }
+  }
+  if (info.kind === 'tail') {
+    valid(
+      r.action === 'read' &&
+        r.tail &&
+        cost(info) <= budget &&
+        !/[\0\uD800-\uDFFF]/u.test(info.text),
+    );
+    const lines = info.text.split('\n');
+    if (!lines.at(-1)) lines.pop();
+    valid(lines.length <= r.tail && (!info.partialScan || info.truncated));
+    if (r.filter)
+      valid(lines.every((line, i) => (i === 0 && info.truncated) || line.includes(r.filter!)));
+  }
   if (info.kind === 'stat') valid(!!info.draftRevision === policy.isolatedPatches);
   if (info.kind === 'discarded')
     valid(r.action === 'discard_draft' && info.draftRevision !== r.draftRevision);
@@ -153,11 +183,13 @@ export function checkReceipt(
   if (info.kind === 'search' && r.action === 'search') checkSearch(policy, r, info);
   if (info.kind === 'list' && r.action === 'list') {
     checkPage(r, info, info.entries.length);
+    valid(r.types ? info.types?.length === info.entries.length : !info.types);
     for (const name of info.entries) {
       valid(!name.includes('/') && name !== '.');
       const path = r.path === '.' ? name : r.path + '/' + name;
       policy.plan({ ...r, path });
       policy.plan({ action: 'read', path });
+      if (r.types) policy.plan({ action: 'stat', path });
     }
   }
 }

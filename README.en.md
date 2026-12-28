@@ -1,6 +1,6 @@
 # RunPorter
 
-[简体中文](README.md) · English · [Quick start](#quick-start) · [Platform support](#platform-support) · [Connect via MCP](#connect-via-mcp) · [Switch projects](#switch-projects) · [Security](#security)
+[简体中文](README.md) · English · [Quick start](#quick-start) · [Platform support](#platform-support) · [Connect via MCP](#connect-via-mcp) · [Codex Skill](#codex-skill) · [Switch projects](#switch-projects) · [Security](#security)
 
 **Give your CLI, CI jobs and AI assistants access to selected projects across devices. Build and test with the tools already installed on each device.**
 
@@ -43,9 +43,9 @@ To connect a device, follow these steps.
 | --- | --- | --- | --- |
 | Linux x86_64 | Service, CLI / MCP, device | File reads and writes, draft patches, builds and tests | [Separate accounts](docs/runporter-headless.md#登记与启动) · [Task isolation](docs/runporter-linux.md) |
 | macOS arm64 | Service, CLI / MCP, device | File reads and writes, draft patches, builds and tests | [Build and fix walkthrough](docs/runporter-build-guide.en.md) · [Task isolation](docs/runporter-macos.md) |
-| Windows x64 | Native read-only device | Search, read and download files from one local NTFS project | [Linux service](docs/runporter-windows.md) · [macOS service](docs/runporter-mac-windows.md) |
+| Windows x64 | Native read-only device | Search, read and download files from one local NTFS project, plus [approved window sharing](docs/runporter-views.en.md) | [Linux service](docs/runporter-windows.md) · [macOS service](docs/runporter-mac-windows.md) |
 
-These are the tested roles and capabilities. Windows devices do not support writes, patches or task execution. Clients on other platforms can use a trusted remote session to access the CLI or MCP process on the service host. The build walkthrough is available in English. The other setup guides are in Chinese.
+These are the tested roles and capabilities. Windows devices do not support writes, patches or task execution. Clients on other platforms can use a trusted remote session to access the CLI or MCP process on the service host. The build walkthrough and window sharing guide are available in English. The other setup guides are in Chinese.
 
 ## Use the CLI
 
@@ -85,16 +85,72 @@ args = ["--profile", "app", "mcp"]
 
 Append `--task build` to expose one registered task or `--allow-patch` to enable draft patches. Both ends must authorize these operations. MCP exposes no general shell, whole-file overwrite or delete tools.
 
-## Switch projects
+## Codex Skill
 
-Each profile records a device, workspace and request endpoint. Once you add other projects with `profile add`, list your bindings and choose a default.
+The standalone archive includes [`$runporter`](apps/runporter/skills/runporter/SKILL.md). Configure each permitted profile as the Codex user. This example assumes the `app` workspace contains `src` and `docs`.
 
 ```sh
-runporter profile list
-runporter profile use app
+runporter skill install
+runporter skill bind app --alias 工作机 --alias office --root src --project 文档=docs
 ```
 
-`--profile` selects a project for one invocation. You can also [select by local project directory](docs/runporter-workspaces.md#按项目选择入口). MCP binds a project at startup, so open a new session after switching. Use separate caller accounts and grants when projects need access isolation.
+The installer uses `$CODEX_HOME/skills/runporter`, defaulting to `~/.codex/skills/runporter`. It refuses to overwrite an existing directory. Move the old Skill outside the discovery paths and preserve local changes before upgrading.
+
+Replace the basic MCP example above in Codex `config.toml` with one trusted server named `runporter`. Remove duplicate endpoints for the same grant. List the allowed profiles explicitly after `--skill`. Keep other tools with direct access to those workspaces out of the same session.
+
+```toml
+[mcp_servers.runporter]
+command = "/opt/runporter/bin/runporter"
+args = ["mcp", "--skill", "app"]
+tool_timeout_sec = 110
+```
+
+Upgrade the caller, service and device together. Each request checks the device, workspace, policy revision, policy digest and connection generation. If you see `upgrade-peers`, upgrade and reselect. Listing devices, switching projects or submitting an invalid selection invalidates the previous choice and cancels pending previews.
+
+Start a new Codex session and try these prompts.
+
+```text
+$runporter devices
+$runporter 工作机 Find *.cs in the project, excluding Library and Temp
+$runporter office 文档 Show two levels of the directory tree
+$runporter app Show the last 20 lines containing error in logs/build.log
+$runporter 工作机 Preview images/icon.png
+```
+
+### Read-only tools
+
+| Purpose | MCP tools and limits |
+| --- | --- |
+| Selection and reads | `runporter_devices`, `list`, `stat`, `read`, `search` and `batch_read`. All names here use the `runporter_` prefix. |
+| Names and directories | `find` accepts `*` and `?`. `tree` defaults to two levels. `depth` is at most 16 and `exclude` matches names. Repeat the same options with the single-use `cursor` to continue. The worker still limits each directory to 1,024 entries. |
+| Log tail | `tail` scans up to 256 KiB from EOF, applies a literal `filter` and returns the last `lines` matches, default 50, maximum 1,000. `partialScan` indicates a bounded suffix. |
+| Images | `image` reads non-interlaced PNG and JPEG files up to 1 MiB and 8 megapixels. The device decodes the file in a disposable process using WebAssembly without host access. Only the JPEG thumbnail (at most 44,000 bytes) travels through the tunnel for this tool. Each MCP response still fits in 64 KiB. |
+| Device information | `info` shares connection facts by default. Set `policy.views` to `{"info":true}` on both peers and increment the policy revision to report OS, architecture, Node version, memory and available disk figures. |
+| Git | `git_status` and `git_diff` compare selected live files to an owner-reviewed commit baseline. Remote requests cannot inspect the index, invoke hooks or open `.git`. |
+| Windows desktop | `windows`, `window_capture` and `screenshot` require [additional sharing permissions](docs/runporter-views.en.md). |
+
+### Git baseline
+
+The owner exports explicitly approved HEAD files from a trusted repository root. Supply absolute paths to the installed helper and Git. Write to a private directory outside the project, review the output and transfer it securely to the caller.
+
+```sh
+umask 077
+node /opt/runporter/bin/git-base.js /usr/bin/git --policy "$HOME/policy.json" --root src main.c util.c > "$HOME/reviewed-base.json"
+runporter skill bind-base app --alias 工作机 --root src --project 文档=docs < "$HOME/reviewed-base.json"
+```
+
+Here the repository root maps to `src` in the workspace. The owner supplies `policy.json` containing only the device’s active `policy` object. Keep the full device configuration, pairing credentials and keys private. Export checks the physical repository path and each file’s `stat` and `read` grants. Bind while the device is online. Re-export and rebind after a device, workspace, repository path or policy change. The checksum checks integrity. Verify provenance through a trusted channel. For legacy baselines, run `unbind` before binding again.
+
+The baseline contains source text. It accepts up to 16 UTF-8 files, 128 KiB each and 512 KiB total. Live file permissions still apply. Line-ending-only changes are reported separately. Re-export after changing commits. Plain `bind` or `unbind` removes the stored baseline. Revocation cannot erase copies already shared with a caller.
+
+## Switch projects
+
+`runporter profile list` shows local bindings. `runporter profile use app` changes the CLI default. `--profile` selects one invocation. You can also [select by local directory](docs/runporter-workspaces.md#按项目选择入口).
+
+- **One workspace**. Each binding requires an explicit `--root` for the default directory. Each `--project NAME=PATH` starts at the workspace root. Chinese and English names are supported. `bind` replaces the entire mapping. Choose `.` only when the entire workspace is intended.
+- **Multiple workspaces**. For another authorized profile run `runporter skill bind api --root src`, change the arguments to `["mcp", "--skill", "app,api"]` and open a new session. Switch with `$runporter api List files` and `$runporter app Search for timeout` without changing the CLI default.
+- **Selection lifetime**. `devices({})` lists endpoints only. Select a single verified match with `{"target":"工作机","project":"文档"}`. Send its `selection` and workspace-relative paths including `root` on file calls. Reselect after discovery, project changes, five minutes, reconnection or configuration changes. Ambiguity, unavailable endpoints and missing or removed mappings prevent selection. There is no fallback to the workspace root.
+- **Isolation**. Every operation rechecks private settings in the caller’s `RUNPORTER_HOME` (default `~/.runporter`). `runporter skill unbind app` clears the mapping. Also update the startup list when removing an endpoint permanently. A recreated profile needs a fresh binding and MCP restart. Skill mode excludes tasks and patches. Separate accounts and grants on both peers enforce isolation between projects. Aliases cannot revoke other clients’ existing permissions.
 
 ## Security
 

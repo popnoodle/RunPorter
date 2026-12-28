@@ -15,14 +15,21 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { serviceDialer } from './connection.ts';
-import { commands, filePolicy, requireFile, sha256, slotBinding } from './file-policy.ts';
+import {
+  inspections,
+  commands,
+  filePolicy,
+  requireFile,
+  sha256,
+  slotBinding,
+} from './file-policy.ts';
 import { access, checkLocalRoles } from './local.ts';
 import { checkDirectory, checkWorkerUids, validUid } from './peer.ts';
 import { grant, scope } from './policy.ts';
 import { privateDatabase } from './registry.ts';
 
 const absolute = z.string().refine(isAbsolute);
-const permission = z.strictObject({
+export const permission = z.strictObject({
   revision: z.int().positive(),
   scope: scope.omit({ subject: true, workspace: true, deviceId: true }),
   grant: grant.extend({ deviceId: z.uuid() }),
@@ -33,6 +40,7 @@ const permission = z.strictObject({
     outside: z.array(absolute).optional(),
   }),
   commands: commands.optional(),
+  views: inspections.optional(),
 });
 // Convert only fully bound drafts. The owner must review the result and install
 // it separately on both sides. Never infer roots or invent a command permission.
@@ -104,9 +112,17 @@ export function compileProfile({
   roots,
   revision,
   commands,
+  views,
 }: z.infer<typeof permission>) {
   const { subject, workspace, deviceId } = grant;
-  return filePolicy({ ...scope, subject, workspace, deviceId }, grant, roots, revision, commands);
+  return filePolicy(
+    { ...scope, subject, workspace, deviceId },
+    grant,
+    roots,
+    revision,
+    commands,
+    views,
+  );
 }
 
 type Config = z.infer<typeof serverConfig> | z.infer<typeof deviceConfig>;
@@ -130,6 +146,8 @@ export function profiles(config: Config) {
           workers.length === 1 &&
           policies[0].windows &&
           'sid' in workers[0] &&
+          policies[0].views?.desktop?.ownerSid !== workers[0].sid &&
+          policies[0].views?.desktop?.pipe !== workers[0].pipe &&
           !!config.service.fingerprint &&
           config.service.network.mode === 'direct' &&
           /^wss:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/ws$/.test(config.service.url),

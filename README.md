@@ -1,6 +1,6 @@
 # RunPorter
 
-简体中文 · [English](README.en.md) · [快速开始](#快速开始) · [平台支持](#平台支持) · [接入 MCP](#接入-mcp) · [多项目切换](#多项目切换) · [权限与安全](#权限与安全)
+简体中文 · [English](README.en.md) · [快速开始](#快速开始) · [平台支持](#平台支持) · [接入 MCP](#接入-mcp) · [Codex Skill](#codex-skill) · [多项目切换](#多项目切换) · [权限与安全](#权限与安全)
 
 **让终端、CI 和 AI 助手按授权访问不同设备上的项目，使用目标设备已有的工具链构建和测试。**
 
@@ -43,7 +43,7 @@ node --test apps/runporter/test/mcp.test.ts
 | --- | --- | --- | --- |
 | Linux x86_64 | 服务端、CLI / MCP、设备端 | 文件读写、隔离补丁、构建与测试 | [多账号配置](docs/runporter-headless.md#登记与启动) · [任务隔离](docs/runporter-linux.md) |
 | macOS arm64 | 服务端、CLI / MCP、设备端 | 文件读写、隔离补丁、构建与测试 | [构建与修复全流程](docs/runporter-build-guide.md) · [任务隔离](docs/runporter-macos.md) |
-| Windows x64 | 原生只读设备端 | 单个本地 NTFS 项目的检索、读取和下载 | [连接 Linux 服务](docs/runporter-windows.md) · [连接 macOS 服务](docs/runporter-mac-windows.md) |
+| Windows x64 | 原生只读设备端 | 单个本地 NTFS 项目的检索、读取、下载和[经确认的窗口共享](docs/runporter-views.md) | [连接 Linux 服务](docs/runporter-windows.md) · [连接 macOS 服务](docs/runporter-mac-windows.md) |
 
 表中列出已实测的角色和能力。Windows 设备端尚未开放写入、补丁或任务执行。其他平台上的客户端可以通过受信的远程会话使用服务主机上的 CLI 或 MCP。
 
@@ -85,16 +85,72 @@ args = ["--profile", "app", "mcp"]
 
 需要构建时可追加 `--task build`，需要隔离补丁时可追加 `--allow-patch`。两端都须授权。MCP 不提供通用 Shell、整文件覆写或删除工具。
 
-## 多项目切换
+## Codex Skill
 
-每个 profile 记录设备、工作区和请求入口。用 `profile add` 添加其他项目后，可以列出所有绑定并设置默认项目。
+独立包提供 [`$runporter`](apps/runporter/skills/runporter/SKILL.md)。用 Codex 的调用账号为每个允许的 profile 配置项目。以下示例假定 `app` 工作区有 `src` 和 `docs`。
 
 ```sh
-runporter profile list
-runporter profile use app
+runporter skill install
+runporter skill bind app --alias 工作机 --alias office --root src --project 文档=docs
 ```
 
-`--profile` 只影响单次调用。也可以[按本地项目目录自动选择](docs/runporter-workspaces.md#按项目选择入口)。MCP 启动时绑定项目，切换后需新开会话。需要隔离访问权限时，给不同项目分配独立调用账号和授权。
+默认安装到 `~/.codex/skills/runporter`，也支持 `$CODEX_HOME/skills/runporter`。遇到同名目录会停止。升级时先把旧 Skill 移到扫描目录外，保留本地修改。
+
+在 Codex 的 `config.toml` 中用下列配置替换上文的普通 MCP 示例。只注册一个名为 `runporter` 的受信入口，移除同一授权的旧入口。`--skill` 后是明确允许的 profile 名单。不要同时给该会话开放其他能直接读取工作区的工具。
+
+```toml
+[mcp_servers.runporter]
+command = "/opt/runporter/bin/runporter"
+args = ["mcp", "--skill", "app"]
+tool_timeout_sec = 110
+```
+
+请将调用端、服务端和设备端一起升级。每次请求都会核对设备、工作区、策略版本、策略摘要和连接代次。收到 `upgrade-peers` 时先升级，再重新选择项目。切换项目、列举设备或提交无效选择都会撤销上次选择并取消进行中的预览。
+
+新开 Codex 会话试用以下请求。
+
+```text
+$runporter devices
+$runporter 工作机 在当前项目里查找 *.cs，忽略 Library 和 Temp
+$runporter office 文档 列出两层目录树
+$runporter app 查看 logs/build.log 最后 20 条含 error 的日志
+$runporter 工作机 查看 images/icon.png
+```
+
+### 只读工具
+
+| 需求 | MCP 工具和限制 |
+| --- | --- |
+| 选择与读取 | `runporter_devices`、`list`、`stat`、`read`、`search`、`batch_read`。以下工具也都有 `runporter_` 前缀。 |
+| 文件名和目录树 | `find` 支持 `*`、`?`，`tree` 默认两层。`depth` 最大 16，`exclude` 按名称排除。分页时保留原参数，传回一次性 `cursor`。单目录仍受执行器 1024 项限制。 |
+| 文件尾部 | `tail` 从末尾最多扫描 256 KiB，先按 `filter` 过滤再取 `lines` 行，默认 50，最多 1000。`partialScan` 表示未扫描整个文件。 |
+| 图片 | `image` 读取授权的 PNG（非交错）和 JPEG，原图最多 1 MiB、800 万像素。设备端独立进程在无宿主接口的 WebAssembly 环境中解码，`image` 只传回最多 44,000 字节的 JPEG 缩略图，MCP 响应仍限 64 KiB。 |
+| 设备信息 | `info` 默认只显示连接信息。在两端的 `policy.views` 设置 `{"info":true}` 并递增授权版本后，返回系统、架构、Node 版本、内存和可用的磁盘容量。 |
+| Git | `git_status` 和 `git_diff` 对照本地审阅的提交基线，仅比较指定文件和当前工作区。不会读取远端索引、执行钩子或开放 `.git`。 |
+| Windows 桌面 | `windows`、`window_capture` 和 `screenshot` 需要额外授权，详见[窗口共享](docs/runporter-views.md)。 |
+
+### Git 基线
+
+由项目所有者在受信仓库根目录中导出明确批准的 HEAD 文件。用真实的安装路径和 Git 绝对路径。将输出放在项目外的私有目录，审阅后通过可信渠道交给调用账号。
+
+```sh
+umask 077
+node /opt/runporter/bin/git-base.js /usr/bin/git --policy "$HOME/policy.json" --root src main.c util.c > "$HOME/reviewed-base.json"
+runporter skill bind-base app --alias 工作机 --root src --project 文档=docs < "$HOME/reviewed-base.json"
+```
+
+此例假设仓库根对应工作区的 `src`。`policy.json` 只包含设备当前启用的 `policy` 对象，由所有者提供。不要复制整份设备配置、配对凭据或私钥。导出时核对当前目录与策略中的实际路径，并逐文件检查 `stat` 和 `read`。绑定时设备须在线。设备、工作区、根目录或策略发生变化后，需要重新导出和绑定。校验和用于检查文件完整性，仍须通过可信渠道核实来源。旧版基线要先 `unbind` 再重新绑定。
+
+基线包含源码，限 16 个 UTF-8 文件、每个 128 KiB、总计 512 KiB。每次查询仍要通过当前文件的授权。仅换行符不同会单列。更换提交后需重新导出。普通 `bind` 或 `unbind` 会移除基线。设备撤权不会删除已交给调用账号的资料。
+
+## 多项目切换
+
+`runporter profile list` 查看本机绑定，`runporter profile use app` 设置 CLI 默认值。`--profile` 只影响一次调用，也可以[按本地目录选择](docs/runporter-workspaces.md#按项目选择入口)。
+
+- **同一工作区**　每次绑定都要用 `--root` 指定默认目录，`--project 名称=路径` 均从工作区根起算。支持中文和英文别名。`bind` 整体替换该 profile 的映射。只有明确希望访问整个工作区时才配置 `.`。
+- **跨工作区**　为另一个已授权 profile 执行 `runporter skill bind api --root src`，将启动参数改为 `["mcp", "--skill", "app,api"]` 并重开会话。随后用 `$runporter api 列出文件` 和 `$runporter app 搜索 timeout` 切换。无需修改 CLI 默认值。
+- **选择有效期**　`devices({})` 只列出入口。用 `{"target":"工作机","project":"文档"}` 选择唯一已验证的入口。文件调用必须同时提交返回的 `selection` 和带 `root` 前缀的工作区相对路径。重新发现、切换、超过五分钟、重连或变更配置后需重新选择。出现歧义、入口不可用、映射丢失或解绑时停止选择，不回退到工作区根。
+- **隔离**　配置保存在调用账号私有的 `RUNPORTER_HOME`（默认 `~/.runporter`），每次操作复核。`runporter skill unbind app` 撤下映射，长期移除须同步更新启动名单。删除再创建 profile 需要重新绑定并重启 MCP。Skill 模式禁用任务和补丁。独立账号和服务端、设备端授权仍是跨项目隔离的基础，项目别名不能撤销其他客户端已有的权限。
 
 ## 权限与安全
 

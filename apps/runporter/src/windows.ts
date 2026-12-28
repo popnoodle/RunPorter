@@ -198,3 +198,41 @@ export async function windowsCli(args: string[]) {
     process.off('SIGTERM', stop);
   }
 }
+
+// One bounded request, through an independently authenticated interactive SID.
+// The desktop process can decline every request. No access to the worker pipe.
+export async function desktopView(id: string, owner: string, query: object, signal?: AbortSignal) {
+  requireFile(!signal?.aborted, 'cancelled');
+  const { executable, options } = host();
+  const child = spawn(executable, [helper, 'view-bridge', pipe.parse(id), sid.parse(owner)], {
+    ...options,
+    stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  const abort = () => {
+    child.kill();
+  };
+  const timer = setTimeout(abort, 95000);
+  signal?.addEventListener('abort', abort, { once: true });
+  try {
+    const exit = once(child, 'close').catch(() => [-1]);
+    child.stdin.on('error', abort);
+    child.stdin.end(JSON.stringify(query) + '\n');
+    let answer = '';
+    for await (const chunk of child.stdout) {
+      answer += chunk.toString('ascii');
+      requireFile(answer.length <= 65536, 'limit');
+    }
+    const [code] = await exit;
+    requireFile(code === 0 && !signal?.aborted, 'view-unavailable');
+    const reply = JSON.parse(Buffer.from(answer.trim(), 'base64').toString('utf8'));
+    requireFile(reply.requestId === (query as { requestId: string }).requestId, 'view-declined');
+    return reply.result;
+  } catch (err) {
+    if (signal?.aborted) throw new FileFault('cancelled');
+    throw err instanceof FileFault ? err : new FileFault('view-unavailable');
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
+    abort();
+  }
+}

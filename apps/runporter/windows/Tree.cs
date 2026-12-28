@@ -208,7 +208,7 @@ internal sealed class Tree : IDisposable
             else
             {
                 long offset = op == "chunk" ? request.GetProperty("offset").GetInt64() : 0;
-                Check(offset >= 0 && offset <= before.Size && offset <= 32 * 1024 * 1024, "limit");
+                Check(offset >= 0 && offset <= before.Size && (offset <= 32 * 1024 * 1024 || offset >= before.Size - 262144), "limit");
                 Check(op == "chunk" || before.Size <= 1024 * 1024, "limit");
                 int size = (int)Math.Min(before.Size - offset, op == "chunk" ? 65536 : 1024 * 1024);
                 var data = new byte[size];

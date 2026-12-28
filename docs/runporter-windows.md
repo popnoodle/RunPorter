@@ -1,6 +1,6 @@
 # Windows x64 原生只读设备
 
-[中文首页](../README.md) · [English overview](../README.en.md#platform-support) · [运行包](runporter-headless.md#独立安装) · [文件与日志](runporter-workspaces.md#按行读取与搜索)
+[中文首页](../README.md) · [English overview](../README.en.md#platform-support) · [运行包](runporter-headless.md#独立安装) · [文件与日志](runporter-workspaces.md#按行读取与搜索) · [可选窗口共享](runporter-views.md)
 
 如果服务和 Codex 都在本机 Mac，请使用[Mac 直连 Windows 指南](runporter-mac-windows.md)。两条路线共用下面的 Windows 安装与本机自测，SSH 转发方向不同。
 
@@ -228,7 +228,9 @@ args = ["--profile", "win-demo", "mcp"]
 enabled_tools = ["runporter_devices", "runporter_list", "runporter_stat", "runporter_read", "runporter_search", "runporter_batch_read"]
 ```
 
-运行 `codex mcp get runporter_win`，检查路径和项目名，再打开新会话。可以试用下面的请求。
+以上是基础 MCP 配置。若使用 [`$runporter` Skill](../README.md#codex-skill)，执行 `runporter skill bind win-demo --alias 工作机 --root src`，将此表改名为 `[mcp_servers.runporter]`，改用 `args = ["mcp", "--skill", "win-demo"]`。按需添加只读工具到 `enabled_tools`，并用 `codex mcp get runporter` 检查。不要保留同一授权的第二个入口。桌面功能另按[窗口共享](runporter-views.md)启用。
+
+使用上面的基础 MCP 时，运行 `codex mcp get runporter_win`，检查路径和项目名，再打开新会话。可以试用下面的请求。
 
 > 只用 runporter_win 的只读 MCP 工具，在设备 win 的 demo 工作区中列出 src，读取 src/hello.txt，然后在 src/测试 file.txt 中搜索 main，附带前后各一行。报告设备状态、文件内容、命中行号和上下文。
 

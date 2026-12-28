@@ -225,6 +225,7 @@ const expectedKind = {
   download: 'content',
   stat: 'stat',
   list: 'list',
+  inspect: 'inspection',
   search: 'search',
   delete: 'deleted',
   move: 'moved',
@@ -477,21 +478,23 @@ export async function sendFile(
     requireFile(!lease.aborted && !caller?.signal.aborted, 'cancelled');
     decision?.check();
     dispatched = true;
-    const cancelCommand = () => {
+    const inspecting = plan.request.action === 'inspect';
+    const cancelActive = () => {
       if (!lease.aborted)
         void send(
           frame({ ...common, action: 'command-cancel', length: 0, sha256: sha256('') }),
         ).catch(() => {});
     };
-    const replyPromise = send(payload, !!commandPlan);
-    if (commandPlan && caller) {
-      caller.signal.addEventListener('abort', cancelCommand, { once: true });
-      caller.started(requestId);
-    }
+    const cancellable = !!commandPlan || inspecting;
+    if (cancellable && caller)
+      caller.signal.addEventListener('abort', cancelActive, { once: true });
+    const replyPromise = send(payload, cancellable);
+    if (cancellable && caller) caller.started(requestId);
     const { message, body } = await replyPromise.finally(() =>
-      caller?.signal.removeEventListener('abort', cancelCommand),
+      caller?.signal.removeEventListener('abort', cancelActive),
     );
     received = true;
+    if (inspecting) requireFile(!caller?.signal.aborted && !lease.aborted, 'cancelled');
     requireFile(message.format !== 'review', 'reply-type');
     if (message.format === 'metadata' && !commandPlan)
       requireFile(body.length <= 65536, 'invalid-output');
@@ -503,9 +506,11 @@ export async function sendFile(
       info.kind ===
         (plan.request.action === 'read' && plan.request.additional
           ? 'batch'
-          : plan.request.action === 'read' && windowed(plan.request)
-            ? 'window'
-            : expectedKind[plan.request.action]) &&
+          : plan.request.action === 'read' && plan.request.tail
+            ? 'tail'
+            : plan.request.action === 'read' && windowed(plan.request)
+              ? 'window'
+              : expectedKind[plan.request.action]) &&
         (info.kind !== 'content' || message.format === 'content'),
       'reply-type',
     );
@@ -540,11 +545,13 @@ export async function sendFile(
     const fault = error instanceof FileFault ? error : new FileFault('preflight-failed');
     const canMutate = plan.mutation && !(plan.request.action === 'run' && plan.request.logId);
     const code =
-      dispatched && fault.requestId !== requestId
-        ? canMutate || !received
-          ? 'unknown'
-          : 'invalid-output'
-        : fault.code;
+      plan.request.action === 'inspect' && (caller?.signal.aborted || lease.aborted)
+        ? 'cancelled'
+        : dispatched && fault.requestId !== requestId
+          ? canMutate || !received
+            ? 'unknown'
+            : 'invalid-output'
+          : fault.code;
     const state =
       code === 'unknown'
         ? 'unknown'

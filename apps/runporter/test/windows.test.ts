@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,6 +15,20 @@ import { runtimeLock } from '../src/profile.ts';
 import { randomUUID } from 'node:crypto';
 import { compileProfile, deviceConfig, profiles, serverConfig } from '../src/profile.ts';
 import { windowsAccount, workerRid } from '../src/windows.ts';
+
+test(
+  'Windows presenter checks exact local authorization before capture',
+  { skip: process.platform !== 'win32' },
+  () => {
+    const script = fileURLToPath(new URL('./windows/presenter.ps1', import.meta.url));
+    const result = execFileSync(
+      join(process.env.SystemRoot!, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      ['-NoProfile', '-NonInteractive', '-File', script],
+      { encoding: 'utf8', timeout: 12000 },
+    );
+    assert.match(result, /Presenter binding tests passed/);
+  },
+);
 
 function fixture() {
   return {

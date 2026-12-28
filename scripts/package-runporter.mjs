@@ -38,7 +38,7 @@ const packages = { '': { ...manifest } };
 function include(module) {
   const key = 'node_modules/' + module;
   if (packages[key]) return;
-  const record = lock.packages[key];
+  const record = lock.packages['apps/runporter/' + key] ?? lock.packages[key];
   if (!record?.integrity || record.link || record.dev)
     throw new Error('Missing locked runtime ' + module);
   packages[key] = record;
@@ -62,13 +62,14 @@ try {
     const shared = folder === 'shared';
     const dir = shared ? join(root, 'apps/server/src') : join(source, folder);
     const files = shared
-      ? ['throttle.ts', 'ssh2-hardening.ts', 'views.ts', 'hosts.ts']
+      ? ['throttle.ts', 'ssh2-hardening.ts', 'views.ts', 'hosts.ts', 'pictures.ts']
       : readdirSync(dir);
     for (const file of files) {
-      if (file.endsWith('.py')) copyFileSync(join(dir, file), join(stage, folder, file));
+      if (file.endsWith('.py') || (folder === 'bin' && file === 'thumbnail.mjs'))
+        copyFileSync(join(dir, file), join(stage, folder, file));
       if (!file.endsWith('.ts')) continue;
       const parent =
-        shared && ['views.ts', 'hosts.ts'].includes(file)
+        shared && ['views.ts', 'hosts.ts', 'pictures.ts'].includes(file)
           ? join(root, 'packages/protocol/src')
           : dir;
       const input = readFileSync(join(parent, file), 'utf8')
@@ -89,6 +90,10 @@ try {
       );
     }
   }
+  const skill = 'skills/runporter';
+  mkdirSync(join(stage, skill, 'agents'), { recursive: true });
+  for (const asset of ['SKILL.md', 'agents/openai.yaml'])
+    copyFileSync(join(source, skill, asset), join(stage, skill, asset));
   // Ship reviewed Windows sources only. Never copy local bin/obj or a developer's published DLLs.
   mkdirSync(join(stage, 'windows'));
   for (const name of readdirSync(join(source, 'windows'))) {
@@ -136,6 +141,33 @@ try {
   });
   if (!help.includes('runporter online') || existsSync(join(stage, 'node_modules/electron')))
     throw new Error('Invalid standalone runtime');
+  // Exercise the pinned Wasm ABI and permission arguments in the extracted
+  // package, where the workspace's development dependencies aren't visible.
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4AWMAAQAABQABNtCI3QAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  const preview = execFileSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      "import { readFileSync } from 'node:fs'; import { thumbnail } from './src/thumbnail.js'; process.stdout.write(Buffer.from(await thumbnail(readFileSync(0)), 'base64'))",
+    ],
+    { cwd: stage, input: png, timeout: 10000, maxBuffer: 44000 },
+  );
+  if (preview.readUInt16BE(0) !== 0xffd8 || preview.readUInt16BE(preview.length - 2) !== 0xffd9)
+    throw Error('Invalid packaged image decoder');
+  if (process.platform !== 'win32') {
+    const home = join(scratch, 'codex');
+    execFileSync(process.execPath, ['bin/runporter', 'skill', 'install'], {
+      cwd: stage,
+      env: { CODEX_HOME: home, PATH: '/usr/bin:/bin' },
+    });
+    for (const asset of ['SKILL.md', 'agents/openai.yaml'])
+      if (!readFileSync(join(home, skill, asset)).equals(readFileSync(join(source, skill, asset))))
+        throw new Error('Invalid bundled skill');
+  }
   copyFileSync(join(scratch, 'bundle.tar.gz'), archive);
   const digest = createHash('sha256').update(readFileSync(archive)).digest('hex');
   writeFileSync(archive + '.sha256', digest + '  runporter-' + version + '.tar.gz\n');

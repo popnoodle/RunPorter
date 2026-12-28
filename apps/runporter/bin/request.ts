@@ -117,15 +117,14 @@ export async function entry(role: 'request' | 'management', uid: number, path: s
   }
 }
 
-export async function request(device?: string, workspace?: string) {
+export async function request(device?: string, workspace?: string, selected = selectedProfile()) {
   const channel = await entry(
     'request',
-    Number(process.env.RUNPORTER_SERVICE_UID),
-    process.env.RUNPORTER_SOCKET ?? '',
+    selected?.uid ?? Number(process.env.RUNPORTER_SERVICE_UID),
+    selected?.socket ?? process.env.RUNPORTER_SOCKET ?? '',
   );
   try {
     const { result: bound } = await channel.call({ type: 'binding' });
-    const selected = selectedProfile();
     if (
       !bound ||
       (selected &&

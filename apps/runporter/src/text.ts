@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { addRange, jsonByteLength } from '../../../packages/protocol/src/views.ts';
+import {
+  logTail,
+  truncateBgLogTail,
+  addRange,
+  jsonByteLength,
+} from '../../../packages/protocol/src/views.ts';
 import { FileFault, maxBytes, requireFile, sha256, type FileRequest } from './file-policy.ts';
 import type { CheckedRef, Metadata, openStore } from './posix-store.ts';
 
@@ -52,7 +57,13 @@ type Store = Awaited<ReturnType<typeof openStore>>;
 type Read = Extract<FileRequest, { action: 'read' }>;
 type Search = Extract<FileRequest, { action: 'search' }>;
 export function windowed(r: Read) {
-  return r.offset !== undefined || r.limit !== undefined || r.column !== undefined || !!r.version;
+  return (
+    !!r.tail ||
+    r.offset !== undefined ||
+    r.limit !== undefined ||
+    r.column !== undefined ||
+    !!r.version
+  );
 }
 
 export function textReader(store: Store, active: () => void) {
@@ -307,4 +318,65 @@ export function textReader(store: Store, active: () => void) {
     };
   }
   return { read, search };
+}
+
+export const tailInfo = z.strictObject({
+  kind: z.literal('tail'),
+  text: z.string(),
+  version: digest,
+  truncated: z.boolean(),
+  partialScan: z.boolean(),
+});
+
+export function tailView(
+  bytes: Buffer,
+  version: string,
+  partialScan: boolean,
+  lines: number,
+  filter?: string,
+) {
+  requireFile(!bytes.includes(0), 'requires-binary-cli');
+  if (partialScan) {
+    const lf = bytes.indexOf(10);
+    if (lf >= 0 && lf < bytes.length - 1) bytes = bytes.subarray(lf + 1);
+    else {
+      requireFile(!filter, 'line-too-large');
+      while ((bytes[0] & 192) === 128) bytes = bytes.subarray(1);
+    }
+  }
+  let text;
+  try {
+    text = new TextDecoder('utf8', { fatal: true }).decode(bytes);
+  } catch {
+    throw new FileFault('requires-binary-cli');
+  }
+  const result = logTail(text, lines, budget, filter);
+  const bounded = truncateBgLogTail(result.text, budget - 512, cost);
+  return {
+    kind: 'tail' as const,
+    text: bounded.text,
+    version,
+    partialScan,
+    truncated: partialScan || !!result.omittedLines || result.truncated || bounded.truncated,
+  };
+}
+
+// Read at most four version-checked chunks from EOF, even on very large logs.
+export async function readTail(
+  store: Store,
+  item: Item,
+  active: () => void,
+  lines: number,
+  filter?: string,
+) {
+  const { size } = item.metadata;
+  const begin = Math.max(0, size - 262144);
+  const parts: Buffer[] = [];
+  for (let offset = begin; offset < size; offset += 65536) {
+    active();
+    const chunk = await store.chunk(item.ref, offset);
+    requireFile(chunk.length === Math.min(65536, size - offset), 'conflict');
+    parts.push(chunk);
+  }
+  return tailView(Buffer.concat(parts), item.ref.version, begin > 0, lines, filter);
 }

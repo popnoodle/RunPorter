@@ -137,7 +137,11 @@ export function fileJournal(directory: string, policy: FilePolicy) {
             identity.workspace,
             identity.revision,
             generation,
-            plan.request.action === 'run' && plan.request.logId ? 'task-log' : plan.request.action,
+            plan.request.action === 'inspect'
+              ? plan.request.view
+              : plan.request.action === 'run' && plan.request.logId
+                ? 'task-log'
+                : plan.request.action,
             plan.source.path,
             plan.destination?.path ?? null,
             bytes,

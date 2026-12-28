@@ -1,6 +1,6 @@
 # 在 Mac 上运行服务和 Codex，读取 Windows 项目
 
-[中文首页](../README.md) · [English](../README.en.md#platform-support) · [Google VPS 路线](runporter-windows.md) · [权限模型](runporter-access.md)
+[中文首页](../README.md) · [English](../README.en.md#platform-support) · [Google VPS 路线](runporter-windows.md) · [权限模型](runporter-access.md) · [可选窗口共享](runporter-views.md)
 
 两台机器即可。Mac 上的 Codex 用本机 MCP 调用 RunPorter，Windows x64 仅开放一个本地 NTFS 项目的只读视图。全程无需 Google VPS、WSL 或 Windows 端的 Codex。
 
@@ -178,7 +178,9 @@ args = ["/opt/runporter/bin/runporter", "--profile", "mac-win", "mcp"]
 enabled_tools = ["runporter_devices", "runporter_list", "runporter_stat", "runporter_read", "runporter_search", "runporter_batch_read"]
 ```
 
-用 `codex mcp get runporter_mac_win` 检查配置，打开新的只读会话。不要传 `--allow-patch` 或 `--task`。可用以下提示逐项核对 MCP 调用记录。
+以上是基础 MCP 配置。若使用 [`$runporter` Skill](../README.md#codex-skill)，用 `runporter skill bind mac-win --alias 工作机 --root src` 绑定目录，将此表改名为 `[mcp_servers.runporter]`，保留 Node 的绝对路径，将参数改为 `args = ["/opt/runporter/bin/runporter", "mcp", "--skill", "mac-win"]`。按需添加只读工具到 `enabled_tools`，并用 `codex mcp get runporter` 检查。不要保留同一授权的第二个入口。桌面功能另按[窗口共享](runporter-views.md)启用。
+
+使用上面的基础 MCP 时，用 `codex mcp get runporter_mac_win` 检查配置，打开新的只读会话。不要传 `--allow-patch` 或 `--task`。可用以下提示逐项核对 MCP 调用记录。
 
 > 只使用 runporter_mac_win，不使用 Shell 或网络工具。查询设备状态，列出 win 的 demo 项目下的 src，查询 src/hello.txt 的元数据并读取正文。在 src 中搜索 main，附前后各一行。批量读取这两个普通文件的第一行。最后分别读取 private/blocked.txt 和 src/linked，报告拒绝原因，遇到拒绝就停止该项。
 

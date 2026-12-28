@@ -1,6 +1,18 @@
 import { openWindows, windowsPrivate, type WindowsAccount } from './windows.ts';
+import { thumbnail } from './thumbnail.ts';
+import { inspection, inspectDevice } from './inspection.ts';
 import { taskLogs } from './task-logs.ts';
-import { budget, cost, paging, windowInfo, windowed, searchInfo, textReader } from './text.ts';
+import {
+  tailInfo,
+  readTail,
+  budget,
+  cost,
+  paging,
+  windowInfo,
+  windowed,
+  searchInfo,
+  textReader,
+} from './text.ts';
 import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -38,6 +50,8 @@ import {
 const hex = z.string().regex(/^[0-9a-f]{64}$/);
 export const fileInfo = z.discriminatedUnion('kind', [
   executed,
+  inspection,
+  tailInfo,
   z.strictObject({
     kind: z.literal('digest'),
     length: z.int().nonnegative().max(maxPatchedBytes),
@@ -62,7 +76,15 @@ export const fileInfo = z.discriminatedUnion('kind', [
     size: z.int().nonnegative(),
     version: hex,
   }),
-  z.strictObject({ kind: z.literal('list'), entries: z.array(z.string()).max(1024), ...paging }),
+  z.strictObject({
+    kind: z.literal('list'),
+    types: z
+      .array(z.enum(['file', 'directory']))
+      .max(1024)
+      .optional(),
+    entries: z.array(z.string()).max(1024),
+    ...paging,
+  }),
   searchInfo,
   windowInfo,
   z.strictObject({
@@ -234,11 +256,12 @@ export async function bindFiles(
       return child;
     }
     const { request, mutation } = plan;
-    const { requestId, generation, signal } = context;
+    const { requestId, generation } = context;
+    let signal = context.signal;
     const checkLease = drafts?.bind(generation);
     const unchanged = request.action === 'apply_patch' ? drafts?.guardPatch() : undefined;
     const frozen = snapshot(request, bytes);
-    const deadline = Date.now() + (reviewing ? 120000 : 30000);
+    const deadline = Date.now() + (reviewing || request.action === 'inspect' ? 120000 : 30000);
     function active() {
       checkLease?.();
       unchanged?.();
@@ -316,6 +339,7 @@ export async function bindFiles(
         try {
           next = mutation ? related({ ...request, path }) : policy.plan({ ...request, path });
           if (request.action === 'list') policy.plan({ action: 'read', path });
+          if (request.action === 'list' && request.types) policy.plan({ action: 'stat', path });
         } catch (error) {
           if (error instanceof FileFault && !mutation) continue;
           throw error;
@@ -385,6 +409,20 @@ export async function bindFiles(
     let removed = 0;
     async function execute(): Promise<FileResult> {
       switch (request.action) {
+        case 'inspect': {
+          if (request.view === 'image') {
+            requireFile(metadata.kind === 'file', 'type');
+            requireFile(metadata.links === 1, 'hard-link');
+            requireFile(metadata.size <= maxBytes, 'image-limit');
+            const jpeg = await thumbnail(await store.read(ref), signal);
+            active();
+            return result({ kind: 'inspection', result: { type: 'image', jpeg } });
+          }
+          requireFile(metadata.kind === 'directory', 'type');
+          const report = await inspectDevice(policy, request, { ...context, signal });
+          active();
+          return result(report);
+        }
         case 'stat': {
           const checked = await inspect(ref, false);
           requireFile(checked.metadata.kind !== 'missing', 'missing');
@@ -429,6 +467,8 @@ export async function bindFiles(
         }
         case 'read':
         case 'download': {
+          if (request.action === 'read' && request.tail)
+            return result(await readTail(store, source, active, request.tail, request.filter));
           if (request.action === 'read' && request.additional) {
             const reader = textReader(store, active);
             const paths = [request.path, ...request.additional];
@@ -452,6 +492,7 @@ export async function bindFiles(
         }
         case 'list': {
           const entries: string[] = [];
+          const types: ('directory' | 'file')[] = [];
           let used = 0,
             seen = 0,
             full = false;
@@ -463,15 +504,20 @@ export async function bindFiles(
               if (child.metadata.kind === 'file' && child.metadata.links !== 1) return;
               if (seen++ < offset) return;
               const name = path.slice(path.lastIndexOf('/') + 1);
-              used += cost(name) + 1;
+              used += cost(name) + 1 + (request.types ? 16 : 0);
               if (used > budget || entries.length >= limit) full = true;
-              else entries.push(name);
+              else {
+                entries.push(name);
+                if (request.types)
+                  types.push(child.metadata.kind === 'directory' ? 'directory' : 'file');
+              }
             },
             () => full,
           );
           return result({
             kind: 'list',
             entries,
+            ...(request.types ? { types } : {}),
             ...(full ? { truncated: true, nextOffset: offset + entries.length } : {}),
           });
         }
@@ -518,18 +564,31 @@ export async function bindFiles(
       version: metadata.version,
       length: frozen.length,
       sha256: sha256(frozen),
-      async commit() {
+      async commit(channel?: AbortSignal) {
         active();
         requireFile(!consumed, 'consumed');
         consumed = true;
         if (!reviewing)
           journal.start(requestId, generation, plan, frozen.length, { executorUid: store.uid });
         let release: (() => void) | undefined;
+        let tracked = false;
         try {
+          if (request.action === 'inspect') {
+            const control = track(context);
+            tracked = true;
+            signal = AbortSignal.any([
+              control,
+              lifetime.signal,
+              ...(signal ? [signal] : []),
+              ...(channel ? [channel] : []),
+            ]);
+            active();
+          }
           if (request.action === 'digest' && !reviewing) release = patchSlots(1);
           if (
             request.action === 'search' ||
             request.action === 'list' ||
+            request.action === 'inspect' ||
             (request.action === 'read' && (request.additional || windowed(request)))
           )
             release = textSlots(1);
@@ -552,12 +611,23 @@ export async function bindFiles(
           );
           return response;
         } catch (error) {
-          const code = error instanceof FileFault ? error.code : 'operation-failed';
+          const code =
+            tracked && signal?.aborted
+              ? 'cancelled'
+              : error instanceof FileFault
+                ? error.code
+                : 'operation-failed';
           const unknown = code === 'unknown' || code === 'executor-unavailable';
           if (code !== 'unknown')
-            journal.finish(requestId, unknown ? 'unknown' : 'failed', code, removed);
+            journal.finish(
+              requestId,
+              unknown ? 'unknown' : code === 'cancelled' ? 'cancelled' : 'failed',
+              code,
+              removed,
+            );
           throw new FileFault(unknown ? 'unknown' : code, removed);
         } finally {
+          if (tracked) untrack(requestId);
           release?.();
         }
       },
@@ -821,7 +891,7 @@ export async function bindFiles(
               );
               throw new FileFault(code);
             }
-            if (!isCommand(plan.request)) return prepared.commit();
+            if (!isCommand(plan.request)) return prepared.commit(channel);
             const control = track(context);
             try {
               return await prepared.commit(

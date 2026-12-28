@@ -80,13 +80,13 @@ internal static class Program
         return true;
     }
 
-    static void VerifyWriter(NamedPipeServerStream pipe, SecurityIdentifier expected)
+    static void VerifyWriter(NamedPipeServerStream pipe, SecurityIdentifier expected, bool presenter = false)
     {
         bool verified = false;
         pipe.RunAsClient(() =>
         {
             using var user = WindowsIdentity.GetCurrent(true);
-            verified = user?.User == expected && Standard(user!);
+            verified = user?.User == expected && (presenter ? !new WindowsPrincipal(user!).IsInRole(WindowsBuiltInRole.Administrator) : Standard(user!));
         });
         Check(verified, "pipe-identity");
     }
@@ -151,7 +151,47 @@ internal static class Program
         }
     }
 
-    static void Bridge(string id, SecurityIdentifier worker, SecurityIdentifier broker)
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool PeekNamedPipe(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, IntPtr buffer,
+        uint size, IntPtr read, out uint available, IntPtr remaining);
+
+    // Only a locally started, visible, unelevated presenter may answer. It
+    // receives no credentials or arbitrary paths. Do not accept worker traffic.
+    static void Present(string id, SecurityIdentifier broker, SecurityIdentifier self)
+    {
+        using var pipe = Listen(id, broker, self);
+        pipe.WaitForConnection();
+        using var input = new StreamReader(pipe, Utf8, false, 4096, true);
+        var challenge = Line(input, 80);
+        VerifyWriter(pipe, broker);
+        Check(challenge != null && Regex.IsMatch(challenge, @"\Arunporter-auth-[a-f0-9]{32}\z"), "pipe-challenge");
+        using (var callback = Connect(challenge!, broker))
+        {
+            Bind(pipe, callback);
+            callback.WriteByte(1);
+            Check(callback.ReadByte() == 1, "pipe-confirm");
+        }
+        var query = Line(input, 4096);
+        Check(query != null, "view-request");
+        Console.WriteLine(Convert.ToBase64String(Utf8.GetBytes(query!)));
+        using var source = new StreamReader(Console.OpenStandardInput(), Utf8, false);
+        // The broker closes the pipe on cancellation. Exit even if the user
+        // is still reviewing the preview, so its UI can withdraw immediately.
+        var answer = Task.Run(() => Line(source, 65536));
+        var deadline = System.Diagnostics.Stopwatch.StartNew();
+        bool done;
+        do {
+            done = answer.Wait(75);
+            Check(deadline.Elapsed.TotalSeconds < 60 &&
+                PeekNamedPipe(pipe.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, out var available, IntPtr.Zero)
+                && available == 0, "view-cancelled");
+        } while (!done);
+        var result = answer.GetAwaiter().GetResult();
+        Check(result != null, "view-closed");
+        pipe.Write(Utf8.GetBytes(result + "\n"));
+    }
+
+    static void Bridge(string id, SecurityIdentifier worker, SecurityIdentifier broker, bool presenter=false)
     {
         using var pipe = Connect(id, worker);
         // Never send a root or request until the actual server also proves
@@ -162,7 +202,7 @@ internal static class Program
             pipe.Write(Utf8.GetBytes(challenge + "\n"));
             callback.WaitForConnection();
             Check(callback.ReadByte() == 1, "pipe-challenge");
-            VerifyWriter(callback, worker);
+            VerifyWriter(callback, worker, presenter);
             Bind(callback, pipe);
             callback.WriteByte(1);
         }
@@ -193,12 +233,25 @@ internal static class Program
                 Console.WriteLine(JsonSerializer.Serialize(new { sid = self.Value, elevated, standard, runtime = Environment.Version.ToString() }));
                 return 0;
             }
-            Check(standard, "standard-account-required");
+
             SecurityIdentifier Peer(string sid)
             {
                 var peer = new SecurityIdentifier(sid);
                 Check(peer.IsAccountSid() && peer != self && peer.Value == sid, "separate-sid-required");
                 return peer;
+            }
+            if (args is ["present", var viewId, var device])
+            {
+                Check(!elevated && Environment.UserInteractive && viewId.StartsWith("runporter-view-", StringComparison.Ordinal), "interactive-required");
+                Present(viewId, Peer(device), self);
+                return 0;
+            }
+            Check(standard, "standard-account-required");
+            if (args is ["view-bridge", var id, var presenter])
+            {
+                Check(id.StartsWith("runporter-view-", StringComparison.Ordinal), "view-id");
+                Bridge(id, Peer(presenter), self, true);
+                return 0;
             }
             switch (args)
             {

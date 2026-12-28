@@ -292,6 +292,13 @@ export async function listenTransport(
           binding: () => ({
             deviceId,
             workspace: files.policy.identity.workspace,
+            policyDigest: files.policy.capability,
+            views: {
+              typedList: true,
+              tail: true,
+              info: !!files.policy.views?.info,
+              desktop: !!files.policy.views?.desktop,
+            },
             alias: registry.lookup(deviceId)?.alias,
             phase: links.get(deviceId)?.phase ?? 'offline',
             revision: files.policy.identity.revision,

@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 import { windowsCli } from '../src/windows.ts';
 import { profilesCli, profilesUsage, selectProfile } from './profiles.ts';
+import { skillCli, skillUsage, skillRegistry } from './skill.ts';
 import { mcp, mcpUsage } from './mcp.ts';
 import { migrateProfile } from '../src/profile.ts';
 import { ownerCli, ownerUsage } from './owner.ts';
 import { draftCli, draftUsage } from './draft.ts';
 import { FileFault } from '../src/file-policy.ts';
 import { DeviceRefusal } from '../src/transport.ts';
-import { display, fileCli, fileUsage, readInput, entry } from './request.ts';
+import { display, fileCli, fileUsage, readInput, entry, request } from './request.ts';
 import { execute, commandUsage } from './command.ts';
 import { createInterface } from 'node:readline';
 import { connectAccount } from '../src/peer.ts';
@@ -61,7 +62,12 @@ if (named !== undefined && !caller) {
   console.error(profilesUsage);
   process.exit(2);
 }
-if (caller) {
+const skillMode = command === 'mcp' && uid === '--skill';
+if (skillMode && named !== undefined) {
+  console.error(mcpUsage);
+  process.exit(2);
+}
+if (caller && !skillMode) {
   try {
     selectProfile(named);
   } catch {
@@ -129,6 +135,24 @@ if (command === 'windows-worker' || command === 'windows-doctor') {
   }
 } else if (command === '--help' || command === '-h' || command === 'help' || !command) {
   displayHelp();
+} else if (command === 'skill') {
+  try {
+    if (uid === 'bind-base') {
+      const bytes = await readInput('-', 512 * 1024);
+      const profile = skillRegistry([path]).current()[0].p;
+      const endpoint = await request(undefined, undefined, profile);
+      if (!endpoint) throw new FileFault('binding-mismatch');
+      try {
+        display(skillCli(['bind', ...process.argv.slice(4)], bytes, endpoint.bound));
+      } finally {
+        endpoint.close();
+      }
+    } else display(skillCli(process.argv.slice(3)));
+  } catch (error) {
+    console.error(error instanceof FileFault ? error.code : 'skill-config-error');
+    console.error(skillUsage);
+    process.exitCode = 2;
+  }
 } else if (command === 'profile') {
   try {
     display(
@@ -228,6 +252,7 @@ function displayHelp() {
       ownerUsage,
       draftUsage,
       profilesUsage,
+      skillUsage,
       fileUsage,
       commandUsage,
       usage,

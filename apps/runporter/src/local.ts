@@ -64,6 +64,23 @@ type Backend = {
   device: () => unknown;
   revoke: () => void;
 };
+export const dispatchBinding = z.strictObject({
+  deviceId: z.uuid(),
+  workspace: z.string().min(1),
+  revision: z.int().positive(),
+  generation: z.int().positive(),
+  policyDigest: z.string().regex(/^[a-f0-9]{64}$/),
+});
+export function checkDispatch(expected: z.infer<typeof dispatchBinding>, current: unknown) {
+  const live = dispatchBinding
+    .extend({ phase: z.literal('verified') })
+    .loose()
+    .safeParse(current);
+  requireFile(
+    live.success && Object.entries(expected).every(([key, value]) => live.data[key] === value),
+    'stale-selection',
+  );
+}
 const request = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('binding') }),
   z.strictObject({
@@ -71,7 +88,12 @@ const request = z.discriminatedUnion('type', [
     operation: commandRequest,
     data: z.string().optional(),
   }),
-  z.strictObject({ type: z.literal('file'), operation: fileRequest, data: z.string().optional() }),
+  z.strictObject({
+    type: z.literal('file'),
+    operation: fileRequest,
+    data: z.string().optional(),
+    ifBound: dispatchBinding.optional(),
+  }),
   z.strictObject({ type: z.literal('status'), requestId: z.uuid() }),
 ]);
 const approval = z.discriminatedUnion('type', [
@@ -154,6 +176,8 @@ export async function listenLocal(options: LocalAccess, backend: Backend) {
             'invalid-input',
           );
         }
+        // No await between this check and acquiring the actual transport lease.
+        if (item.type === 'file' && item.ifBound) checkDispatch(item.ifBound, backend.binding());
         const result = await backend.file(item.operation, input, caller);
         return {
           requestId: result.requestId,

@@ -64,6 +64,23 @@ export const patchDraft = z.strictObject({
   path,
   ifMatch: digest.optional(),
 });
+export const viewLabel = z
+  .string()
+  .min(1)
+  .max(48)
+  .refine((v) => /^[\p{L}\p{N} _.-]+$/u.test(v) && v === v.trim());
+export const inspections = z.strictObject({
+  info: z.literal(true).optional(),
+  desktop: z
+    .strictObject({
+      project: path.refine((p) => !p.startsWith('/')),
+      pipe: z.string().regex(/^runporter-view-[a-z0-9-]{1,52}$/),
+      ownerSid: z.string().regex(/^S-1-5-21-(?:[0-9]+-){3}[1-9][0-9]*$/),
+      window: viewLabel.optional(),
+      screen: z.literal(true).optional(),
+    })
+    .optional(),
+});
 export const fileRequest = z.discriminatedUnion('action', [
   z.strictObject({ action: z.enum(['stat', 'download', 'create']), path }),
   z.strictObject({ action: z.literal('digest'), path }),
@@ -73,7 +90,18 @@ export const fileRequest = z.discriminatedUnion('action', [
     path: z.literal('.'),
     draftRevision: z.uuid(),
   }),
-  z.strictObject({ action: z.literal('list'), path, ...pagination }),
+  z.strictObject({
+    action: z.literal('list'),
+    path,
+    ...pagination,
+    types: z.literal(true).optional(),
+  }),
+  z.strictObject({
+    action: z.literal('inspect'),
+    path,
+    view: z.enum(['image', 'info', 'windows', 'window_capture', 'screenshot']),
+    window: viewLabel.optional(),
+  }),
   z
     .strictObject({
       action: z.literal('read'),
@@ -81,12 +109,25 @@ export const fileRequest = z.discriminatedUnion('action', [
       ...pagination,
       version: digest.optional(),
       column: pagination.offset,
+      tail: z.int().min(1).max(1000).optional(),
+      filter: z
+        .string()
+        .min(1)
+        .max(256)
+        .regex(/^[^\r\n\0]+$/)
+        .optional(),
       additional: z.array(path).max(15).optional(),
     })
-    .refine(
-      (v) =>
-        !v.additional ||
-        (!v.version && !v.column && Buffer.byteLength(JSON.stringify(v.additional)) <= 16384),
+    .refine((v) =>
+      v.tail
+        ? !v.additional &&
+          v.offset === undefined &&
+          v.column === undefined &&
+          v.limit === undefined &&
+          !v.version
+        : !v.filter &&
+          (!v.additional ||
+            (!v.version && !v.column && Buffer.byteLength(JSON.stringify(v.additional)) <= 16384)),
     ),
 
   z.strictObject({
@@ -346,7 +387,7 @@ function buildGuard(config: DeviceCommands) {
 export function buildProtected(path: string, config: DeviceCommands) {
   return buildGuard(config)(path);
 }
-const readActions = new Set(['list', 'stat', 'read', 'search', 'download', 'digest']);
+const readActions = new Set(['inspect', 'list', 'stat', 'read', 'search', 'download', 'digest']);
 export function takesInput(request: Operation) {
   const { action } = request;
   if (request.action === 'exec') return request.input === 'snapshot';
@@ -385,6 +426,7 @@ export function filePolicy(
   roots: FileRoots,
   revision: number,
   commandConfig?: DeviceCommands,
+  viewConfig?: z.infer<typeof inspections>,
 ) {
   const enabled = commands.optional().parse(commandConfig);
   const commandPlatform = enabled?.platform ?? 'linux';
@@ -420,6 +462,16 @@ export function filePolicy(
   requireFile(Number.isSafeInteger(revision) && revision > 0, 'revision');
   const workspace = absolute.parse(roots.workspace);
   const windows = roots.windows === true;
+  const views = inspections.optional().parse(viewConfig);
+  if (views?.desktop)
+    requireFile(
+      windows &&
+        (views.desktop.window || views.desktop.screen) &&
+        [scope.subject, scope.workspace, views.desktop.project].every(
+          (s) => s.length <= 128 && !/[\p{C}\p{Zl}\p{Zp}]/u.test(s),
+        ),
+      'unsafe-desktop-policy',
+    );
   if (windows) {
     requireFile(
       /^\/[A-Z]\//.test(workspace) &&
@@ -465,7 +517,8 @@ export function filePolicy(
   // Require the same generation of role, physical root and receipt checks.
   const capability = sha256(
     JSON.stringify({
-      version: 8,
+      version: 9,
+      views,
       identity,
       policy,
       workspace,
@@ -526,6 +579,24 @@ export function filePolicy(
     } else if (request.action === 'apply_patch') {
       check(source, 'patch');
       check(source, 'write');
+      check(source, 'read');
+    } else if (request.action === 'inspect') {
+      const desktop = views?.desktop;
+      requireFile(
+        !request.path.startsWith('/') &&
+          (request.view === 'image'
+            ? !request.window && /\.(png|jpe?g)$/i.test(request.path)
+            : request.view === 'info'
+              ? views?.info && !request.window
+              : desktop &&
+                request.path === desktop.project &&
+                (request.view === 'window_capture'
+                  ? !!request.window && request.window === desktop.window
+                  : !request.window &&
+                    (request.view === 'screenshot' ? desktop.screen : desktop.window))),
+        'view-disabled',
+      );
+      check(source, 'stat');
       check(source, 'read');
     } else if (request.action === 'digest') {
       check(source, 'read');
@@ -647,6 +718,7 @@ export function filePolicy(
     worktree,
     isolatedPatches: !!patches,
     operation,
+    views,
     identity: Object.freeze(identity),
     capability,
     approvalMode: policy.approvalMode,

@@ -436,7 +436,8 @@ def execute(roots, req):
         require("version" in req["ref"], "missing-version")
         if op == "chunk":
             offset = req["offset"]
-            require(type(offset) is int and 0 <= offset <= 32 * LIMIT, "limit")
+            require(type(offset) is int and 0 <= offset and (offset <= 32 * LIMIT or
+                    target.stat.st_size - 262144 <= offset < target.stat.st_size), "limit")
             with target.opened() as fd:
                 data = os.pread(fd, 65536, offset)
                 require(len(data) == min(65536, max(0, target.stat.st_size - offset)))

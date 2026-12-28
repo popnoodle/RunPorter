@@ -1,18 +1,26 @@
 // A narrow stdio client of the authenticated request socket. It has no access
-// to the administration channel, approvals, device credentials or local files.
+// to the administration channel, approvals, device credentials or arbitrary local files.
 import { z } from 'zod';
 import { budget, cost } from '../src/text.ts';
-import { fileRequest, sha256, pagination, logView, commandRequest } from '../src/file-policy.ts';
+import {
+  fileRequest,
+  FileFault,
+  sha256,
+  pagination,
+  logView,
+  commandRequest,
+} from '../src/file-policy.ts';
+import { skillTools } from './skill-mcp.ts';
 import { request } from './request.ts';
 
-export const mcpUsage = 'runporter mcp [--task <registered-task>] [--allow-patch]';
+export const mcpUsage =
+  'runporter mcp [--task <registered-task>] [--allow-patch]\nrunporter mcp --skill <profile[,profile...]> [--desktop]';
 const version = '2025-11-25';
 const versions = new Set([version, '2025-06-18', '2025-03-26', '2024-11-05']);
 const target = { device: z.string().min(1), workspace: z.string().min(1) };
 const path = z.string().min(1).max(4096).regex(/^[^/]/);
-const empty = z.strictObject({});
 const names = {
-  devices: 'Show this caller’s single authorized device and workspace.',
+  devices: 'Show this authorized device and workspace.',
   list: 'List one authorized directory on the device. Use "." for the workspace root.',
   stat: 'Get file or directory metadata on the device.',
   apply_patch:
@@ -37,7 +45,7 @@ const envelope = z.object({
 type Id = string | number;
 
 function tools(task?: string, patches = false) {
-  const schemas = new Map<Name, z.ZodObject>([['devices', empty]]);
+  const schemas = new Map<Name, z.ZodObject>([['devices', z.strictObject({})]]);
   schemas.set('list', z.strictObject({ ...target, path, ...pagination }));
   schemas.set('stat', z.strictObject({ ...target, path }));
   if (patches)
@@ -129,7 +137,10 @@ function tools(task?: string, patches = false) {
     signal.addEventListener('abort', close, { once: true });
     try {
       signal.throwIfAborted();
-      if (!operation) return { devices: [client.bound] };
+      if (!operation) {
+        const { policyDigest: _localOnly, ...visible } = client.bound;
+        return { devices: [visible] };
+      }
       const { result, error, requestId } = await client.call({
         type: operation.action === 'run' ? 'command' : 'file',
         operation,
@@ -192,16 +203,30 @@ function tools(task?: string, patches = false) {
 }
 
 export async function mcp(args: string[]) {
-  const patches = args.includes('--allow-patch');
+  const skill = args[0] === '--skill';
+  const desktop = args[2] === '--desktop';
+  if (skill && (!args[1] || args.length !== (desktop ? 3 : 2))) {
+    console.error(mcpUsage);
+    return 2;
+  }
+  const patches = !skill && args.includes('--allow-patch');
   if (patches) args = args.toSpliced(args.indexOf('--allow-patch'), 1);
   if (
+    !skill &&
     args.length &&
     (args.length !== 2 || args[0] !== '--task' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(args[1]))
   ) {
     console.error(mcpUsage);
     return 2;
   }
-  const { catalog, call } = tools(args[1], patches);
+  let instance;
+  try {
+    instance = skill ? skillTools(args[1].split(','), desktop) : tools(args[1], patches);
+  } catch {
+    console.error('Invalid RunPorter Skill registry');
+    return 2;
+  }
+  const { catalog, call } = instance;
   const pending = new Map<Id, AbortController>();
   let state: 'new' | 'waiting' | 'ready' = 'new';
   function send(id: Id | null, payload: object) {
@@ -254,10 +279,22 @@ export async function mcp(args: string[]) {
       .then((value) => {
         if (active.signal.aborted) return;
         if (!value) return fail(id, -32602, 'Invalid tool or arguments');
+        if ('type' in value && value.type === 'image')
+          return ok({ content: [value], isError: false });
         ok({ content: [{ type: 'text', text: JSON.stringify(value) }], isError: 'error' in value });
       })
       .catch((error) => {
         if (active.signal.aborted) return;
+        if (skill && error instanceof FileFault && /^[a-zA-Z0-9_-]{1,48}$/.test(error.code))
+          return ok({
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({ error: error.code, requestId: error.requestId }),
+              },
+            ],
+            isError: true,
+          });
         if (error instanceof z.ZodError) return fail(id, -32602, 'Invalid tool arguments');
         ok({ content: [{ type: 'text', text: 'RunPorter unavailable' }], isError: true });
       })

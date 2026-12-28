@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { directory, posix } from './file-fixture.ts';
 
-async function connect(t: TestContext, args: string[] = []) {
-  const cli = fileURLToPath(new URL('../bin/runporter.ts', import.meta.url));
+const cli = fileURLToPath(new URL('../bin/runporter.ts', import.meta.url));
+async function connect(t: TestContext, args: string[] = [], home?: string) {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [cli, 'mcp', ...args],
@@ -13,6 +18,7 @@ async function connect(t: TestContext, args: string[] = []) {
       PATH: '/usr/bin:/bin',
       RUNPORTER_SOCKET: '',
       RUNPORTER_SERVICE_UID: '',
+      ...(home ? { RUNPORTER_HOME: home } : {}),
     },
   });
   const client = new Client({ name: 'fixture', version: '1.0' });
@@ -20,6 +26,86 @@ async function connect(t: TestContext, args: string[] = []) {
   t.after(() => client.close());
   return client;
 }
+test(
+  'Skill is read-only, pins its registry and requires explicit desktop opt-in',
+  posix,
+  async (t) => {
+    const { root } = directory(t);
+    const p = {
+      name: 'app',
+      deviceId: randomUUID(),
+      workspace: 'demo',
+      uid: 123,
+      socket: join(root, 'absent.sock'),
+    };
+    writeFileSync(join(root, 'profiles.json'), JSON.stringify({ profiles: [p] }), { mode: 0o600 });
+    const args = ['--skill', 'app'];
+    const basic = await connect(t, args, root);
+    const desktop = await connect(t, [...args, '--desktop'], root);
+    const expected = [
+      'devices',
+      'list',
+      'stat',
+      'read',
+      'batch_read',
+      'search',
+      'tree',
+      'find',
+      'tail',
+      'image',
+      'info',
+      'git_status',
+      'git_diff',
+    ];
+    for (const client of [basic, desktop]) {
+      const { tools } = await client.listTools();
+      const extra = client === desktop ? ['windows', 'window_capture', 'screenshot'] : [];
+      assert.deepEqual(
+        tools.map((tool) => tool.name).sort(),
+        [...expected, ...extra].map((name) => 'runporter_' + name).sort(),
+      );
+      assert(
+        tools.every((tool) => tool.annotations?.readOnlyHint && !tool.annotations.destructiveHint),
+      );
+      for (const args of [
+        { target: 'app', socket: p.socket },
+        { profile: 'app' },
+        { deviceId: p.deviceId },
+      ]) {
+        await assert.rejects(client.callTool({ name: 'runporter_devices', arguments: args }));
+      }
+      await assert.rejects(
+        client.callTool({
+          name: 'runporter_read',
+          arguments: { path: 'a', device: 'app', workspace: 'demo' },
+        }),
+      );
+      const forged = await client.callTool({
+        name: 'runporter_read',
+        arguments: { path: 'a', selection: randomUUID() },
+      });
+      assert(forged.isError);
+      assert.match(JSON.stringify(forged.content), /select-project/);
+      const unavailable = await client.callTool({
+        name: 'runporter_devices',
+        arguments: { target: 'app' },
+      });
+      assert(unavailable.isError);
+      assert.match(JSON.stringify(unavailable.content), /discovery-incomplete/);
+    }
+    await assert.rejects(
+      basic.callTool({ name: 'runporter_screenshot', arguments: { selection: randomUUID() } }),
+    );
+    for (const flag of [['--allow-patch'], ['--task', 'build'], ['--desktop', '--allow-patch']]) {
+      const run = spawnSync(process.execPath, [cli, 'mcp', ...args, ...flag], {
+        env: { RUNPORTER_HOME: root },
+        stdio: 'ignore',
+        timeout: 10000,
+      });
+      assert.equal(run.status, 2);
+    }
+  },
+);
 test('MCP exposes only structured reads and never accepts caller identity, source files or arbitrary commands', async (t) => {
   const client = await connect(t);
   const { tools } = await client.listTools();
@@ -47,6 +133,21 @@ test('MCP exposes only structured reads and never accepts caller identity, sourc
   for (const name of ['runporter_exec', 'runporter_run', 'runporter_write', 'runporter_approve']) {
     await assert.rejects(client.callTool({ name, arguments: {} }));
   }
+  for (const args of [
+    { target: '../dev' },
+    { project: '' },
+    { uid: 123 },
+    { socket: '/tmp/s' },
+    { profile: 'other' },
+  ]) {
+    await assert.rejects(client.callTool({ name: 'runporter_devices', arguments: args }));
+  }
+  await assert.rejects(
+    client.callTool({
+      name: 'runporter_devices',
+      arguments: { target: '工作机', project: '文档' },
+    }),
+  );
   const reply = await client.callTool({ name: 'runporter_devices', arguments: {} });
   assert.equal(reply.isError, true);
 });
