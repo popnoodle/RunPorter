@@ -45,7 +45,7 @@ To connect a device, follow these steps.
 | macOS arm64 | Service, CLI / MCP, device | File reads and writes, draft patches, builds and tests | [Build and fix walkthrough](docs/runporter-build-guide.en.md) · [Task isolation](docs/runporter-macos.md) |
 | Windows x64 | Native device, read-only by default | Independent NTFS workspaces, optional drafts, experimental fixed builds and [approved window sharing](docs/runporter-views.en.md) | [Linux service](docs/runporter-windows.md) · [macOS service](docs/runporter-mac-windows.md) |
 
-The Windows file worker remains read-only. Isolated builds require another standard account. Native Go compilation was verified. On the test machine MSVC, Node and .NET failed to initialize inside the unattended sandbox. Unity remains unverified. Other clients can use a trusted remote session on the service host.
+The Windows file worker stays read-only. A separate standard account runs isolated background builds. Go, MSVC, Node, offline .NET 8 and [Unity C# script compilation](docs/runporter-workflows.en.md#csharp) were tested. Custom editor directories are supported through a local reference import. Unity 2022.3.12f1 and C# 9.0 passed the compile and repair workflow. Full Editor and Player builds remain unverified. Other clients can use a trusted remote session on the service host.
 
 ## Background jobs and devices
 

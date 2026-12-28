@@ -13,6 +13,9 @@ internal sealed class Tree : IDisposable
     readonly List<SafeFileHandle> pins = new();
     internal IReadOnlyList<SafeFileHandle> Handles => pins;
     internal enum StateAccess { Inspect, Read, Database }
+    internal SafeFileHandle ToolFile(string name) =>
+        Child(pins[^1], name, prefix[2..] + "\\" + name, read: true, directory: false);
+    internal List<string> ToolNames() => List(pins[^1], 2048, true);
     internal SafeFileHandle StateFile(string name, StateAccess mode) =>
         Child(pins[^1], name, prefix[2..] + "\\" + name,
             read: mode != StateAccess.Inspect, directory: false, security: true,
@@ -128,7 +131,7 @@ internal sealed class Tree : IDisposable
     }
 
     // FILE_ID_BOTH_DIR_INFO. Use a fresh directory handle per enumeration.
-    static List<string> List(SafeFileHandle h, int maxEntries)
+    static List<string> List(SafeFileHandle h, int maxEntries, bool strict = false)
     {
         var names = new List<string>();
         var buffer = new byte[65536];
@@ -155,6 +158,11 @@ internal sealed class Tree : IDisposable
                 if (name != "." && name != "..")
                 {
                     Check(++visited <= maxEntries, "limit");
+                    if (strict)
+                    {
+                        Check(name != null && (flags & (0x400 | 0x1000 | 0x40000 | 0x400000)) == 0);
+                        Component(name!);
+                    }
                     if (name != null && (flags & (0x400 | 0x1000 | 0x40000 | 0x400000)) == 0)
                     {
                         try { Component(name); names.Add(name); }

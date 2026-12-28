@@ -45,7 +45,7 @@ node --test apps/runporter/test/mcp.test.ts
 | macOS arm64 | 服务端、CLI / MCP、设备端 | 文件读写、隔离补丁、构建与测试 | [构建与修复全流程](docs/runporter-build-guide.md) · [任务隔离](docs/runporter-macos.md) |
 | Windows x64 | 原生设备端，默认只读 | 独立 NTFS 工作区、可选隔离草稿、实验性固定构建和[经确认的窗口共享](docs/runporter-views.md) | [连接 Linux 服务](docs/runporter-windows.md) · [连接 macOS 服务](docs/runporter-mac-windows.md) |
 
-Windows 文件账号始终只读。隔离构建使用另一标准账号，已实测 Go 编译。当前测试机的 MSVC、Node 和 .NET 在后台沙箱内启动失败，Unity 待验收。其他平台可通过可信远程会话使用服务主机上的 CLI 或 MCP。
+Windows 文件账号始终只读。另一标准账号通过后台任务运行隔离构建。已实测 Go、MSVC、Node、离线 .NET 8 和 [Unity C# 脚本编译](docs/runporter-workflows.md#csharp)。支持从自定义编辑器目录导入引用，已用 Unity 2022.3.12f1 和 C# 9.0 验证编译修复流程。完整 Editor 和 Player 打包尚未验收。其他平台可通过可信远程会话使用服务主机上的 CLI 或 MCP。
 
 ## 后台任务与设备管理
 

@@ -102,6 +102,9 @@ async function capture(
       }
     } else {
       requireFile(metadata.kind === 'file' && metadata.links === 1, 'unsafe-snapshot');
+      // Unity source directories commonly mix scripts, assets and metadata.
+      // Never transfer any project-provided compiler configuration or binaries.
+      if (spec.csharp && !/\.cs$/i.test(path)) return;
       bytes += metadata.size;
       requireFile(bytes <= (opts?.maxMiB ?? 4) * maxBytes, 'snapshot-limit');
       const chunks: Buffer[] = [];

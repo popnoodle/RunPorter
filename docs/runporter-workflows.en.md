@@ -66,20 +66,52 @@ Use `Get-ScheduledTask` to inspect the exact returned names. Stop and unregister
 }
 ```
 
-3. Keep `account.mode` set to `windows-readonly` with the file worker SID and pipe. Add `"builder":{"sid":"FULL_BUILDER_SID","pipe":"runporter-build-demo"}` under `account` on the device. Run these commands as the file, build and device accounts respectively. `$deviceSid` is the full device account SID.
-
-```powershell
-node bin/runporter windows-worker runporter-files-demo $deviceSid D:\Demo
-node bin/runporter windows-builder runporter-build-demo $deviceSid C:\Policies\demo.json
-node bin/runporter online
-```
+3. Keep `account.mode` set to `windows-readonly` with the file worker SID and pipe. Add `"builder":{"sid":"FULL_BUILDER_SID","pipe":"runporter-build-demo"}` under `account` on the device. Use the scheduled tasks in section 1. Start the file and build workers before the device. The builder needs its own noninteractive logon. Preflight rejects an interactive station or one that belongs to a different logon session.
 
 4. Launch `runporter --profile demo mcp --allow-patch --task compile --background` separately from the read-only Skill. Read the file and version, then use `apply_patch` to replace `return 1` with `return`. Start `job_start` using the latest `draftRevision`. Poll `job_log` and `job_status`, use `task_log` for the compiler diagnostic, patch to `return 2` and rerun. Expect exit 0 and an unchanged original. Test stale versions, wrong task arguments, protected build inputs and paths outside the grant. Declare script and configuration paths in `entryPaths`. Use `inline` only for fixed arguments without an entry script.
 5. Drafts live in memory for a single connection. Every run builds a fresh snapshot from approved files and accumulated edits. No build outputs are written back. The Windows worker verifies the pipe peer, local manifest and executable hash. The build runs in an AppContainer with no network capabilities and a bounded Job Object. Restrict builder account permissions separately.
 
 The builder loads its own policy. The device, subject, workspace, revision, policy digest, task name and command must match before the pipe carries a snapshot. The builder checks the manifest digest, input paths, exclusions and quotas. Restart that builder when the policy changes. Approval and both build journals identify the builder by its full SID.
 
-For a native build smoke test, restart the test builder on `runporter-build-test-demo`. From the synthetic device account run `node windows/verify-build.mjs C:\Policies\demo.json runporter-build-test-demo $builderSid` with a readable test policy. Use only a disposable environment. The test checks manifest mismatch, compiler errors, repair, progress and cancellation. Native Go compilation and cancellation were verified between two standard Windows x64 accounts. On that machine MSVC, Node and .NET failed to initialize inside the unattended AppContainer. Unity remains unverified. There is no unsandboxed fallback.
+For a native build smoke test, restart the test builder on `runporter-build-test-demo`. From the synthetic device account run `node windows/verify-build.mjs C:\Policies\demo.json runporter-build-test-demo $builderSid` with a readable test policy. Use only a disposable environment. The test checks manifest mismatch, compiler errors, repair, progress and cancellation. There is no unsandboxed fallback.
+
+<a id="csharp"></a>
+
+### C# and Unity scripts
+
+Use a disposable workspace. Keep existing read-only grants, the Skill and production projects unchanged. Install matching service and device packages and republish the Windows helper. Use the scheduled task in section 1 for the **separate batch logon**. An interactive builder will fail preflight.
+
+1. Put this file at `D:\Demo\Unit.cs` in a synthetic project. Only the file worker should have read access to the workspace among the three accounts. Use an administrator-installed .NET 8 SDK and a verified editor distribution. This example uses Unity 2022.3.12f1 and C# 9.0.
+
+```csharp
+using UnityEngine;
+public sealed class Unit : MonoBehaviour
+{
+    private readonly Vector3 origin = new(0f, 1f, 2f);
+    public bool Ready(object value) => value is not null;
+}
+```
+
+2. As the installer administrator, run the following PowerShell from a protected RunPorter installation under `C:\Program Files`. Substitute the installed SDK, editor version, builder account and editor directory. Use the canonical absolute path to the directory containing `Unity.exe` and `Data` on a fixed local NTFS volume. Network shares, junctions and symbolic links are rejected.
+
+```powershell
+$dotnet = 'C:\Program Files\dotnet\dotnet.exe'
+$helper = '.\windows\out\RunPorter.Windows.dll'
+$builderSid = (Get-LocalUser -Name 'rp-build').SID.Value
+& $dotnet $helper csharp-plan 8.0.408 unity 2022.3.12f1 `
+    --unity-root 'D:\Toolchains\CustomEditor' --builder-sid $builderSid --lang-version 9.0
+if ($LASTEXITCODE -ne 0) { throw 'Unity reference import failed' }
+```
+
+3. The command checks the product version of `Unity.exe` and imports four Mono 4.7.1 API references and the UnityEngine modules from `Data\Managed\UnityEngine`. It never launches the editor or imports UnityEditor, Cecil, project analyzers or source generators. Verify the distribution before import. Hashes detect later changes. The copy under `windows\out\unity-*` grants maintenance rights to SYSTEM and administrators, and read access to the selected builder. Keep that account off the source directory. Each preflight and execution verifies the imported bytes. Only disposable copies are supplied to the compiler.
+4. Merge the printed JSON fields into the `compile` task above. Keep the entire `csharp` object including `langVersion`, `referenceSet` and `sha256`. Retain `args: []`, `entryPaths: "inline"`, `cwd: "."`, mandatory isolation, no network, empty outputs and resource limits. Set both `commands.patchPaths` and `tasks.compile.snapshot.inputs` to `["Unit.cs"]`. For larger projects restrict inputs to a subtree such as `["Assets/Scripts"]` and enumerate each patchable file. Increment the revision and review the same policy independently on the service, device and builder. The shared task contains neither the local editor path nor its builder SID. MCP cannot override either. Reimport and review the policy when the installation, SDK, editor or builder changes. The copy never follows source updates automatically.
+5. Use the separate task MCP above. Have Codex read `Unit.cs`, add a fourth argument to `Vector3` and call `job_start` with the latest draft revision. Inspect `job_status` and `task_log`, fix the constructor to use three arguments, rebuild and read the draft. Local Codex and Windows x64 returned `CS1729` and exit 1, then exit 0 after the fix. The original file hash stayed unchanged. C# 7.3 rejected the new syntax. C# 9.0 rejected a C# 10 file-scoped namespace.
+
+**Other configurations.** For the default Unity Hub path omit both `--unity-root` and `--builder-sid`. New Unity plans accept `7.3`, `8.0` or `9.0`. The default is 9.0 for version years starting in 2022 and 7.3 for earlier versions. Legacy grants without the field retain 7.3. For plain C# run `& $dotnet $helper csharp-plan 8.0.408 net8.0 8.0.15` with the installed reference pack version as the final argument. This mode uses C# 12. Test it with a file that has no Unity dependency.
+
+**Scope.** A pinned Roslyn compiler builds selected C# sources as one temporary library. The builder generates the response file and ignores project-provided response files, analyzers, MSBuild scripts and binary references. It does not resolve assembly definitions, package dependencies or platform symbols, start the Editor or build Players. Editor licensing and packaging require separate acceptance. Use `verify-build.mjs` with a task named `compile` and inputs including `Unit.cs`. Add `Scripts`, `test.rsp` and `test.dll` to test unusual filenames and rejection of non-source data. In a disposable installation, administrators can run the repository test `apps/runporter/test/windows/unity.ps1` with `-Helper $helper -Editor 'D:\Toolchains\CustomEditor' -BuilderSid $builderSid` to check import.
+
+**Other native tasks.** Go, single-file MSVC compilation, Node scripts and offline `dotnet build` without external dependencies have passed. For Node scripts use owner-reviewed fixed arguments `--preserve-symlinks-main --preserve-symlinks` and list the script in `entryPaths`. Full project builds can execute project-defined steps and require a separate reviewed task. Keep user credentials, interactive desktops and networking out of the builder. Timeouts return 124 with bounded logs after the process tree has stopped.
 
 ## Jobs, logs and handoff
 

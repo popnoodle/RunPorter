@@ -84,6 +84,130 @@ function project() {
 }
 const compile = (v: unknown) => compileProfile(permission.parse(v));
 
+test('C# and Unity compilation bind fixed SDK, reference set and source roots at all peers', () => {
+  const cfg = project();
+  const task = {
+    ...cfg.commands.tasks.compile,
+    program: '/C/Program Files/dotnet/dotnet.exe',
+    args: [],
+    snapshot: { inputs: ['Assets/Scripts'] },
+    csharp: { sdk: '8.0.408', target: 'unity', version: '2019.4.7f1', sha256: 'a'.repeat(64) },
+  };
+  const path = 'Assets/Scripts/Unit.cs';
+  const bind = (fields = {}, patchPaths = [path]) =>
+    compile({
+      ...cfg,
+      commands: {
+        ...cfg.commands,
+        patchPaths,
+        tasks: { compile: { ...task, ...fields } },
+      },
+    });
+  const win = bind();
+  const grant = builderGrant(win, 'compile');
+  assert.deepEqual(grant.spec.csharp, task.csharp);
+  assert.deepEqual(grant.spec.args, []);
+  assert.deepEqual(grant.spec.snapshot, task.snapshot);
+  assert(win.plan({ action: 'apply_patch', path, version: '0'.repeat(64) }, true).mutation);
+  for (const change of [
+    { target: 'net8.0', version: '8.0.15' },
+    { version: '2022.3.1f1' },
+    { sdk: '8.0.407' },
+    { sha256: 'f'.repeat(64) },
+  ]) {
+    const csharp = { ...task.csharp, ...change };
+    const other = builderGrant(bind({ csharp }), 'compile');
+    assert.notEqual(other.policyDigest, grant.policyDigest);
+    assert.deepEqual(other.spec.csharp, csharp);
+  }
+  for (const fields of [
+    { args: ['@project.rsp'] },
+    { cwd: 'Assets' },
+    { entryPaths: ['setup.cs'] },
+    { snapshot: {} },
+    { snapshot: { inputs: ['.'] } },
+    { program: '/C/Program Files/Unity/Unity.exe' },
+    { programSha256: undefined },
+    { outputs: ['Scripts.dll'] },
+    { diskLogs: true },
+    { network: 'outbound' },
+    ...[
+      { sdk: '8.0.408\\..' },
+      { version: '../2019.4.7f1' },
+      { version: '2019.4.7f1\n' },
+      { target: 'net8.0' },
+      { target: 'editor' },
+      { sha256: undefined },
+      { sha256: 'bad' },
+      { analyzer: 'project.dll' },
+      { references: ['project.dll'] },
+    ].map((change) => ({ csharp: { ...task.csharp, ...change } })),
+  ])
+    assert.throws(() => bind(fields), JSON.stringify(fields));
+  for (const leaf of ['x.asmdef', 'x.asmref', 'x.csproj', 'x.rsp', 'x.dll', 'x.csx', 'x.targets'])
+    assert.throws(() => bind({}, ['Assets/Scripts/' + leaf]), leaf);
+  const request = { action: 'run', task: 'compile' };
+  assert.throws(() => win.commandPlan({ ...request, csharp: task.csharp }, true));
+  assert.throws(() => win.commandPlan({ ...request, args: ['-analyzer:x.dll'] }, true));
+});
+
+test('Unity custom imports bind a reference set and explicit language without exposing a local path', () => {
+  const cfg = project();
+  const unity = {
+    target: 'unity',
+    version: '2022.3.12f1',
+    sdk: '8.0.408',
+    langVersion: '9.0',
+    referenceSet: '9'.repeat(64),
+    sha256: 'c'.repeat(64),
+  };
+  const bind = (overrides = {}) => {
+    const task = {
+      ...cfg.commands.tasks.compile,
+      program: '/C/Program Files/dotnet/dotnet.exe',
+      args: [],
+      snapshot: { inputs: ['Unit.cs'] },
+      csharp: { ...unity, ...overrides },
+    };
+    return compile({
+      ...cfg,
+      commands: { ...cfg.commands, patchPaths: ['Unit.cs'], tasks: { compile: task } },
+    });
+  };
+  const bound = bind();
+  const grant = builderGrant(bound, 'compile');
+  assert.deepEqual(grant.spec.csharp, unity);
+  for (const change of [
+    { langVersion: '7.3' },
+    { langVersion: '8.0' },
+    { referenceSet: 'a'.repeat(64) },
+    { referenceSet: undefined },
+  ]) {
+    const other = builderGrant(bind(change), 'compile');
+    assert.notEqual(grant.policyDigest, other.policyDigest);
+    assert.notDeepEqual(grant.spec, other.spec);
+  }
+  for (const change of [
+    { langVersion: undefined },
+    { langVersion: 'latest' },
+    { langVersion: '9.0 -unsafe' },
+    { langVersion: '9.0\n' },
+    { referenceSet: '../references' },
+    { referenceSet: 'a'.repeat(63) },
+    { referenceSet: 'A'.repeat(64) },
+    { unityRoot: 'D:\\Editor' },
+    { builderSid: 'S-1-5-18' },
+    { target: 'net8.0', version: '8.0.15' },
+  ])
+    assert.throws(() => bind(change), JSON.stringify(change));
+  for (const extra of [
+    { langVersion: '7.3' },
+    { unityRoot: 'D:\\Other' },
+    { referenceSet: unity.referenceSet },
+  ])
+    assert.throws(() => bound.commandPlan({ action: 'run', task: 'compile', ...extra }, true));
+});
+
 test('Windows drafts are explicitly restricted, non-shell, source only and hash pinned', () => {
   const cfg = project(),
     win = compile(cfg);

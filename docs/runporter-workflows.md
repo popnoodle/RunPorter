@@ -66,20 +66,52 @@ Windows 无人登录场景使用包内 `windows\Startup.ps1`，每个账号单�
 }
 ```
 
-3. 设备端 `account` 保留 `mode: "windows-readonly"`、文件 SID 和管道名，增加 `"builder": {"sid":"构建账号完整 SID","pipe":"runporter-build-demo"}`。文件进程始终只读。分别用文件、构建、设备三个账号运行下列命令。`$deviceSid` 为设备账号完整 SID。
-
-```powershell
-node bin/runporter windows-worker runporter-files-demo $deviceSid D:\Demo
-node bin/runporter windows-builder runporter-build-demo $deviceSid C:\Policies\demo.json
-node bin/runporter online
-```
+3. 设备端 `account` 保留 `mode: "windows-readonly"`、文件 SID 和管道名，增加 `"builder": {"sid":"构建账号完整 SID","pipe":"runporter-build-demo"}`。文件进程始终只读。使用第 1 节的计划任务，先启动文件和构建进程，再启动设备。构建账号需要独立的非交互登录。若窗口站属于交互桌面或其他登录会话，预检会拒绝构建。
 
 4. 同一服务的调用账号使用 `runporter --profile demo mcp --allow-patch --task compile --background`。不要追加到 `mcp --skill`。先读取文件和 `version`，用 `apply_patch` 传入匹配版本与单文件差异，把 `return 1` 改为 `return`。用刚返回的 `draftRevision` 启动 `job_start`，查看 `job_log` 和 `job_status`，失败后用 `task_log` 读取诊断。补丁修回 `return 2`，用新修订号重跑，确认退出码 0 和源文件仍为 `return 1`。篡改参数、错误版本、越界路径和构建入口应拒绝。命名脚本或配置必须放进 `entryPaths`，只有无脚本入口的固定参数才使用 `inline`。
 5. 草稿仅保存在当前设备连接的内存里。切换连接会失效。每轮从授权输入和当前草稿创建新副本。任务不回写输出。Windows 使用独立 SID、双向校验的本机管道、固定程序哈希、无网络能力的 AppContainer 及受限 Job Object。不能给构建账号额外的工作区或密钥访问权。不要把账号权限、工具自身的安全性和沙箱视为等价保障。
 
 构建账号独立加载本地策略。设备、调用主体、工作区、修订号、策略摘要、任务名和完整命令必须一致，管道才会传送快照。构建端再次检查文件清单摘要、输入路径、排除项及配额。更新策略后重启对应构建进程。审批和两端构建审计记录的是构建账号的完整 SID。
 
-**独立构建验收。** 使用专用 `runporter-build-test-demo` 管道重启测试 builder，然后在模拟设备账号执行 `node windows/verify-build.mjs C:\Policies\demo.json runporter-build-test-demo $builderSid`。仅在一次性测试环境使用，测试程序需有测试策略的只读权限。它检查不匹配的任务、错误诊断、修复后重新编译、进度和取消。已在 Windows x64 两个标准账号之间实测 Go 原生编译和取消。该机的 MSVC、Node、.NET 在后台 AppContainer 中初始化失败，Unity 尚未验收。不会自动切到无沙箱运行。
+**独立构建验收。** 使用专用 `runporter-build-test-demo` 管道重启测试 builder，然后在模拟设备账号执行 `node windows/verify-build.mjs C:\Policies\demo.json runporter-build-test-demo $builderSid`。仅在一次性测试环境使用，测试程序需有测试策略的只读权限。它检查不匹配的任务、错误诊断、修复后重新编译、进度和取消。不会自动切到无沙箱运行。
+
+<a id="csharp"></a>
+
+### C# 和 Unity 脚本
+
+本例只给一个新建的测试工作区授权。已有只读配置、Skill 和正式项目保持原样。使用与服务和设备配套的安装包，重新发布 Windows 辅助程序。构建账号必须以独立的**批处理登录**运行。按第 1 节创建计划任务，登录到桌面后手动启动的 builder 无法通过构建预检。
+
+1. 在合成项目 `D:\Demo\Unit.cs` 保存以下代码。文件账号只读，设备和构建账号均不能直接读取工作区。使用管理员维护的系统 .NET 8 SDK 和经过核验的 Unity 安装。本例采用 Unity 2022.3.12f1 和 C# 9.0。
+
+```csharp
+using UnityEngine;
+public sealed class Unit : MonoBehaviour
+{
+    private readonly Vector3 origin = new(0f, 1f, 2f);
+    public bool Ready(object value) => value is not null;
+}
+```
+
+2. 安装管理员在 `C:\Program Files` 下受保护的 RunPorter 安装目录运行以下 PowerShell。替换 SDK、版本、构建账号和编辑器目录。路径应直接包含 `Unity.exe` 和 `Data`，使用本地固定 NTFS 卷上的规范绝对路径。不要传入项目根、网络共享、目录联接或符号链接。
+
+```powershell
+$dotnet = 'C:\Program Files\dotnet\dotnet.exe'
+$helper = '.\windows\out\RunPorter.Windows.dll'
+$builderSid = (Get-LocalUser -Name 'rp-build').SID.Value
+& $dotnet $helper csharp-plan 8.0.408 unity 2022.3.12f1 `
+    --unity-root 'D:\Toolchains\CustomEditor' --builder-sid $builderSid --lang-version 9.0
+if ($LASTEXITCODE -ne 0) { throw 'Unity reference import failed' }
+```
+
+3. 命令读取 `Unity.exe` 的产品版本，导入 Mono 4.7.1 API 的四个框架引用和 `Data\Managed\UnityEngine` 下的 UnityEngine 模块。它不会启动编辑器，也不会导入 UnityEditor、Cecil、项目分析器或生成器。导入前独立核实来源和版本。摘要校验只能检测内容变化。导入的副本保存在 `windows\out\unity-*`，只允许系统和管理员维护，指定构建账号只读。无需给构建账号授予源目录访问权。每次预检及执行时均重新校验，只在本次任务的临时目录中向编译器提供这些引用。
+4. 按上文的 `compile` 模板，将打印的 JSON 字段合入任务，完整保留 `csharp` 对象中的 `langVersion`、`referenceSet` 和 `sha256`。保留 `args: []`、`entryPaths: "inline"`、`cwd: "."`、强制隔离、禁网、空输出和资源上限。将 `commands.patchPaths` 和 `tasks.compile.snapshot.inputs` 分别设为 `["Unit.cs"]`。多文件编译可用 `["Assets/Scripts"]` 限制输入，补丁仍须逐文件列举。递增修订号，在服务、设备和构建账号分别审阅同一策略。自定义路径和 SID 不进入共享的任务配置，也不接受 MCP 传参。更换安装、SDK、编辑器或构建账号后重新导入并核对三处策略。导入副本不会自动跟随源目录变化。
+5. 使用上文独立的任务 MCP。让 Codex 读取 `Unit.cs` 后给 `Vector3` 增加第四个参数，按最新草稿修订号调用 `job_start`，用 `job_status` 和 `task_log` 查看诊断。修为三个参数后再次编译并回读。Windows x64 和本机 Codex 实测首次报 `CS1729`、退出码 1，修复后为 0，物理源文件摘要未变。C# 7.3 拒绝示例中的新语法。C# 9.0 拒绝 C# 10 的文件范围命名空间。
+
+**其他配置。** 默认 Unity Hub 路径可省略 `--unity-root` 和 `--builder-sid` 两项。新生成的 Unity 策略支持显式 `7.3`、`8.0` 或 `9.0`，默认按版本年份从 2022 起选 9.0，之前选 7.3。旧策略缺少该字段时保持 7.3。普通 C# 使用 `& $dotnet $helper csharp-plan 8.0.408 net8.0 8.0.15`，最后一个参数为本机引用包版本。普通模式使用 C# 12，测试时换成不依赖 Unity 的源码。
+
+**构建范围。** 固定 Roslyn 将选中的 C# 源文件编译成单个临时类库。构建器自行生成响应文件，忽略项目提供的响应文件、分析器、MSBuild 脚本和二进制引用。它不解析 asmdef、包依赖或平台宏，不启动 Editor 或打包 Player。完整 Editor 的许可和导出流程需另行验收。独立回归可使用 `verify-build.mjs`，任务名为 `compile`，输入包含 `Unit.cs`，额外加入 `Scripts`、`test.rsp` 和 `test.dll` 可验证特殊文件名和非源码拒绝。管理员可以在一次性安装中用源码仓库的 `apps/runporter/test/windows/unity.ps1` 测试导入，参数为 `-Helper $helper -Editor 'D:\Toolchains\CustomEditor' -BuilderSid $builderSid`。
+
+**其他原生任务。** 已实测 Go、MSVC 单文件编译、Node 脚本和无外部依赖的离线 `dotnet build`。Node 主脚本可在所有者审阅的固定参数中使用 `--preserve-symlinks-main --preserve-symlinks`，脚本路径必须列入 `entryPaths`。完整项目构建可能执行项目定义的步骤，应作为独立任务审批。不要给构建账号复制登录凭据、开放用户桌面或网络。已确认进程树退出的超时任务返回 124，并保留受限日志。
 
 ## 3. 后台、日志与本地交付
 

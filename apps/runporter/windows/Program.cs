@@ -304,6 +304,11 @@ internal static class Program
             var self = identity.User!;
             bool elevated = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
             bool standard = !elevated && Standard(identity);
+            if (args is ["csharp-plan", var sdk, var target, var version, .. var options])
+            {
+                Console.WriteLine(JsonSerializer.Serialize(CSharpBuild.Plan(sdk, target, version, options, elevated)));
+                return 0;
+            }
             if (args is ["doctor"])
             {
                 Console.WriteLine(JsonSerializer.Serialize(new { sid = self.Value, elevated, standard, runtime = Environment.Version.ToString() }));

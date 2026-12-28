@@ -88,27 +88,46 @@ internal static unsafe class Build
                 }
             }
         }
-        public string Read(int limit = Max)
+        public string Read(int limit = Max, string suffix = "")
         {
             lock (this)
             {
-                int n = Math.Min(Total, limit), start = (Total - n) % Max, first = Math.Min(n, Max - start);
-                var result = new byte[n];
+                var trailer = Encoding.UTF8.GetBytes(suffix);
+                int n = Math.Min(Total, limit - trailer.Length), start = (Total - n) % Max, first = Math.Min(n, Max - start);
+                var result = new byte[n + trailer.Length];
                 Array.Copy(tail, start, result, 0, first);
                 Array.Copy(tail, 0, result, first, n - first);
+                trailer.CopyTo(result, n);
                 return Convert.ToBase64String(result);
             }
         }
     }
 
-    static object Execute(JsonElement spec, nint sid, string file, string cwd, string temp, Func<bool> connected, Action<object> reply)
+    static object Execute(JsonElement spec, nint sid, string file, string cwd, string temp, BuildDesktop desktop,
+        string[] args, Func<bool> connected, Action<object> reply)
     {
         int seconds = spec.GetProperty("timeoutSeconds").GetInt32(), memory = spec.GetProperty("memoryMiB").GetInt32();
         Check(seconds is > 0 and <= 3600 && memory is >= 64 and <= 8192);
         var command = new StringBuilder(Quote(file));
-        foreach (var arg in spec.GetProperty("args").EnumerateArray()) command.Append(' ').Append(Quote(arg.GetString()!));
+        foreach (var arg in args) command.Append(' ').Append(Quote(arg));
         var system = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-        string env = $"APPDATA={temp}\0COMPlus_EnableDiagnostics=0\0COMPlus_EnableEventLog=0\0DOTNET_CLI_HOME={temp}\0DOTNET_CLI_TELEMETRY_OPTOUT=1\0DOTNET_EnableDiagnostics=0\0DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1\0LOCALAPPDATA={temp}\0NUMBER_OF_PROCESSORS=2\0OS=Windows_NT\0PATH={Path.GetDirectoryName(file)};{system}\\System32\0PROCESSOR_ARCHITECTURE=AMD64\0ProgramData=C:\\ProgramData\0ProgramFiles=C:\\Program Files\0SystemDrive=C:\0SystemRoot={system}\0TEMP={temp}\0TMP={temp}\0USERPROFILE={temp}\0windir={system}\0\0";
+        // Build a complete, sorted environment rather than inheriting the
+        // worker's profile, NuGet sources, credential providers or PATH.
+        string[] environment = [
+            $"APPDATA={temp}", "COMPlus_EnableDiagnostics=0", "COMPlus_EnableEventLog=0",
+            "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0", $"DOTNET_CLI_HOME={temp}",
+            "DOTNET_CLI_TELEMETRY_OPTOUT=1", "DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE=true",
+            "DOTNET_EnableDiagnostics=0", "DOTNET_GENERATE_ASPNET_CERTIFICATE=0",
+            "DOTNET_MULTILEVEL_LOOKUP=0", "DOTNET_NOLOGO=1", "DOTNET_PROCESSOR_COUNT=2",
+            "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1", $"LOCALAPPDATA={temp}",
+            "MSBUILDDISABLENODEREUSE=1", $"NUGET_PACKAGES={temp}\\packages",
+            "NUMBER_OF_PROCESSORS=2", "OS=Windows_NT",
+            $"PATH={Path.GetDirectoryName(file)};{system}\\System32",
+            "PROCESSOR_ARCHITECTURE=AMD64", @"ProgramData=C:\ProgramData",
+            @"ProgramFiles=C:\Program Files", "SystemDrive=C:", $"SystemRoot={system}",
+            $"TEMP={temp}", $"TMP={temp}", $"USERPROFILE={temp}", "VSLANG=1033", $"windir={system}"
+        ];
+        string env = string.Join('\0', environment.Order(StringComparer.OrdinalIgnoreCase)) + "\0\0";
         using var stdin = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable);
         using var stdout = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable);
         using var stderr = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable);
@@ -132,12 +151,14 @@ internal static unsafe class Build
             var start = new Startup { Size=(uint)sizeof(Startup), Flags=0x100, Attributes=attributes,
                 Input=stdin.ClientSafePipeHandle.DangerousGetHandle(), Output=stdout.ClientSafePipeHandle.DangerousGetHandle(),
                 Error=stderr.ClientSafePipeHandle.DangerousGetHandle() };
-            nint* handles = stackalloc nint[3] {start.Input, start.Output, start.Error};
+            // The only inherited handles are the three anonymous streams,
+            // the read-only batch station and this job's private desktop.
+            nint* handles = stackalloc nint[5] {start.Input, start.Output, start.Error, desktop.Station, desktop.Desktop};
             initialized = InitializeProcThreadAttributeList(attributes,3,0,ref size);
             Check(initialized &&
                 UpdateProcThreadAttribute(attributes,0,0x20009,&caps,(nuint)sizeof(SecurityCapabilities),0,0) &&
                 UpdateProcThreadAttribute(attributes,0,0x2000d,&job,8,0,0) &&
-                UpdateProcThreadAttribute(attributes,0,0x20002,handles,24,0,0),"isolation");
+                UpdateProcThreadAttribute(attributes,0,0x20002,handles,5 * (nuint)sizeof(nint),0,0),"isolation");
             if (!connected()) throw new OperationCanceledException();
             fixed(char* block = env)
                 Check(CreateProcessW(file,command,0,0,true,0x8080400,block,cwd,&start,out child),"create-isolated-process-" + Marshal.GetLastWin32Error());
@@ -172,14 +193,17 @@ internal static unsafe class Build
                 Thread.Sleep(20);
             }
             if (cancelled) throw new OperationCanceledException();
-            Check(!timedOut,"timeout");
             Check(GetExitCodeProcess(child.Process,out uint exitCode),"job-result");
             overflow |= output.Total > 16777216 || errors.Total > 16777216;
-            if(exitCode>255) Console.Error.WriteLine("application-exit-"+exitCode.ToString("X8"));
             if(overflow) return new { exitCode=125, failure="output-limit", truncated=true, stdout=output.Read(), stderr=errors.Read(),changes=Array.Empty<object>() };
+            // A known timeout after confirmed job teardown is a task failure.
+            // Preserve bounded compiler/Editor diagnostics for task_log.
+            if (timedOut) return new { exitCode=124, truncated=true, stdout=output.Read(),
+                stderr=errors.Read(suffix: "\nRunPorter: task timed out.\n"), changes=Array.Empty<object>() };
+            string status = exitCode > 255 ? $"\nRunPorter: Windows exit 0x{exitCode:X8}.\n" : "";
             return new { exitCode = Math.Min(exitCode,255u),
-                stdout = output.Read(), stderr = errors.Read(), changes = Array.Empty<object>(),
-                truncated = overflow || output.Total > 262144 || errors.Total > 262144 };
+                stdout = output.Read(), stderr = errors.Read(suffix: status), changes = Array.Empty<object>(),
+                truncated = output.Total > 262144 || errors.Total + status.Length > 262144 };
         }
         finally
         {
@@ -207,6 +231,7 @@ internal static unsafe class Build
         using var pinned = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read);
         var digest = Convert.ToHexString(SHA256.HashData(pinned)).ToLowerInvariant();
         Check(digest == spec.GetProperty("programSha256").GetString(),"program-version");
+        using var managed = CSharpBuild.Open(spec, self);
         string id = "RunPorter." + Guid.NewGuid().ToString("N");
         Check(CreateAppContainerProfile(id,id,id,0,0,out nint sid) == 0, "appcontainer");
         string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Packages",id,"LocalState","work");
@@ -214,6 +239,7 @@ internal static unsafe class Build
         try
         {
             if (!connected()) throw new OperationCanceledException();
+            using var desktop = new BuildDesktop(self, new SecurityIdentifier(sid));
             if (probe) return true;
             Check(digest == request.GetProperty("version").GetString());
             var acl = new DirectorySecurity();
@@ -228,6 +254,9 @@ internal static unsafe class Build
             created = true;
             var root = Directory.CreateDirectory(Path.Combine(path,"src")).FullName;
             var temp = Directory.CreateDirectory(Path.Combine(path,"tmp")).FullName;
+            // Windows may resolve a packaged process's temp path relative to
+            // LOCALAPPDATA. Keep MSVC intermediates inside this disposable job.
+            Directory.CreateDirectory(Path.Combine(temp, "Packages", id.ToLowerInvariant(), "AC", "Temp"));
             string Target(string relative)
             {
                 if (relative == ".") return root;
@@ -238,6 +267,7 @@ internal static unsafe class Build
             int entries = snapshot.TryGetProperty("maxEntries",out var count) ? count.GetInt32() : 256;
             long left = (snapshot.TryGetProperty("maxMiB",out var limit) ? limit.GetInt64() : 4) << 20;
             var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var sources = new List<string>();
             var cwd = spec.GetProperty("cwd").GetString()!;
             static bool Inside(string parent,string path, StringComparison how = StringComparison.Ordinal) =>
                 parent=="." || path.Equals(parent,how) || path.StartsWith(parent+"/",how);
@@ -258,13 +288,20 @@ internal static unsafe class Build
                 if (directory) Directory.CreateDirectory(target);
                 else
                 {
+                    if (managed != null)
+                    {
+                        Check(relative.EndsWith(".cs", StringComparison.OrdinalIgnoreCase), "managed-source");
+                        sources.Add(relative);
+                    }
                     var bytes = data.GetBytesFromBase64();
                     Check((left -= bytes.Length) >= 0,"snapshot-limit");
                     using var output = File.Open(target, FileMode.CreateNew, FileAccess.Write, FileShare.None);
                     output.Write(bytes);
                 }
             }
-            return Execute(spec,sid,file,Target(cwd),temp,connected,reply);
+            var args = managed?.Arguments(temp, sources) ??
+                spec.GetProperty("args").EnumerateArray().Select(a => a.GetString()!).ToArray();
+            return Execute(spec,sid,file,Target(cwd),temp,desktop,args,connected,reply);
         }
         finally
         {

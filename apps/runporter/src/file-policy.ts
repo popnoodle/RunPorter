@@ -253,8 +253,29 @@ const windowsTool = z
       !/\/(?:cmd|powershell|pwsh|wscript|cscript|mshta|rundll32)\.exe$/i.test(p),
   );
 const fixedProgram = z.union([program.refine((p) => p.startsWith('/')), windowsTool]);
+// Custom editor paths are used only by the Windows owner during import.
+// Grants contain version selectors and hashes, never paths or extra flags.
+const csharp = z
+  .discriminatedUnion('target', [
+    z.strictObject({
+      target: z.literal('net8.0'),
+      sdk: z.string().regex(/^8\.0\.[0-9]{3}$/),
+      version: z.string().regex(/^8\.0\.[0-9]{1,3}$/),
+      sha256: digest,
+    }),
+    z.strictObject({
+      target: z.literal('unity'),
+      sdk: z.string().regex(/^8\.0\.[0-9]{3}$/),
+      version: z.string().regex(/^[0-9]{4}\.[0-9]{1,2}\.[0-9]{1,3}f[0-9]{1,2}$/),
+      langVersion: z.enum(['7.3', '8.0', '9.0']).optional(),
+      referenceSet: digest.optional(),
+      sha256: digest,
+    }),
+  ])
+  .refine((c) => c.target !== 'unity' || !c.referenceSet || !!c.langVersion);
 const buildOptions = {
   programSha256: digest.optional(),
+  csharp: csharp.optional(),
   diskLogs: z.literal(true).optional(),
   snapshot: z
     .strictObject({
@@ -497,6 +518,16 @@ export function filePolicy(
     'unsafe-windows-policy',
   );
   for (const task of Object.values(enabled?.tasks ?? {})) {
+    if (task.csharp)
+      requireFile(
+        commandPlatform === 'win32' &&
+          task.program === '/C/Program Files/dotnet/dotnet.exe' &&
+          task.entryPaths === 'inline' &&
+          task.args.length === 0 &&
+          task.cwd === '.' &&
+          task.snapshot?.inputs?.every((p) => p !== '.'),
+        'invalid-task',
+      );
     if (commandPlatform === 'win32') {
       requireFile(
         windowsTool.safeParse(task.program).success &&
@@ -778,6 +809,7 @@ export function filePolicy(
       config = {
         program: task.program,
         ...(task.programSha256 ? { programSha256: task.programSha256 } : {}),
+        ...(task.csharp ? { csharp: task.csharp } : {}),
         args: [...task.args],
         cwd: task.cwd,
         isolated: true,
