@@ -1,6 +1,6 @@
 # Windows x64 原生只读设备
 
-[中文首页](../README.md) · [English overview](../README.en.md#native-windows-device) · [运行包](runporter-headless.md#独立安装) · [文件与日志](runporter-workspaces.md#按行读取与搜索)
+[中文首页](../README.md) · [English overview](../README.en.md#platform-support) · [运行包](runporter-headless.md#独立安装) · [文件与日志](runporter-workspaces.md#按行读取与搜索)
 
 如果服务和 Codex 都在本机 Mac，请使用[Mac 直连 Windows 指南](runporter-mac-windows.md)。两条路线共用下面的 Windows 安装与本机自测，SSH 转发方向不同。
 
@@ -29,7 +29,7 @@ Codex → request.sock → runporter serve  ← WSS / SSH ← runporter online
 Windows 使用两个已初始化用户配置文件的**普通本地账号**，分别登录一次。使用组织允许的账号管理方式创建，禁止给这两个账号管理员权限。可在不同桌面会话中打开终端，或用 `runas /profile /user:.\rp-files powershell.exe` 打开文件终端。不要使用 `/netonly`。以下终端均使用 64 位 PowerShell。
 
 1. 两端使用 Node.js 24 和 npm。Windows 需要系统级 x64 .NET 8 SDK（包括运行时）和 OpenSSH **客户端**。Linux 需要 `/usr/bin/python3`、OpenSSL 和 Git。在 Mac 或 Linux 仓库根目录执行 `npm ci --ignore-scripts`、`npm run package:runporter`。将 `dist/runporter-0.0.0.tar.gz` 和 `.sha256` 校验文件传到两台机器，另从可信构建终端核对摘要。
-2. VPS 的基础账号创建和安装沿用[首页第 2 步](../README.md#2-安装并分配-vps-账号)，安装到 `/opt/runporter`。两个平台使用同一版本归档。Windows 端把 `rp-vps` 配成指向这台 VPS 的 **`rp-service`** SSH 别名，首次连接核对主机指纹。只需要 Windows 主动连出。不要把服务登录权限给 VPS 调用账号。
+2. VPS 的基础账号创建和安装沿用[跨机编译指南第 2 步](runporter-build-guide.md#2-安装并分配-vps-账号)，安装到 `/opt/runporter`。两个平台使用同一版本归档。Windows 端把 `rp-vps` 配成指向这台 VPS 的 **`rp-service`** SSH 别名，首次连接核对主机指纹。只需要 Windows 主动连出。不要把服务登录权限给 VPS 调用账号。
 3. Windows 在可信安装目录中解包。示例使用新的 `C:\Program Files\RunPorterLab`，由安装管理员执行。两个运行账号只需读取和执行，不能改程序或依赖。若安装目录已存在，另选新目录。
 
 ```powershell
@@ -219,7 +219,7 @@ runporter --profile win-demo read win demo SRC/hello.txt
 runporter --profile win-demo run win demo build
 ```
 
-按[首页的 Codex 安装说明](../README.md#接入-codex)登录，在调用账号的 `~/.codex/config.toml` 或 `$CODEX_HOME/config.toml` 合并以下配置，保留其他项目的表。
+按[Codex 安装说明](runporter-build-guide.md#接入-codex)登录，在调用账号的 `~/.codex/config.toml` 或 `$CODEX_HOME/config.toml` 合并以下配置，保留其他项目的表。
 
 ```toml
 [mcp_servers.runporter_win]

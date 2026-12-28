@@ -1,6 +1,6 @@
 # 在 Mac 上运行服务和 Codex，读取 Windows 项目
 
-[中文首页](../README.md) · [English](../README.en.md#native-windows-device) · [Google VPS 路线](runporter-windows.md) · [权限模型](runporter-access.md)
+[中文首页](../README.md) · [English](../README.en.md#platform-support) · [Google VPS 路线](runporter-windows.md) · [权限模型](runporter-access.md)
 
 两台机器即可。Mac 上的 Codex 用本机 MCP 调用 RunPorter，Windows x64 仅开放一个本地 NTFS 项目的只读视图。全程无需 Google VPS、WSL 或 Windows 端的 Codex。
 
@@ -169,7 +169,7 @@ runporter --profile mac-win run win demo build
 runporter admin status "$(id -u rp-service)" /private/var/rp-win/management.sock
 ```
 
-按[接入 Codex](../README.md#接入-codex)登录。在调用账号的 `~/.codex/config.toml` 或 `$CODEX_HOME/config.toml` 合并以下表，保留其他配置。使用两个可信绝对路径，避免 GUI 启动时找不到 Node。若调用账号另设了私有状态目录，在表中增加 `env = { RUNPORTER_HOME = "/Users/REPLACE_WITH_CODEX_USER/.runporter-caller" }`，与添加 profile 时保持一致。
+按[Codex 安装说明](runporter-build-guide.md#接入-codex)登录。在调用账号的 `~/.codex/config.toml` 或 `$CODEX_HOME/config.toml` 合并以下表，保留其他配置。使用两个可信绝对路径，避免 GUI 启动时找不到 Node。若调用账号另设了私有状态目录，在表中增加 `env = { RUNPORTER_HOME = "/Users/REPLACE_WITH_CODEX_USER/.runporter-caller" }`，与添加 profile 时保持一致。
 
 ```toml
 [mcp_servers.runporter_mac_win]
