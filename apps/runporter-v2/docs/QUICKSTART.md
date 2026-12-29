@@ -1,0 +1,96 @@
+# RunPorter v2 快速上手（Mac ↔ Windows）
+
+沿用原版 CCDT 的轻量化思路：**单账号直接运行、设备主动 WSS 回连、TLS SHA-256 指纹固定、零 C# 原生助手、零多 UID/SID 强制隔离**。
+
+默认权限为 `off + bypass`（可信自用机），同时始终保留：
+- TLS 证书 SHA-256 指纹校验 + 设备 Token 认证
+- 禁止远程读写 RunPorter 自身配置目录（`~/.runporter-v2`）
+- 危险删除拦截（根目录、系统目录、用户主目录、工作区根目录）
+- 可配置的 `denyPaths` / `denyCommands` 规则
+- 服务端 & 设备端双边 JSONL 审计日志
+
+---
+
+## 1. 在 Mac 上初始化并启动服务端
+
+假设本机局域网 / Tailscale IP 为 `<YOUR_SERVER_IP>`：
+
+```sh
+# 打包免安装产物（同时生成 dist/runporter-v2.tar.gz 和 dist/runporter-v2.zip）
+npm run package:runporter-v2
+
+# 初始化服务端配置（生成自签 TLS 证书 + 指纹 + API Token，保存在 ~/.runporter-v2/）
+node dist/runporter-v2/bin/runporter.js server init --host <YOUR_SERVER_IP> --port 19450 --api-port 19451
+
+# 注册你的 Windows 开发机，终端会打印一条可直接粘贴到 Windows 的 join 命令
+node dist/runporter-v2/bin/runporter.js device add win --alias windows,dev
+
+# 启动服务端
+node dist/runporter-v2/bin/runporter.js server start
+```
+
+---
+
+## 2. 在 Windows 上接入
+
+1. 把 Mac 上生成的 `dist/runporter-v2.zip` 复制到 Windows 并解压（需要 Node.js >= 20，**无需 `npm install`、无需编译任何 C# 助手、无需建新账号**）。
+2. 在解压后的 `runporter-v2` 目录里打开 PowerShell，粘贴第 1 步打印的 `join` 命令（可追加 `--workspace project=D:\Work\MyProject` 绑定常用项目）：
+
+```powershell
+node bin/runporter.js device join --url wss://<YOUR_SERVER_IP>:19450/ws --fingerprint <FINGERPRINT> --token <TOKEN> --name win --workspace project=D:\Work\MyProject --sandbox off --approval bypass
+node bin/runporter.js online
+```
+
+---
+
+## 3. 在 Mac 上用 CLI 验证
+
+```sh
+node dist/runporter-v2/bin/runporter.js devices
+node dist/runporter-v2/bin/runporter.js exec win -- "whoami; Get-Location"
+node dist/runporter-v2/bin/runporter.js list win . --workspace project
+node dist/runporter-v2/bin/runporter.js read win README.md --workspace project --limit 20
+node dist/runporter-v2/bin/runporter.js upload win ./local.txt temp/local.txt --workspace project
+```
+
+---
+
+## 4. 接入 Codex / Antigravity / Claude Code（MCP）
+
+MCP 服务是无状态 HTTP 桥接，**支持多个 Agent 会话与 CLI 同时并发使用**，不会出现单连接独占锁死。
+
+### Codex (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.runporter_v2]
+command = "node"
+args = ["/path/to/runporter-v2/bin/runporter.js", "mcp"]
+```
+
+### Antigravity / Claude Code（标准 stdio MCP）
+
+```json
+{
+  "mcpServers": {
+    "runporter-v2": {
+      "command": "node",
+      "args": ["/path/to/runporter-v2/bin/runporter.js", "mcp"]
+    }
+  }
+}
+```
+
+提供的 13 个工具：`runporter_devices`、`runporter_list`、`runporter_stat`、`runporter_read`、`runporter_search`、`runporter_write`、`runporter_patch`、`runporter_delete`、`runporter_exec`、`runporter_job_start`、`runporter_job_status`、`runporter_job_log`、`runporter_job_cancel`。
+
+---
+
+## 5. 按需收紧权限
+
+两端配置各自生效，取**最严格**结果：
+
+| 模式 | `sandbox` | `approvalMode` | 说明 |
+| --- | --- | --- | --- |
+| 可信开发机（默认） | `off` | `bypass` | 自由读写/执行，仍保留危险删除、配置目录保护和 `denyPaths`/`denyCommands` |
+| 项目内开发 | `workspace` | `auto` | 读写与命令限制在工作区内，任意 `exec` 需审批，固定 `tasks` 自动放行 |
+| 严格审阅 | `workspace` | `manual` | 所有写/删/命令均需在服务端运行 `runporter approvals` 逐次确认 |
+| 纯只读 | `read-only` | 任意 | 仅允许工作区与 `readRoots` 内读取，禁止写删与执行 |

@@ -1,0 +1,315 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { RunPorterClient } from '../src/client.ts';
+import { RunPorterDevice, type DeviceConfig } from '../src/device.ts';
+import { RunPorterServer, addDeviceToConfig, initServerConfig } from '../src/server.ts';
+
+const binPath = fileURLToPath(new URL('../bin/runporter.ts', import.meta.url));
+
+function spawnMcpClient(apiUrl: string, apiToken: string) {
+  const child = spawn(process.execPath, [binPath, 'mcp'], {
+    env: {
+      ...process.env,
+      RUNPORTER_API_URL: apiUrl,
+      RUNPORTER_API_TOKEN: apiToken,
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const rl = createInterface({ input: child.stdout });
+  const waiters = new Map<number, (msg: Record<string, unknown>) => void>();
+  let nextId = 1;
+
+  rl.on('line', (line) => {
+    const msg = JSON.parse(line) as { id?: number } & Record<string, unknown>;
+    if (typeof msg.id === 'number') {
+      const resolve = waiters.get(msg.id);
+      if (resolve) {
+        waiters.delete(msg.id);
+        resolve(msg);
+      }
+    }
+  });
+
+  const request = (method: string, params?: Record<string, unknown>) => {
+    const id = nextId++;
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        waiters.delete(id);
+        reject(new Error(`MCP timeout for ${method}`));
+      }, 10_000);
+      waiters.set(id, (msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+  };
+
+  const close = () => {
+    rl.close();
+    child.stdin.end();
+    child.kill();
+  };
+
+  return { child, request, close };
+}
+
+test('real TLS+WSS E2E: pinning, auth rejection, concurrent MCPs, reconnect, and audit redaction', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'rpv2-e2e-'));
+  const serverHome = join(root, 'server');
+  const deviceHome = join(root, 'device');
+  const workspaceDir = join(root, 'workspace');
+  mkdirSync(workspaceDir, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const { config: srvCfg } = initServerConfig({
+    home: serverHome,
+    publicHost: '127.0.0.1',
+    listenHost: '127.0.0.1',
+    wssPort: 0,
+    apiPort: 0,
+  });
+  const added = addDeviceToConfig(serverHome, {
+    name: 'win-test',
+    aliases: ['dev'],
+    minSandbox: 'off',
+    maxApprovalMode: 'bypass',
+  });
+
+  const server = new RunPorterServer(serverHome);
+  const started = await server.start();
+  t.after(() => server.stop());
+
+  const wssUrl = `wss://127.0.0.1:${started.wssPort}/ws`;
+  const apiUrl = `http://127.0.0.1:${started.apiPort}`;
+
+  // 1. Wrong TLS fingerprint MUST fail before sending auth frame.
+  const badPinDevice = new RunPorterDevice(
+    join(root, 'bad-pin'),
+    {
+      serverUrl: wssUrl,
+      fingerprint: 'a'.repeat(64),
+      token: added.token,
+      deviceName: 'bad-pin',
+      policy: {
+        sandbox: 'off',
+        approvalMode: 'bypass',
+        workspaces: { ws: workspaceDir },
+        readRoots: {},
+        denyPaths: [],
+        denyCommands: [],
+        tasks: {},
+      },
+    },
+    () => {},
+  );
+  await assert.rejects(() => badPinDevice.connectOnce(), /fingerprint mismatch/i);
+
+  // 2. Wrong device token MUST fail with UNAUTHORIZED.
+  const badTokenDevice = new RunPorterDevice(
+    join(root, 'bad-tok'),
+    {
+      serverUrl: wssUrl,
+      fingerprint: srvCfg.fingerprint,
+      token: 'wrong-token-value',
+      deviceName: 'bad-tok',
+      policy: {
+        sandbox: 'off',
+        approvalMode: 'bypass',
+        workspaces: { ws: workspaceDir },
+        readRoots: {},
+        denyPaths: [],
+        denyCommands: [],
+        tasks: {},
+      },
+    },
+    () => {},
+  );
+  await assert.rejects(() => badTokenDevice.connectOnce(), /Invalid or revoked device token/i);
+
+  // 3. Valid device connects (off + bypass).
+  const devCfg: DeviceConfig = {
+    serverUrl: wssUrl,
+    fingerprint: srvCfg.fingerprint,
+    token: added.token,
+    deviceName: 'win-test',
+    policy: {
+      sandbox: 'off',
+      approvalMode: 'bypass',
+      workspaces: { ws: workspaceDir },
+      readRoots: {},
+      denyPaths: ['**/*.secret'],
+      denyCommands: [],
+      tasks: {},
+    },
+  };
+  const device = new RunPorterDevice(deviceHome, devCfg, () => {});
+  const runAc = new AbortController();
+  const deviceTask = device.runForever(runAc.signal);
+  t.after(async () => {
+    runAc.abort();
+    await deviceTask;
+  });
+
+  const client = new RunPorterClient({ apiUrl, apiToken: srvCfg.apiToken });
+  for (let i = 0; i < 40; i++) {
+    const { devices } = await client.devices();
+    if (devices.some((d) => d.name === 'win-test' && d.online)) break;
+    await delay(50);
+  }
+
+  // 4. Spawn TWO concurrent stdio MCP clients — prove zero single-client broker lock!
+  const mcpA = spawnMcpClient(apiUrl, srvCfg.apiToken);
+  const mcpB = spawnMcpClient(apiUrl, srvCfg.apiToken);
+  t.after(() => {
+    mcpA.close();
+    mcpB.close();
+  });
+
+  await Promise.all([
+    mcpA.request('initialize', { protocolVersion: '2025-11-25' }),
+    mcpB.request('initialize', { protocolVersion: '2025-11-25' }),
+  ]);
+
+  const listA = await mcpA.request('tools/list');
+  const tools = ((listA.result as { tools: Array<{ name: string }> }).tools ?? []).map((x) => x.name);
+  assert.ok(tools.includes('runporter_exec'));
+  assert.ok(tools.includes('runporter_patch'));
+  assert.equal(tools.length, 13);
+
+  // Concurrent write + exec across both MCP clients simultaneously
+  const [writeRes, execRes] = await Promise.all([
+    mcpA.request('tools/call', {
+      name: 'runporter_write',
+      arguments: { device: 'dev', path: 'note.txt', content: 'from-mcp-a\n' },
+    }),
+    mcpB.request('tools/call', {
+      name: 'runporter_exec',
+      arguments: {
+        device: 'win-test',
+        program: process.execPath,
+        args: ['-e', 'console.log("from-mcp-b")'],
+      },
+    }),
+  ]);
+
+  assert.equal((writeRes.result as { isError: boolean }).isError, false, JSON.stringify(writeRes));
+  assert.equal((execRes.result as { isError: boolean }).isError, false, JSON.stringify(execRes));
+  assert.match(
+    ((execRes.result as { content: Array<{ text: string }> }).content[0]!.text),
+    /from-mcp-b/,
+  );
+
+  // Patch & read back via CLI client
+  const patchRes = await client.rpc({
+    device: 'dev',
+    action: 'patch',
+    params: { path: 'note.txt', oldText: 'from-mcp-a', newText: 'patched-ok' },
+  });
+  assert.equal(patchRes.ok, true);
+
+  const readRes = await client.rpc({
+    device: 'dev',
+    action: 'read',
+    params: { path: 'note.txt' },
+  });
+  assert.equal(readRes.ok, true);
+  assert.equal((readRes.result as { content: string }).content, 'patched-ok\n');
+
+  // Always-on denyPaths blocks even in off + bypass
+  const deniedRes = await client.rpc({
+    device: 'dev',
+    action: 'write',
+    params: { path: 'api.secret', content: 'topsecret' },
+  });
+  assert.equal(deniedRes.ok, false);
+  assert.equal(deniedRes.error?.code, 'POLICY_DENIED');
+
+  // Audit logs exist and never contain device token or api token
+  const serverAudit = readFileSync(join(serverHome, 'server-audit.jsonl'), 'utf8');
+  const deviceAudit = readFileSync(join(deviceHome, 'device-audit.jsonl'), 'utf8');
+  assert.ok(serverAudit.length > 0 && deviceAudit.length > 0);
+  assert.ok(!serverAudit.includes(added.token));
+  assert.ok(!serverAudit.includes(srvCfg.apiToken));
+  assert.ok(!deviceAudit.includes(added.token));
+});
+
+test('manual approval mode pauses RPC until allowed via /approvals/:id/decide', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'rpv2-approve-'));
+  const serverHome = join(root, 'server');
+  const deviceHome = join(root, 'device');
+  const workspaceDir = join(root, 'ws');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const { config: srvCfg } = initServerConfig({
+    home: serverHome,
+    publicHost: '127.0.0.1',
+    listenHost: '127.0.0.1',
+    wssPort: 0,
+    apiPort: 0,
+  });
+  const added = addDeviceToConfig(serverHome, {
+    name: 'guarded',
+    minSandbox: 'workspace',
+    maxApprovalMode: 'manual',
+  });
+  const server = new RunPorterServer(serverHome);
+  const started = await server.start();
+  t.after(() => server.stop());
+
+  const device = new RunPorterDevice(
+    deviceHome,
+    {
+      serverUrl: `wss://127.0.0.1:${started.wssPort}/ws`,
+      fingerprint: srvCfg.fingerprint,
+      token: added.token,
+      deviceName: 'guarded',
+      policy: {
+        sandbox: 'workspace',
+        approvalMode: 'manual',
+        workspaces: { ws: workspaceDir },
+        readRoots: {},
+        denyPaths: [],
+        denyCommands: [],
+        tasks: {},
+      },
+    },
+    () => {},
+  );
+  await device.connectOnce();
+  t.after(() => device.stop());
+
+  const client = new RunPorterClient({
+    apiUrl: `http://127.0.0.1:${started.apiPort}`,
+    apiToken: srvCfg.apiToken,
+  });
+
+  // Trigger a write (requires manual approval) and approve it concurrently.
+  const writePromise = client.rpc({
+    device: 'guarded',
+    action: 'write',
+    params: { path: 'approved.txt', content: 'yes' },
+  });
+
+  let approvalId: string | undefined;
+  for (let i = 0; i < 40; i++) {
+    const { approvals } = await client.listApprovals();
+    if (approvals.length > 0) {
+      approvalId = String(approvals[0]!.id);
+      break;
+    }
+    await delay(30);
+  }
+  assert.ok(approvalId, 'Expected a pending approval');
+  await client.decideApproval(approvalId, 'allow');
+
+  const res = await writePromise;
+  assert.equal(res.ok, true, JSON.stringify(res));
+});

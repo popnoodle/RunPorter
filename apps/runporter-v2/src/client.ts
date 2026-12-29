@@ -1,0 +1,137 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import type { ActionName, RpcError } from './protocol.ts';
+
+export type ClientEndpoint = {
+  apiUrl: string;
+  apiToken: string;
+};
+
+export function defaultHomeDir(): string {
+  return process.env.RUNPORTER_V2_HOME || join(homedir(), '.runporter-v2');
+}
+
+export function resolveClientEndpoint(override?: Partial<ClientEndpoint>): ClientEndpoint {
+  if (override?.apiUrl && override?.apiToken) {
+    return { apiUrl: override.apiUrl.replace(/\/+$/, ''), apiToken: override.apiToken };
+  }
+  const envUrl = process.env.RUNPORTER_API_URL;
+  const envToken = process.env.RUNPORTER_API_TOKEN;
+  if (envUrl && envToken) {
+    return { apiUrl: envUrl.replace(/\/+$/, ''), apiToken: envToken };
+  }
+  const cfgPath = join(defaultHomeDir(), 'server.json');
+  if (existsSync(cfgPath)) {
+    const raw = JSON.parse(readFileSync(cfgPath, 'utf8')) as {
+      apiPort?: number;
+      apiToken?: string;
+    };
+    if (raw.apiPort && raw.apiToken) {
+      return {
+        apiUrl: (envUrl ?? `http://127.0.0.1:${raw.apiPort}`).replace(/\/+$/, ''),
+        apiToken: envToken ?? raw.apiToken,
+      };
+    }
+  }
+  throw new Error(
+    `Cannot locate RunPorter server API endpoint. Start the server or set RUNPORTER_API_URL and RUNPORTER_API_TOKEN (checked ${cfgPath}).`,
+  );
+}
+
+export type RpcResponse = {
+  ok: boolean;
+  result?: unknown;
+  error?: RpcError;
+  durationMs?: number;
+};
+
+export class RunPorterClient {
+  private readonly endpoint: ClientEndpoint;
+
+  constructor(override?: Partial<ClientEndpoint>) {
+    this.endpoint = resolveClientEndpoint(override);
+  }
+
+  private async req<T>(
+    method: 'GET' | 'POST',
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const res = await fetch(`${this.endpoint.apiUrl}${path}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${this.endpoint.apiToken}`,
+        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal,
+    });
+    const text = await res.text();
+    let data: unknown;
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      throw new Error(`Invalid JSON response from server API (${res.status}): ${text.slice(0, 200)}`);
+    }
+    if (!res.ok) {
+      const errObj = data as { error?: { message?: string; code?: string } | string };
+      const msg =
+        typeof errObj.error === 'string'
+          ? errObj.error
+          : errObj.error?.message ?? `HTTP ${res.status}`;
+      throw new Error(msg);
+    }
+    return data as T;
+  }
+
+  health(signal?: AbortSignal) {
+    return this.req<{ ok: boolean; uptimeSec: number; onlineDevices: number }>(
+      'GET',
+      '/health',
+      undefined,
+      signal,
+    );
+  }
+
+  devices(signal?: AbortSignal) {
+    return this.req<{ devices: Array<Record<string, unknown>> }>(
+      'GET',
+      '/devices',
+      undefined,
+      signal,
+    );
+  }
+
+  rpc(
+    payload: {
+      device: string;
+      workspace?: string;
+      action: ActionName;
+      params: Record<string, unknown>;
+      caller?: string;
+    },
+    signal?: AbortSignal,
+  ) {
+    return this.req<RpcResponse>('POST', '/rpc', payload, signal);
+  }
+
+  listApprovals(signal?: AbortSignal) {
+    return this.req<{ approvals: Array<Record<string, unknown>> }>(
+      'GET',
+      '/approvals',
+      undefined,
+      signal,
+    );
+  }
+
+  decideApproval(id: string, decision: 'allow' | 'deny', signal?: AbortSignal) {
+    return this.req<{ ok: boolean; id: string; decision: string }>(
+      'POST',
+      `/approvals/${encodeURIComponent(id)}/decide`,
+      { decision },
+      signal,
+    );
+  }
+}

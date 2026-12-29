@@ -1,0 +1,19 @@
+{
+  "name": "@runporter/v2",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Lightweight CCDT-style cross-platform remote development tunnel for AI agents (Codex, Antigravity, Claude Code) and terminals.",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "runporter": "bin/runporter.ts"
+  },
+  "dependencies": {
+    "diff": "8.0.4",
+    "ws": "8.23.1",
+    "zod": "4.6.7"
+  }
+}

@@ -1,0 +1,425 @@
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { arch, homedir, hostname, platform } from 'node:os';
+import { join } from 'node:path';
+import { WebSocket } from 'ws';
+import { z } from 'zod';
+import { AuditLogger } from './audit.ts';
+import { defaultHomeDir } from './client.ts';
+import { JobManager, detectShells, runCommand } from './exec.ts';
+import {
+  deletePath,
+  listDir,
+  patchFile,
+  readFileRange,
+  searchFiles,
+  statPath,
+  writeFileContent,
+} from './files.ts';
+import {
+  evaluatePolicy,
+  mergePolicyLimits,
+  resolveTargetPath,
+  type EffectivePolicy,
+} from './policy.ts';
+import {
+  ActionParamSchemas,
+  DevicePolicySchema,
+  PROTOCOL_VERSION,
+  RunPorterError,
+  WireFrameSchema,
+  toRpcError,
+  type DeviceHello,
+  type WireFrame,
+} from './protocol.ts';
+import { dialWss } from './tls.ts';
+
+export const DeviceConfigSchema = z.object({
+  serverUrl: z.string().url(),
+  fingerprint: z
+    .string()
+    .regex(/^(?:[a-f0-9]{64}|(?:[a-f0-9]{2}:){31}[a-f0-9]{2})$/i)
+    .optional(),
+  token: z.string().min(1),
+  deviceName: z.string().min(1).default(hostname()),
+  proxyUrl: z.string().url().optional(),
+  policy: DevicePolicySchema.default({
+    sandbox: 'off',
+    approvalMode: 'bypass',
+    workspaces: {},
+    readRoots: {},
+    denyPaths: [],
+    denyCommands: [],
+    tasks: {},
+  }),
+});
+export type DeviceConfig = z.infer<typeof DeviceConfigSchema>;
+
+export function deviceConfigPath(home = defaultHomeDir()): string {
+  return join(home, 'device.json');
+}
+
+export function loadDeviceConfig(home = defaultHomeDir()): DeviceConfig {
+  const path = deviceConfigPath(home);
+  if (!existsSync(path)) {
+    throw new Error(`Device config not found at ${path}. Run "runporter device join ..." first.`);
+  }
+  return DeviceConfigSchema.parse(JSON.parse(readFileSync(path, 'utf8')));
+}
+
+export function saveDeviceConfig(config: DeviceConfig, home = defaultHomeDir()): string {
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const path = deviceConfigPath(home);
+  writeFileSync(path, JSON.stringify(config, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+  try {
+    chmodSync(path, 0o600);
+  } catch {
+    // Ignore on Windows.
+  }
+  return path;
+}
+
+export class RunPorterDevice {
+  private readonly home: string;
+  private readonly config: DeviceConfig;
+  private readonly audit: AuditLogger;
+  private readonly jobs = new JobManager();
+  private readonly inFlight = new Map<string, AbortController>();
+  private readonly shells: string[];
+  private effectivePolicy: EffectivePolicy;
+  private ws?: WebSocket;
+  private stopping = false;
+  private reconnectTimer?: NodeJS.Timeout;
+  private log: (msg: string) => void;
+
+  constructor(home = defaultHomeDir(), config?: DeviceConfig, log: (msg: string) => void = (m) => console.error(m)) {
+    this.home = home;
+    this.config = config ?? loadDeviceConfig(home);
+    this.audit = new AuditLogger(join(home, 'device-audit.jsonl'));
+    this.shells = detectShells();
+    this.effectivePolicy = { ...this.config.policy };
+    this.log = log;
+  }
+
+  private buildHello(): DeviceHello {
+    return {
+      name: this.config.deviceName,
+      hostname: hostname(),
+      platform: platform() as DeviceHello['platform'],
+      arch: arch(),
+      nodeVersion: process.version,
+      shells: this.shells,
+      workspaces: this.config.policy.workspaces,
+      policy: this.config.policy,
+    };
+  }
+
+  private sendFrame(frame: WireFrame): void {
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(frame));
+    }
+  }
+
+  async connectOnce(signal?: AbortSignal): Promise<{ deviceId: string; deviceName: string }> {
+    const ws = await dialWss({
+      url: this.config.serverUrl,
+      fingerprint: this.config.fingerprint,
+      proxyUrl: this.config.proxyUrl,
+      signal,
+    });
+    this.ws = ws;
+
+    return new Promise<{ deviceId: string; deviceName: string }>((resolve, reject) => {
+      let authed = false;
+      const cleanupEarly = () => {
+        if (!authed) ws.close();
+      };
+      signal?.addEventListener('abort', cleanupEarly, { once: true });
+
+      ws.on('message', (data) => {
+        let frame: WireFrame;
+        try {
+          frame = WireFrameSchema.parse(JSON.parse(data.toString('utf8')));
+        } catch (err) {
+          if (!authed) {
+            signal?.removeEventListener('abort', cleanupEarly);
+            ws.close();
+            reject(err);
+          }
+          return;
+        }
+
+        if (!authed) {
+          if (frame.type === 'auth_ok') {
+            authed = true;
+            signal?.removeEventListener('abort', cleanupEarly);
+            this.effectivePolicy = mergePolicyLimits(this.config.policy, frame.serverPolicy);
+            resolve({ deviceId: frame.deviceId, deviceName: frame.deviceName });
+            return;
+          }
+          if (frame.type === 'auth_err') {
+            signal?.removeEventListener('abort', cleanupEarly);
+            ws.close();
+            reject(new RunPorterError('UNAUTHORIZED', frame.reason));
+            return;
+          }
+          return;
+        }
+
+        if (frame.type === 'rpc_cancel') {
+          this.inFlight.get(frame.id)?.abort();
+          return;
+        }
+
+        if (frame.type === 'rpc_req') {
+          void this.handleRpc(frame);
+        }
+      });
+
+      ws.once('error', (err) => {
+        if (!authed) {
+          signal?.removeEventListener('abort', cleanupEarly);
+          reject(err);
+        }
+      });
+
+      ws.once('close', () => {
+        signal?.removeEventListener('abort', cleanupEarly);
+        if (!authed) {
+          reject(new Error('Connection closed before authentication completed.'));
+        }
+      });
+
+      this.sendFrame({
+        type: 'auth',
+        protocol: PROTOCOL_VERSION,
+        token: this.config.token,
+        info: this.buildHello(),
+      });
+    });
+  }
+
+  async runForever(signal?: AbortSignal): Promise<void> {
+    let backoffMs = 1000;
+    const onStop = () => {
+      void this.stop();
+    };
+    signal?.addEventListener('abort', onStop, { once: true });
+
+    try {
+      while (!this.stopping && !signal?.aborted) {
+        try {
+          const info = await this.connectOnce(signal);
+          backoffMs = 1000;
+          this.log(
+            `[runporter] Connected as "${info.deviceName}" (${info.deviceId}) | sandbox=${this.effectivePolicy.sandbox} approval=${this.effectivePolicy.approvalMode} shells=${this.shells.join(',')}`,
+          );
+          await new Promise<void>((resolve) => {
+            if (!this.ws || this.ws.readyState === WebSocket.CLOSED) return resolve();
+            this.ws.once('close', () => resolve());
+          });
+          if (!this.stopping && !signal?.aborted) {
+            this.log(`[runporter] Disconnected. Reconnecting in ${backoffMs / 1000}s...`);
+          }
+        } catch (err) {
+          if (err instanceof RunPorterError && err.code === 'UNAUTHORIZED') {
+            this.log(`[runporter] Fatal auth error: ${err.message}`);
+            throw err;
+          }
+          if (this.stopping || signal?.aborted) break;
+          const msg = err instanceof Error ? err.message : String(err);
+          this.log(`[runporter] Connection failed: ${msg}. Retrying in ${backoffMs / 1000}s...`);
+        }
+
+        if (this.stopping || signal?.aborted) break;
+        await new Promise<void>((resolve) => {
+          this.reconnectTimer = setTimeout(resolve, backoffMs);
+          this.reconnectTimer.unref();
+        });
+        backoffMs = Math.min(backoffMs * 2, 30_000);
+      }
+    } finally {
+      signal?.removeEventListener('abort', onStop);
+      await this.stop();
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.stopping = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+    for (const ac of this.inFlight.values()) ac.abort();
+    this.inFlight.clear();
+    this.jobs.disposeAll();
+    const ws = this.ws;
+    this.ws = undefined;
+    if (ws && ws.readyState !== WebSocket.CLOSED) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          ws.terminate();
+          resolve();
+        }, 1000);
+        timer.unref();
+        ws.once('close', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        ws.close();
+      });
+    }
+  }
+
+  private async handleRpc(frame: Extract<WireFrame, { type: 'rpc_req' }>): Promise<void> {
+    const started = Date.now();
+    const ac = new AbortController();
+    this.inFlight.set(frame.id, ac);
+    let decisionLabel = 'allow';
+    let targetLabel: string | undefined;
+
+    try {
+      const schema = ActionParamSchemas[frame.action];
+      const parsedParams = schema.parse(frame.params) as Record<string, unknown>;
+      targetLabel =
+        typeof parsedParams.path === 'string'
+          ? parsedParams.path
+          : typeof parsedParams.command === 'string'
+            ? parsedParams.command.slice(0, 120)
+            : typeof parsedParams.task === 'string'
+              ? `task:${parsedParams.task}`
+              : undefined;
+
+      // Authoritative device-side policy evaluation.
+      const policyRes = evaluatePolicy(this.effectivePolicy, {
+        action: frame.action,
+        workspace: frame.workspace ?? (typeof parsedParams.workspace === 'string' ? parsedParams.workspace : undefined),
+        params: parsedParams,
+        platform: process.platform,
+        configDir: this.home,
+        userHome: homedir(),
+      });
+      decisionLabel = policyRes.decision;
+
+      if (policyRes.decision === 'deny') {
+        throw new RunPorterError('POLICY_DENIED', policyRes.reason);
+      }
+      if (policyRes.decision === 'ask' && !frame.approved) {
+        throw new RunPorterError('APPROVAL_REQUIRED', policyRes.reason);
+      }
+      if (policyRes.decision === 'ask' && frame.approved) {
+        decisionLabel = 'approved';
+      }
+
+      const wsName =
+        frame.workspace ??
+        (typeof parsedParams.workspace === 'string' ? parsedParams.workspace : undefined);
+
+      let result: unknown;
+      switch (frame.action) {
+        case 'list': {
+          const p = ActionParamSchemas.list.parse(parsedParams);
+          const { resolved } = resolveTargetPath(this.effectivePolicy, wsName, p.path);
+          result = listDir(resolved, p);
+          break;
+        }
+        case 'stat': {
+          const p = ActionParamSchemas.stat.parse(parsedParams);
+          const { resolved } = resolveTargetPath(this.effectivePolicy, wsName, p.path);
+          result = statPath(resolved, p);
+          break;
+        }
+        case 'read': {
+          const p = ActionParamSchemas.read.parse(parsedParams);
+          const { resolved } = resolveTargetPath(this.effectivePolicy, wsName, p.path);
+          result = readFileRange(resolved, p);
+          break;
+        }
+        case 'search': {
+          const p = ActionParamSchemas.search.parse(parsedParams);
+          const { resolved } = resolveTargetPath(this.effectivePolicy, wsName, p.path);
+          result = searchFiles(resolved, p);
+          break;
+        }
+        case 'write': {
+          const p = ActionParamSchemas.write.parse(parsedParams);
+          const { resolved } = resolveTargetPath(this.effectivePolicy, wsName, p.path);
+          result = writeFileContent(resolved, p);
+          break;
+        }
+        case 'patch': {
+          const p = ActionParamSchemas.patch.parse(parsedParams);
+          const { resolved } = resolveTargetPath(this.effectivePolicy, wsName, p.path);
+          result = patchFile(resolved, p);
+          break;
+        }
+        case 'delete': {
+          const p = ActionParamSchemas.delete.parse(parsedParams);
+          const { resolved } = resolveTargetPath(this.effectivePolicy, wsName, p.path);
+          result = deletePath(resolved, p);
+          break;
+        }
+        case 'exec': {
+          const p = ActionParamSchemas.exec.parse(parsedParams);
+          const taskSpec = p.task ? this.effectivePolicy.tasks[p.task] : undefined;
+          const cwdInput = p.cwd ?? taskSpec?.cwd ?? '.';
+          const { resolved: cwd } = resolveTargetPath(this.effectivePolicy, wsName, cwdInput);
+          result = await runCommand(p, cwd, ac.signal, taskSpec);
+          break;
+        }
+        case 'job_start': {
+          const p = ActionParamSchemas.job_start.parse(parsedParams);
+          const taskSpec = p.task ? this.effectivePolicy.tasks[p.task] : undefined;
+          const cwdInput = p.cwd ?? taskSpec?.cwd ?? '.';
+          const { resolved: cwd } = resolveTargetPath(this.effectivePolicy, wsName, cwdInput);
+          result = this.jobs.start(p, cwd, taskSpec);
+          break;
+        }
+        case 'job_status': {
+          const p = ActionParamSchemas.job_status.parse(parsedParams);
+          result = this.jobs.status(p.jobId);
+          break;
+        }
+        case 'job_log': {
+          const p = ActionParamSchemas.job_log.parse(parsedParams);
+          result = this.jobs.log(p);
+          break;
+        }
+        case 'job_cancel': {
+          const p = ActionParamSchemas.job_cancel.parse(parsedParams);
+          result = this.jobs.cancel(p.jobId);
+          break;
+        }
+      }
+
+      this.audit.write({
+        side: 'device',
+        reqId: frame.id,
+        caller: frame.caller,
+        workspace: wsName,
+        action: frame.action,
+        target: targetLabel,
+        decision: decisionLabel,
+        ok: true,
+        durationMs: Date.now() - started,
+      });
+      this.sendFrame({ type: 'rpc_res', id: frame.id, ok: true, result });
+    } catch (err) {
+      const rpcErr = toRpcError(err);
+      this.audit.write({
+        side: 'device',
+        reqId: frame.id,
+        caller: frame.caller,
+        workspace: frame.workspace,
+        action: frame.action,
+        target: targetLabel,
+        decision: decisionLabel,
+        ok: false,
+        durationMs: Date.now() - started,
+        errorCode: rpcErr.code,
+      });
+      this.sendFrame({ type: 'rpc_res', id: frame.id, ok: false, error: rpcErr });
+    } finally {
+      this.inFlight.delete(frame.id);
+    }
+  }
+}
