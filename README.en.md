@@ -1,8 +1,83 @@
 # RunPorter
 
-[简体中文](README.md) · English · [Quick start](#quick-start) · [Platform support](#platform-support) · [Connect via MCP](#connect-via-mcp) · [Codex Skill](#codex-skill) · [SSH development](#ssh-development) · [Switch projects](#switch-projects) · [Security](#security)
+[简体中文](README.md) · English · [RunPorter v2 (Recommended)](#runporter-v2-recommended--lightweight) · [Quick start](#quick-start) · [Platform support](#platform-support) · [Connect via MCP](#connect-via-mcp) · [Codex Skill](#codex-skill) · [SSH development](#ssh-development) · [Switch projects](#switch-projects) · [Security](#security)
 
 **Give your CLI, CI jobs and AI assistants access to selected projects across devices. Build and test with the tools already installed on each device.**
+
+## RunPorter v2 (Recommended · Lightweight)
+
+For personal or small-team remote development across trusted machines (for example, Mac / VPS ↔ Windows dev box) using Codex, Antigravity, or Claude Code, **start with [`apps/runporter-v2/`](apps/runporter-v2/)**. It follows the original [CC Desk Tunnel](docs/ccdt.en.md) design: single-account, outbound WSS, zero C# native helpers, and live-verified Mac ↔ Windows end to end.
+
+```text
+Codex / Antigravity / Claude Code / CLI
+  → local HTTP API (127.0.0.1:19451)
+  → RunPorter v2 server
+  ← certificate-pinned WSS (19450)
+  ← Windows / macOS / Linux device (outbound dial, no port forwarding)
+```
+
+### How v2 compares to v1 (`apps/runporter/`)
+
+| Aspect | RunPorter v2 (Recommended, `apps/runporter-v2/`) | RunPorter v1 (Strict multi-account, `apps/runporter/`) |
+| --- | --- | --- |
+| Runtime | **Node ≥ 20** + pure JS deps (`ws` / `zod` / `diff`), zero native build | Node 24 + Windows C# native helper (`RunPorter.Windows.dll`) |
+| Accounts | **Single-account out of the box**, unzip & run | Requires multiple isolated OS UIDs / SIDs and named pipes |
+| MCP concurrency | Stateless HTTP bridge, **multiple agents & CLI run concurrently** | Single-connection exclusive broker lock (SSH dev mode) |
+| Tools | 13 tools: `devices`, `list`, `stat`, `read`, `search`, `write`, `patch`, `delete`, `exec`, `job_start`/`status`/`log`/`cancel` | Mostly read-only search, isolated drafts, and pre-registered tasks |
+| Permissions | 2D policy: `sandbox` (`off` / `workspace` / `read-only`) × `approvalMode` (`bypass` / `auto` / `manual`); default `off + bypass` still enforces **config-dir protection, critical-path deletion guard, `denyPaths`/`denyCommands`, and dual JSONL audit logs** | Strict sandbox + revision lock + two-sided approvals |
+| Remote updates | **Auto-update on connect & `runporter update <device>` push** (SHA-256 check, staged `--help` smoke test, auto-rollback on crash) | Local candidate package + interactive admin switch |
+
+### 3-step quick start
+
+See **[RunPorter v2 Quickstart](apps/runporter-v2/docs/QUICKSTART.md)** (Chinese) for full details.
+
+```sh
+# 1. On Mac / VPS: build the portable bundle, initialize, and start the server
+npm run package:runporter-v2
+node dist/runporter-v2/bin/runporter.js server init --host <YOUR_SERVER_IP> --port 19450 --api-port 19451
+node dist/runporter-v2/bin/runporter.js device add win --alias windows,dev
+node dist/runporter-v2/bin/runporter.js server start
+```
+
+```powershell
+# 2. Unzip dist/runporter-v2.zip on Windows (no npm install), run the printed join command, and go online
+node bin/runporter.js device join --url wss://<YOUR_SERVER_IP>:19450/ws --fingerprint <FINGERPRINT> --token <TOKEN> --name win --workspace project=D:\Work\MyProject --sandbox off --approval bypass
+node bin/runporter.js online
+```
+
+```sh
+# 3. Verify from Mac / VPS and push future updates anytime
+node dist/runporter-v2/bin/runporter.js devices
+node dist/runporter-v2/bin/runporter.js exec win -- "whoami; Get-Location"
+node dist/runporter-v2/bin/runporter.js update win
+```
+
+MCP configuration (supports multiple concurrent hosts):
+
+```toml
+# Codex (~/.codex/config.toml)
+[mcp_servers.runporter_v2]
+command = "node"
+args = ["/path/to/runporter-v2/bin/runporter.js", "mcp"]
+```
+
+```json
+// Antigravity / Claude Code (standard stdio MCP)
+{
+  "mcpServers": {
+    "runporter-v2": {
+      "command": "node",
+      "args": ["/path/to/runporter-v2/bin/runporter.js", "mcp"]
+    }
+  }
+}
+```
+
+---
+
+## RunPorter v1 (Strict multi-account restricted mode, `apps/runporter/`)
+
+> Kept below for deployments that require strict multi-account OS isolation, read-only NTFS workers, or pre-registered fixed tasks.
 
 Use RunPorter to search a workstation’s source tree from your laptop or have CI run tests on a build machine with the right SDK. For each workspace, the device owner chooses which files callers can read, which tasks they can run and which actions need approval.
 
@@ -315,4 +390,4 @@ $runporter SSH development lab-win 工具 check Git status
 
 RunPorter builds on [CC Desk Tunnel](https://github.com/sun168567/cc-desk-tunnel) and uses the independent `runporter/1` protocol. See the [CC Desk Tunnel guide](docs/ccdt.en.md) for the original client and deployment instructions.
 
-[Source](apps/runporter/) · [Tests and roadmap](docs/runporter-plan.md) · [Apache License 2.0](LICENSE) · [Third-party notices](NOTICE)
+[v2 source](apps/runporter-v2/) · [v2 quickstart](apps/runporter-v2/docs/QUICKSTART.md) · [v1 source](apps/runporter/) · [Tests and roadmap](docs/runporter-plan.md) · [Apache License 2.0](LICENSE) · [Third-party notices](NOTICE)

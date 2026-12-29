@@ -1,8 +1,83 @@
 # RunPorter
 
-简体中文 · [English](README.en.md) · [快速开始](#快速开始) · [平台支持](#平台支持) · [接入 MCP](#接入-mcp) · [Codex Skill](#codex-skill) · [SSH 开发](#ssh-开发模式) · [多项目切换](#多项目切换) · [权限与安全](#权限与安全)
+简体中文 · [English](README.en.md) · [RunPorter v2（推荐）](#runporter-v2推荐--轻量实用版) · [快速开始](#快速开始) · [平台支持](#平台支持) · [接入 MCP](#接入-mcp) · [Codex Skill](#codex-skill) · [SSH 开发](#ssh-开发模式) · [多项目切换](#多项目切换) · [权限与安全](#权限与安全)
 
 **让终端、CI 和 AI 助手按授权访问不同设备上的项目，使用目标设备已有的工具链构建和测试。**
+
+## RunPorter v2（推荐 · 轻量实用版）
+
+如果你是个人或小团队在可信设备间（例如 Mac / VPS ↔ Windows 开发机）让 Codex、Antigravity、Claude Code 远程写代码、跑编译和测试，**优先使用 [`apps/runporter-v2/`](apps/runporter-v2/)**——沿用原版 [CC Desk Tunnel](docs/ccdt.md) 的轻量化思路，单账号开箱即用，已实测通过 Mac ↔ Windows 真机闭环。
+
+```text
+Codex / Antigravity / Claude Code / CLI
+  → 本机 HTTP API (127.0.0.1:19451)
+  → RunPorter v2 服务端
+  ← TLS 证书指纹固定 WSS (19450)
+  ← Windows / macOS / Linux 设备（主动回连，无需端口映射）
+```
+
+### 相比 v1（`apps/runporter/`）的核心区别
+
+| 维度 | RunPorter v2（推荐，`apps/runporter-v2/`） | RunPorter v1（严格多账号模式，`apps/runporter/`） |
+| --- | --- | --- |
+| 运行依赖 | **Node ≥ 20** + 纯 JS 依赖（`ws` / `zod` / `diff`），零编译 | Node 24 + Windows C# 原生助手（`RunPorter.Windows.dll`） |
+| 账号模型 | **单账号直接运行**，解压 zip 即用 | 强制拆分多个互不信任的 OS UID / SID 与命名管道 |
+| MCP 并发 | 无状态 HTTP 桥接，**多 Agent 会话与 CLI 可同时并发** | 单连接独占代理锁（SSH 开发模式） |
+| 核心工具 | 13 个工具：`devices`、`list`、`stat`、`read`、`search`、`write`、`patch`、`delete`、`exec`、`job_start`/`status`/`log`/`cancel` | 偏只读检索、隔离草稿与预登记固定任务 |
+| 权限控制 | 二维模型：`sandbox`（`off` / `workspace` / `read-only`）× `approvalMode`（`bypass` / `auto` / `manual`）；默认 `off + bypass` 仍常驻**配置目录保护、危险删除拦截、`denyPaths`/`denyCommands`、双边 JSONL 审计** | 强沙箱 + 策略修订锁 + 双端审批 |
+| 远程更新 | **支持连接时自动更新 & `runporter update <device>` 推送**（SHA-256 校验、暂存 `--help` 冒烟、崩溃自动回滚） | 需本地候选包与管理员交互切换 |
+
+### 3 步快速开始
+
+完整配置说明见 **[RunPorter v2 快速上手](apps/runporter-v2/docs/QUICKSTART.md)**。
+
+```sh
+# 1. 在 Mac / VPS 上打包、初始化并启动服务端
+npm run package:runporter-v2
+node dist/runporter-v2/bin/runporter.js server init --host <YOUR_SERVER_IP> --port 19450 --api-port 19451
+node dist/runporter-v2/bin/runporter.js device add win --alias windows,dev
+node dist/runporter-v2/bin/runporter.js server start
+```
+
+```powershell
+# 2. 把 dist/runporter-v2.zip 拷到 Windows 解压（无需 npm install），执行上一步打印的 join 命令后上线
+node bin/runporter.js device join --url wss://<YOUR_SERVER_IP>:19450/ws --fingerprint <FINGERPRINT> --token <TOKEN> --name win --workspace project=D:\Work\MyProject --sandbox off --approval bypass
+node bin/runporter.js online
+```
+
+```sh
+# 3. 在 Mac / VPS 验证 CLI，并按需推送后续更新
+node dist/runporter-v2/bin/runporter.js devices
+node dist/runporter-v2/bin/runporter.js exec win -- "whoami; Get-Location"
+node dist/runporter-v2/bin/runporter.js update win
+```
+
+MCP 接入（可同时接入多个宿主，互不阻塞）：
+
+```toml
+# Codex (~/.codex/config.toml)
+[mcp_servers.runporter_v2]
+command = "node"
+args = ["/path/to/runporter-v2/bin/runporter.js", "mcp"]
+```
+
+```json
+// Antigravity / Claude Code（标准 stdio MCP）
+{
+  "mcpServers": {
+    "runporter-v2": {
+      "command": "node",
+      "args": ["/path/to/runporter-v2/bin/runporter.js", "mcp"]
+    }
+  }
+}
+```
+
+---
+
+## RunPorter v1（严格多账号受限模式，`apps/runporter/`）
+
+> 以下文档保留用于需要严格多系统账号隔离、只读 NTFS 工作区或预登记固定任务的场景。
 
 RunPorter 是一个跨设备开发工具。你可以从笔记本检索工作站上的代码，也可以让 CI 在装好 SDK 的构建机上跑测试。设备所有者为每个工作区指定可读文件、可运行的任务，以及哪些操作需要人工确认。
 
@@ -315,4 +390,4 @@ $runporter SSH 开发 测试机 工具 查看 Git 状态
 
 RunPorter 基于 [CC Desk Tunnel](https://github.com/sun168567/cc-desk-tunnel) 开发，使用独立的 `runporter/1` 协议。原版客户端与部署说明见 [CC Desk Tunnel 指南](docs/ccdt.md)。
 
-[源码](apps/runporter/) · [测试与实施计划](docs/runporter-plan.md) · [Apache License 2.0](LICENSE) · [第三方声明](NOTICE)
+[v2 源码](apps/runporter-v2/) · [v2 快速上手](apps/runporter-v2/docs/QUICKSTART.md) · [v1 源码](apps/runporter/) · [测试与实施计划](docs/runporter-plan.md) · [Apache License 2.0](LICENSE) · [第三方声明](NOTICE)
