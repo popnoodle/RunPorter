@@ -111,6 +111,7 @@ const request = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('command'),
     operation: commandRequest,
+    ifBound: dispatchBinding.optional(),
     data: z.string().optional(),
   }),
   z.strictObject({
@@ -371,7 +372,7 @@ export async function listenLocal(options: LocalAccess, backend: Backend) {
           );
         }
         // No await between this check and acquiring the actual transport lease.
-        if (item.type === 'file' && item.ifBound) checkDispatch(item.ifBound, backend.binding());
+        if (item.ifBound) checkDispatch(item.ifBound, backend.binding());
         const result = await backend.file(item.operation, input, caller);
         return {
           requestId: result.requestId,

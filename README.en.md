@@ -135,6 +135,20 @@ $runporter app Show the last 20 lines containing error in logs/build.log
 $runporter 工作机 Preview images/icon.png
 ```
 
+### Develop on a paired device
+
+Keep your existing pairing, profiles, aliases and project mappings. After updating RunPorter and the Skill, append `--paired-dev` to the existing `runporter` entry and start a new session. No SSH development account, UID or `broker.sock` is needed.
+
+```toml
+args = ["mcp", "--skill", "app", "--paired-dev"]
+```
+
+This applies to all listed profiles. If using `enabled_tools`, include the tools you need from `runporter_apply_patch`, `runporter_run` and `runporter_task_log`. Try `$runporter 工作机 Show available development permissions and tasks`. After selection, `development` reports patch support, available tasks and any reason tasks are unavailable.
+
+- Both peers must grant [isolated patches](docs/runporter-workspaces.md#隔离补丁). Edits are limited to files in `patchPaths` inside the selected project. The owner reviews and applies the shared draft.
+- Tasks and logs can span the workspace, so they require an authorized selection at root `.`. The `src` example above still permits approved draft edits. For `upgrade-service`, update and restart the service. Only tasks registered on both peers can run, subject to existing approvals.
+- With a workspace root binding, permission to patch `src/main.c` and registered tasks named `build` and `test`, try `$runporter 工作机 Fix the compiler error in src/main.c, run build and test on the draft and show the results`.
+
 ### Read-only tools
 
 | Purpose | MCP tools and limits |
@@ -281,7 +295,7 @@ $runporter SSH development lab-win 工具 check Git status
 - **One workspace**. Each binding requires an explicit `--root` for the default directory. Each `--project NAME=PATH` starts at the workspace root. Chinese and English names are supported. `bind` replaces the entire mapping. Choose `.` only when the entire workspace is intended.
 - **Multiple workspaces**. For another authorized profile run `runporter skill bind api --root src`, change the arguments to `["mcp", "--skill", "app,api"]` and open a new session. Switch with `$runporter api List files` and `$runporter app Search for timeout` without changing the CLI default.
 - **Selection lifetime**. `devices({})` lists endpoints only. Select a single verified match with `{"target":"工作机","project":"文档"}`. Send its `selection` and workspace-relative paths including `root` on file calls. Reselect after discovery, project changes, five minutes, reconnection or configuration changes. Ambiguity, unavailable endpoints and missing or removed mappings prevent selection. There is no fallback to the workspace root.
-- **Isolation**. Every operation rechecks private settings in the caller’s `RUNPORTER_HOME` (default `~/.runporter`). `runporter skill unbind app` clears the mapping. Also update the startup list when removing an endpoint permanently. A recreated profile needs a fresh binding and MCP restart. The restricted `--skill` entry excludes tasks and patches. Separate accounts and grants on both peers enforce isolation between projects. Aliases cannot revoke other clients’ existing permissions.
+- **Isolation**. Every operation rechecks private settings in the caller’s `RUNPORTER_HOME` (default `~/.runporter`). `runporter skill unbind app` clears the mapping. Also update the startup list when removing an endpoint permanently. A recreated profile needs a fresh binding and MCP restart. The `--skill` entry excludes tasks and patches unless you [enable paired development](#develop-on-a-paired-device). Separate accounts and grants on both peers enforce isolation between projects. Aliases cannot revoke other clients’ existing permissions.
 
 ## Security
 

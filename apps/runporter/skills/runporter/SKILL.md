@@ -1,6 +1,6 @@
 ---
 name: runporter
-description: Select a RunPorter device and project by profile or Chinese nickname. Read remote code, search logs, preview images, compare approved Git files, or request a locally approved screenshot. Use for 查看设备、切换项目、远程检索、查看日志、窗口截图 and explicitly requested SSH 开发 on separate development accounts.
+description: Select a RunPorter device and project by profile or Chinese nickname. Read remote code, search logs, preview images, compare approved Git files, or request a locally approved screenshot. Use for 查看设备、切换项目、远程检索、查看日志、窗口截图、远程开发、修改草稿、编译和测试 on paired devices. Reserve SSH 开发 for explicit requests on separate accounts.
 ---
 
 # RunPorter
@@ -20,6 +20,13 @@ Default to restricted mode on the trusted MCP server named `runporter`. Use the 
 - For every new request select with `runporter_devices` once, e.g. `$runporter 工作机 文档 搜索 timeout` uses `{"target":"工作机","project":"文档"}`. Target is the exact device nickname, device name or profile. Project is optional. If unclear, list first and ask. Never drop an explicit selector.
 - Require exactly one verified result and a fresh `selection`. Pass it on every operation, with paths relative to the **workspace**, including the returned `root` prefix exactly once. For root `.` use plain relative paths. Never use absolute paths or `..`. Switching projects, listing or reselecting invalidates earlier selections, so do it sequentially. For a follow-up reselect and check the previous profile, device, workspace and root.
 - Stop on ambiguity, unavailable server, denied path, stale selection or changed binding. Do not try another endpoint, directory or local checkout. Keep IDs, selections and private data out of the answer.
+
+## Remote development on a paired device
+
+- For 远程开发, fixes, builds or tests, use the same restricted selection above. Do not ask for an SSH account, UID or socket. Use only the operations the user requested. If the selection lacks `development`, explain that the existing `mcp --skill` entry needs `--paired-dev` and a new session. Never switch to SSH on failure.
+- For edits require `development.isolatedPatches`. Read the exact file first, then use `runporter_apply_patch` with selection, path, version and UTF-8 diff starting with @@ hunks, no file headers, ending in a newline. Check the result by reading the edited file. Report that edits are isolated drafts pending owner review. Drafts may expire on disconnect.
+- For builds or tests use `runporter_run` with the same selection and an exact name from `development.tasks`. Supply the latest `info.draftRevision` from the patch or stat for edited drafts. Inspect exit code, stderr, truncation and output writes. Use `runporter_task_log` with task and logId for archived output. Tasks and logs require a selected workspace root `.`. Never widen a selection automatically.
+- Explain missing device grants or taskBlock. Stop on denial, stale selection, disconnect, timeout or uncertain result. Never replay a write or a task automatically.
 
 ## Use the smallest read
 

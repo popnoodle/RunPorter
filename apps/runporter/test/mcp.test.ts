@@ -99,7 +99,25 @@ test(
     await assert.rejects(
       basic.callTool({ name: 'runporter_screenshot', arguments: { selection: randomUUID() } }),
     );
-    for (const flag of [['--allow-patch'], ['--task', 'build'], ['--desktop', '--allow-patch']]) {
+    const paired = await connect(t, [...args, '--paired-dev', '--desktop'], root);
+    const { tools } = await paired.listTools();
+    assert.deepEqual(
+      tools
+        .filter((t) => t.annotations?.destructiveHint)
+        .map((t) => t.name)
+        .sort(),
+      ['runporter_apply_patch', 'runporter_run'],
+    );
+    assert(tools.some((t) => t.name === 'runporter_task_log' && t.annotations?.readOnlyHint));
+    assert(tools.some((t) => t.name === 'runporter_screenshot'));
+    assert(!tools.some((t) => /_(exec|write|discard|publish|delete)$/.test(t.name)));
+    for (const flag of [
+      ['--allow-patch'],
+      ['--task', 'build'],
+      ['--desktop', '--allow-patch'],
+      ['--paired-dev', '--paired-dev'],
+      ['--paired-dev', '--ssh-dev'],
+    ]) {
       const run = spawnSync(process.execPath, [cli, 'mcp', ...args, ...flag], {
         env: { RUNPORTER_HOME: root },
         stdio: 'ignore',

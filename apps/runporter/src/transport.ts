@@ -341,6 +341,7 @@ export async function listenTransport(
               services: files.policy.views?.services?.map((s) => s.name),
               isolatedPatches: files.policy.isolatedPatches,
               tasks: files.policy.taskNames,
+              pinnedTasks: true,
               sandbox: files.policy.sandbox,
             },
             views: {

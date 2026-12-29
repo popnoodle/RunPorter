@@ -135,6 +135,20 @@ $runporter app 查看 logs/build.log 最后 20 条含 error 的日志
 $runporter 工作机 查看 images/icon.png
 ```
 
+### 用已配对设备远程开发
+
+保留原来的设备配对、profile、昵称和项目映射。升级 RunPorter 和 Skill 后，在现有 `runporter` 入口的参数末尾追加 `--paired-dev`，重新打开会话。无需配置 SSH 开发账号、UID 或 `broker.sock`。
+
+```toml
+args = ["mcp", "--skill", "app", "--paired-dev"]
+```
+
+开关作用于名单中的所有 profile。若使用 `enabled_tools`，按需加入 `runporter_apply_patch`、`runporter_run`、`runporter_task_log`。先试 `$runporter 工作机 查看远程开发权限和可用任务`。选择设备后，`development` 显示补丁开关、可用任务和任务不可用的原因。
+
+- **改代码**。服务端和设备端须已配置[隔离补丁](docs/runporter-workspaces.md#隔离补丁)。只能编辑当前项目下列入 `patchPaths` 的文件。改动留在共享草稿中，由所有者审阅后应用。
+- **编译与测试**。任务和日志可能涉及整个工作区，仅在已授权并选中根目录 `.` 时开放。上例的 `src` 子目录仍可编辑获准的文件。若提示 `upgrade-service`，请升级并重启服务。任务名以两端登记的清单为准，仍需通过原有审批。
+- **示例**。对于已绑定整个工作区、允许修改 `src/main.c` 并登记了 `build` 和 `test` 的设备，可以说 `$runporter 工作机 修复 src/main.c 的编译错误，用草稿运行 build 和 test，展示结果`。
+
 ### 只读工具
 
 | 需求 | MCP 工具和限制 |
@@ -281,7 +295,7 @@ $runporter SSH 开发 测试机 工具 查看 Git 状态
 - **同一工作区**　每次绑定都要用 `--root` 指定默认目录，`--project 名称=路径` 均从工作区根起算。支持中文和英文别名。`bind` 整体替换该 profile 的映射。只有明确希望访问整个工作区时才配置 `.`。
 - **跨工作区**　为另一个已授权 profile 执行 `runporter skill bind api --root src`，将启动参数改为 `["mcp", "--skill", "app,api"]` 并重开会话。随后用 `$runporter api 列出文件` 和 `$runporter app 搜索 timeout` 切换。无需修改 CLI 默认值。
 - **选择有效期**　`devices({})` 只列出入口。用 `{"target":"工作机","project":"文档"}` 选择唯一已验证的入口。文件调用必须同时提交返回的 `selection` 和带 `root` 前缀的工作区相对路径。重新发现、切换、超过五分钟、重连或变更配置后需重新选择。出现歧义、入口不可用、映射丢失或解绑时停止选择，不回退到工作区根。
-- **隔离**　配置保存在调用账号私有的 `RUNPORTER_HOME`（默认 `~/.runporter`），每次操作复核。`runporter skill unbind app` 撤下映射，长期移除须同步更新启动名单。删除再创建 profile 需要重新绑定并重启 MCP。受限的 `--skill` 入口禁用任务和补丁。独立账号和服务端、设备端授权仍是跨项目隔离的基础，项目别名不能撤销其他客户端已有的权限。
+- **隔离**　配置保存在调用账号私有的 `RUNPORTER_HOME`（默认 `~/.runporter`），每次操作复核。`runporter skill unbind app` 撤下映射，长期移除须同步更新启动名单。删除再创建 profile 需要重新绑定并重启 MCP。`--skill` 默认禁用任务和补丁，按需[启用远程开发](#用已配对设备远程开发)。独立账号和服务端、设备端授权仍是跨项目隔离的基础，项目别名不能撤销其他客户端已有的权限。
 
 ## 权限与安全
 

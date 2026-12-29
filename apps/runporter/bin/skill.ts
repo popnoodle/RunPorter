@@ -255,6 +255,7 @@ export const scopePath = (root: string, path: string) => {
 export type LiveDevice = {
   deviceId: string;
   workspace: string;
+  runtime?: { isolatedPatches?: boolean; tasks?: string[]; pinnedTasks?: boolean };
   alias?: string;
   phase: string;
   policyDigest?: string;

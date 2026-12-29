@@ -297,7 +297,13 @@ def tunnel_test():
             assert base64.b64decode(result["stdout"]) == target.read_bytes() == b"frozen command input"
             assert base64.b64decode(result["stderr"]) == b"stderr\n"
             assert target.stat().st_uid == 3
-            approve(dict(type="command", operation=dict(action="run", task="check")))
+            live = call(user, type="binding")["result"]
+            assert live["runtime"]["pinnedTasks"]
+            pin = {key: live[key] for key in ("deviceId", "workspace", "generation", "revision", "policyDigest")}
+            task = dict(type="command", operation=dict(action="run", task="check"))
+            stale = dict(pin, generation=pin["generation"] + 1)
+            assert call(user, **task, ifBound=stale)["error"] == "stale-selection"
+            approve(dict(task, ifBound=pin))
             assert base64.b64decode(receive(user)["result"]["info"]["stdout"]) == b"worker sample"
             assert not (root / "workspace/discarded").exists()
             approve(execute("echo changed > blocked"))

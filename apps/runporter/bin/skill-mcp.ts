@@ -1,7 +1,25 @@
 import { z } from 'zod';
-import { fileRequest, FileFault, pagination, requireFile, viewLabel } from '../src/file-policy.ts';
+import {
+  commandRequest,
+  fileRequest,
+  FileFault,
+  logView,
+  pagination,
+  requireFile,
+  taskId,
+  viewLabel,
+  type FileRequest,
+} from '../src/file-policy.ts';
 import { tailView } from '../src/text.ts';
-import { selectedBase, scopePath, selector, selectionManager, skillRegistry } from './skill.ts';
+import {
+  selectedBase,
+  scopePath,
+  selector,
+  selectionManager,
+  skillRegistry,
+  type LiveDevice,
+} from './skill.ts';
+import { patchFields, taskReceipt } from './mcp-development.ts';
 import { request } from './request.ts';
 import { dispatchBinding } from '../src/local.ts';
 import {
@@ -23,7 +41,23 @@ const selected = {
   selection: z.uuid().describe('Opaque selection returned by runporter_devices for this project.'),
 };
 const at = { ...selected, path };
+const task = { ...selected, task: taskId, ...logView };
+const developmentTools = {
+  apply_patch: [
+    z.strictObject({ ...at, ...patchFields }),
+    'Patch one authorized UTF-8 file in the isolated draft only. Use its read version and @@ hunks without file headers, ending in a newline. Keep info.draftRevision for run.',
+  ],
+  run: [
+    z.strictObject({ ...task, draftRevision: z.uuid().optional() }),
+    'Run a fixed task from development.tasks returned by runporter_devices. Supply the latest draftRevision for edits. Task outputs may require approval.',
+  ],
+  task_log: [
+    z.strictObject({ ...task, logId: z.uuid() }),
+    'Read an archived log of a selected workspace task without rerunning it.',
+  ],
+} as const;
 const definitions = {
+  ...developmentTools,
   devices: [
     selector,
     'List trusted devices with {} or select one with target (alias, profile) and optional project. Every discovery invalidates the previous selection.',
@@ -121,9 +155,31 @@ export function desktopStatus(enabled: boolean, shared?: boolean) {
   return 'requires-project-and-owner-approval';
 }
 
-export function skillTools(profiles: string[], desktop: boolean) {
+function development({ runtime }: LiveDevice, root: string) {
+  // The task snapshot, outputs and archived logs may span the entire workspace.
+  const taskBlock =
+    root !== '.'
+      ? 'workspace-root-required'
+      : !runtime?.tasks?.length
+        ? 'no-tasks'
+        : runtime.pinnedTasks !== true
+          ? 'upgrade-service'
+          : undefined;
+  return {
+    isolatedPatches: runtime?.isolatedPatches === true,
+    tasks: taskBlock ? [] : (runtime?.tasks ?? []),
+    taskBlock,
+  };
+}
+
+export function skillTools(
+  profiles: string[],
+  desktop: boolean,
+  pairedDev = false,
+  connect = request,
+) {
   const router = selectionManager(skillRegistry(profiles), async (profile) => {
-    const channel = await request(undefined, undefined, profile);
+    const channel = await connect(undefined, undefined, profile);
     requireFile(channel, 'binding-mismatch');
     try {
       return channel.bound;
@@ -133,20 +189,32 @@ export function skillTools(profiles: string[], desktop: boolean) {
   });
   const walk = walker();
   const catalog = (Object.keys(definitions) as Name[])
+    .filter((name) => pairedDev || !Object.hasOwn(developmentTools, name))
     .filter((name) => desktop || !['windows', 'window_capture', 'screenshot'].includes(name))
     .map((name) => ({
       name: 'runporter_' + name,
       description: definitions[name][1],
       inputSchema: z.toJSONSchema(definitions[name][0], { target: 'draft-7' }),
-      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      annotations: {
+        readOnlyHint: name !== 'apply_patch' && name !== 'run',
+        destructiveHint: name === 'apply_patch' || name === 'run',
+        openWorldHint: false,
+      },
     }));
   async function call(params: Record<string, unknown>, signal: AbortSignal) {
     const item = catalog.find((t) => t.name === params.name);
     if (!item) return;
     const name = item.name.slice('runporter_'.length) as Name;
     // Even a malformed attempt to switch invalidates any prior authorization.
-    if (name === 'devices')
-      return router.select(params.arguments === undefined ? {} : params.arguments, signal);
+    if (name === 'devices') {
+      const result = await router.select(
+        params.arguments === undefined ? {} : params.arguments,
+        signal,
+      );
+      if (!pairedDev || !result.selection) return result;
+      const { bound, root } = router.verify(result.selection);
+      return { ...result, development: development(bound, root) };
+    }
     const parsed = definitions[name][0].safeParse(params.arguments ?? {});
     if (!parsed.success) return;
     requireFile('selection' in parsed.data, 'select-project');
@@ -156,7 +224,7 @@ export function skillTools(profiles: string[], desktop: boolean) {
     const pinned = dispatchBinding.strip().safeParse(bound);
     requireFile(pinned.success, 'upgrade-peers');
     signal = AbortSignal.any([signal, controller.signal]);
-    const endpoint = await request(undefined, undefined, profile);
+    const endpoint = await connect(undefined, undefined, profile);
     requireFile(endpoint, 'binding-mismatch');
     const client = endpoint;
     const check = () => {
@@ -178,7 +246,7 @@ export function skillTools(profiles: string[], desktop: boolean) {
     try {
       check();
       const capabilities = client.bound.views;
-      const send: Send = async (op) => {
+      const send = async (op: FileRequest, diff?: string): ReturnType<Send> => {
         check();
         const operation = fileRequest.parse(op);
         scopePath(root, operation.path);
@@ -187,6 +255,7 @@ export function skillTools(profiles: string[], desktop: boolean) {
         const { result, error, requestId } = await client.call({
           type: 'file',
           operation,
+          data: diff === undefined ? undefined : Buffer.from(diff).toString('base64'),
           ifBound: pinned.data,
         });
         check();
@@ -194,6 +263,32 @@ export function skillTools(profiles: string[], desktop: boolean) {
         return result;
       };
       async function dispatch() {
+        if (name === 'apply_patch') {
+          requireFile(development(bound, root).isolatedPatches, 'patch-disabled');
+          const { path, version, diff } = definitions.apply_patch[0].parse(args);
+          const { info, requestId } = await send({ action: 'apply_patch', path, version }, diff);
+          requireFile(info.kind === 'patched', 'invalid-reply');
+          return { info, requestId };
+        }
+        if (name === 'run' || name === 'task_log') {
+          const access = development(bound, root);
+          if (access.taskBlock) throw new FileFault(access.taskBlock);
+          const operation = commandRequest.parse({ action: 'run', ...fields });
+          requireFile(
+            operation.action === 'run' && access.tasks.includes(operation.task),
+            'invalid-task',
+          );
+          check();
+          const { result, error, requestId } = await client.call({
+            type: 'command',
+            operation,
+            ifBound: pinned.data,
+          });
+          check();
+          if (error) throw new FileFault(error, 0, requestId);
+          requireFile(result.info.kind === 'executed', 'invalid-reply');
+          return taskReceipt(result.info, result.requestId, name === 'run');
+        }
         if (name === 'find' || name === 'tree')
           return walk(selection, root, fields, send, !!capabilities?.typedList);
         if (name === 'git_branch' || name === 'git_history' || name === 'git_changes') {

@@ -1,7 +1,7 @@
 // A narrow stdio client of the authenticated request socket. It has no access
 // to the administration channel, approvals, device credentials or arbitrary local files.
 import { z } from 'zod';
-import { budget, cost } from '../src/text.ts';
+import { patchFields, taskReceipt } from './mcp-development.ts';
 import {
   fileRequest,
   FileFault,
@@ -14,7 +14,7 @@ import { skillTools } from './skill-mcp.ts';
 import { request } from './request.ts';
 
 export const mcpUsage =
-  'runporter mcp [--task <registered-task> [--background]] [--allow-patch]\nrunporter mcp --skill <profile[,profile...]> [--desktop]\nrunporter mcp --ssh-dev <broker-uid> <absolute.sock>';
+  'runporter mcp [--task <registered-task> [--background]] [--allow-patch]\nrunporter mcp --skill <profile[,profile...]> [--desktop] [--paired-dev]\nrunporter mcp --ssh-dev <broker-uid> <absolute.sock>';
 const version = '2025-11-25';
 const versions = new Set([version, '2025-06-18', '2025-03-26', '2024-11-05']);
 const target = { device: z.string().min(1), workspace: z.string().min(1) };
@@ -59,12 +59,7 @@ function tools(task?: string, patches = false, background = false) {
       z.strictObject({
         ...target,
         path,
-        version: z.string().regex(/^[a-f0-9]{64}$/),
-        diff: z
-          .string()
-          .min(1)
-          .max(max)
-          .refine((s) => !/[\0\uD800-\uDFFF]/u.test(s)),
+        ...patchFields,
       }),
     );
   schemas.set(
@@ -183,33 +178,7 @@ function tools(task?: string, patches = false, background = false) {
         return { text, requestId: result.requestId, sha256: info.sha256 };
       }
       if (info.kind === 'executed') {
-        const failed =
-          name === 'run' &&
-          (info.exitCode !== 0 || info.writes.some((w: { error?: string }) => w.error));
-        const taskResult = {
-          requestId: result.requestId,
-          exitCode: info.exitCode,
-          failure: info.failure,
-          manifest: info.manifest,
-          draftRevision: info.draftRevision,
-          viewError: info.viewError,
-          editorReport: info.editorReport,
-          logId: info.logId,
-          truncated: info.truncated,
-          writes: info.writes,
-          stdout: Buffer.from(info.stdout, 'base64').toString(),
-          stderr: Buffer.from(info.stderr, 'base64').toString(),
-          ...(failed ? { error: info.failure ?? 'task-failed' } : {}),
-        };
-        // A long output manifest must never hide the task receipt or exit code.
-        if (cost(taskResult) > budget)
-          return {
-            ...taskResult,
-            writes: [],
-            writeCount: info.writes.length,
-            writesTruncated: true,
-          };
-        return taskResult;
+        return taskReceipt(info, result.requestId, name === 'run');
       }
       return { info, requestId: result.requestId };
     } finally {
@@ -224,8 +193,10 @@ export async function mcp(args: string[]) {
   const dev = args[0] === '--ssh-dev';
   if (dev && (args.length !== 3 || !args[1])) return 2;
   const skill = args[0] === '--skill';
-  const desktop = args[2] === '--desktop';
-  if (skill && (!args[1] || args.length !== (desktop ? 3 : 2))) {
+  const flags = args.slice(2);
+  const desktop = flags.includes('--desktop');
+  const pairedDev = flags.includes('--paired-dev');
+  if (skill && (!args[1] || flags.length !== Number(desktop) + Number(pairedDev))) {
     console.error(mcpUsage);
     return 2;
   }
@@ -250,7 +221,7 @@ export async function mcp(args: string[]) {
     instance = dev
       ? await (await import('./dev-broker.ts')).proxy(Number(args[1]), args[2])
       : skill
-        ? skillTools(args[1].split(','), desktop)
+        ? skillTools(args[1].split(','), desktop, pairedDev)
         : tools(args[1], patches, background);
   } catch {
     console.error(

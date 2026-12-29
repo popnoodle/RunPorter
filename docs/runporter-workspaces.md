@@ -67,7 +67,7 @@ runporter list mac app src --offset 20 --limit 20
 - 同时启用隔离补丁和固定任务时，逐个核对任务的 `entryPaths`。把任务入口、配置和间接加载的脚本列为相对工作区根的路径，例如 `"entryPaths": ["ci/driver", "compiler.rules"]`。仅当启动逻辑都在固定命令里，没有额外的项目入口时才填 `"inline"`。只有已知解释器直接接受单一普通文件参数时可省略声明。其他任务漏填会报 `task-entry-required`。
 - 两端根据快照的 `cwd` 检查直接参数、Linux 的 `/work/` 路径、常见文件选项和构建工具的 `-C` 参数。声明不能解除自动保护。任意 Shell 片段、动态加载和构建依赖仍需所有者核实。把允许修改的源码和测试视为不可信代码，保持断网与任务隔离。
 - `protectedPaths` 对整个工作区生效，各任务的入口也会合并保护。两种列表均接受 1–64 个相对路径，按文件或整个子树匹配，不展开通配符。任一声明变更都会改变授权摘要。远端补丁命中保护规则、未列入白名单或被策略拒绝时，响应和状态查询统一给出 `patch-disabled`，具体原因保留在本地审计。
-- 仅显式启动 `runporter mcp --allow-patch --task build` 才同时提供补丁与构建工具。单独的启动选项不能扩大设备授权。所有共享同一入口的调用者都能在授权范围内看到该工作区当前连接的修改。需互相隔离时使用不同主体和工作区。
+- 普通入口用 `runporter mcp --allow-patch --task build` 同时启用补丁与构建工具。已绑定的 Skill 可用 [`--paired-dev`](../README.md#用已配对设备远程开发) 复用配对。单独的启动选项不能扩大设备授权。所有共享同一入口的调用者都能在授权范围内看到该工作区当前连接的修改。需互相隔离时使用不同主体和工作区。
 - 使用 `runporter_read` 或 `runporter_stat` 返回的 `version`。给 `runporter_apply_patch` 传 `device`、`workspace`、`path`、`version` 和 `diff`，例如 `"@@ -1 +1 @@\n-#define N 0\n+#define N 7\n"`。成功回执包含 `info.isolated: true`、新版本 `info.version` 和修改后全文的 SHA-256。下一次补丁必须绑定新版本。查询时的窗口摘要不能替代版本。
 - 单文件修改前后各最多 8 MiB，隔离补丁最多 64 KiB。MCP 请求还要给 JSON 编码留出空间。设备每个工作区最多保留 16 MiB 修改后的文件，所有工作区共 64 MiB。构建另计快照预算，大于 1 MiB 的输入要配置 `snapshot`。补丁不执行外部程序，要求 UTF-8、非空文本以 LF 结尾、单文件、行号和上下文精确匹配。
 - `info.version` 绑定单个文件，`info.draftRevision` 绑定当前工作区的整份内存副本。每次成功修改或清空都会生成新的副本版本。在修改后调用 `runporter_run` 必须传 `draftRevision`，可从补丁回执或 `runporter_stat` 的 `info` 中取得。缺失时返回 `draft-revision-required`，版本不匹配时返回 `conflict`。设备在快照建立前后及启动任务前核对版本。当前入口的其他会话仍能读取该副本，核对内容后再提交构建。

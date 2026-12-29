@@ -199,7 +199,7 @@ const args = z
   )
   .max(64)
   .refine((values) => Buffer.byteLength(JSON.stringify(values)) <= 16384);
-const taskId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/);
+export const taskId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/);
 export const logView = {
   tail: z.int().min(1).max(MAX_BG_LOG_LINES).optional(),
   filter: z

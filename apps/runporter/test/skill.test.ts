@@ -331,3 +331,127 @@ test('every dispatch requires the pinned verified peer even when the original co
     assert.throws(() => checkDispatch(pin, { ...live, ...changed }), /stale-selection/);
   }
 });
+
+test(
+  'paired development reuses the selected profile, pins edits and tasks and limits project scope',
+  posix,
+  async (t) => {
+    const { bound } = await setup(t);
+    skillCli(['bind', 'app', '--alias', '工作机', '--root', '.', '--project', '客户端=src']);
+    const { skillTools } = await import('../bin/skill-mcp.ts');
+    const { dispatchBinding } = await import('../src/local.ts');
+    const runtime = { isolatedPatches: true, tasks: ['build', 'test'], pinnedTasks: true };
+    const live = { ...bound, revision: 1, generation: 2, policyDigest: 'a'.repeat(64), runtime };
+    const pin = dispatchBinding.strip().parse(live);
+    const draftRevision = randomUUID();
+    const logId = randomUUID();
+    const requestId = randomUUID();
+    const version = 'b'.repeat(64);
+    const diff = '@@ -1 +1 @@\n-old\n+new\n';
+    const patch = { path: 'src/main.ts', version, diff };
+    const sent: object[] = [];
+    const server = skillTools(['app'], false, true, async (_, __, profile) => {
+      assert.equal(profile?.name, 'app');
+      return {
+        bound: structuredClone(live),
+        close() {},
+        async call(message) {
+          if ('type' in message && message.type === 'binding') return { result: live };
+          sent.push(message);
+          const info =
+            'type' in message && message.type === 'file'
+              ? { kind: 'patched', draftRevision, isolated: true }
+              : {
+                  kind: 'executed',
+                  exitCode: 1,
+                  stdout: '',
+                  stderr: 'ZXJyb3I=',
+                  writes: [],
+                  logId,
+                  draftRevision,
+                };
+          return { result: { requestId, info } };
+        },
+      };
+    });
+    const invoke = (name: string, args: object) =>
+      server.call({ name: 'runporter_' + name, arguments: args }, new AbortController().signal);
+    async function select(project?: string) {
+      const result = await invoke('devices', { target: '工作机', project });
+      assert(result && 'development' in result && result.selection);
+      return result;
+    }
+    const sub = await select('客户端');
+    assert.equal(sub.development.taskBlock, 'workspace-root-required');
+    assert.deepEqual(sub.development.tasks, []);
+    const child = { selection: sub.selection };
+    await assert.rejects(invoke('run', { ...child, task: 'test' }), /workspace-root-required/);
+    await assert.rejects(
+      invoke('task_log', { ...child, task: 'test', logId }),
+      /workspace-root-required/,
+    );
+    await assert.rejects(
+      invoke('apply_patch', { ...child, ...patch, path: 'src2/main.ts' }),
+      /outside-project/,
+    );
+    for (const change of [{ version: undefined }, { publish: true }, { diff: '\0' }])
+      assert.equal(await invoke('apply_patch', { ...child, ...patch, ...change }), undefined);
+    assert.equal(sent.length, 0);
+    const edited = await invoke('apply_patch', { ...child, ...patch });
+    assert(
+      edited &&
+        'info' in edited &&
+        edited.info?.kind === 'patched' &&
+        edited.info.draftRevision === draftRevision,
+    );
+    assert.deepEqual(sent.pop(), {
+      type: 'file',
+      ifBound: pin,
+      data: Buffer.from(diff).toString('base64'),
+      operation: { action: 'apply_patch', path: patch.path, version },
+    });
+    const workspace = await select();
+    assert.deepEqual(workspace.development.tasks, runtime.tasks);
+    await assert.rejects(invoke('apply_patch', { ...child, ...patch }), /select-project/);
+    const args = { selection: workspace.selection, task: 'build' };
+    await assert.rejects(invoke('run', { ...args, task: 'unknown' }), /invalid-task/);
+    for (const change of [
+      { logId },
+      { args: [] },
+      { cwd: '.' },
+      { action: 'exec' },
+      { ifBound: pin },
+    ])
+      assert.equal(await invoke('run', { ...args, ...change }), undefined);
+    assert.equal(sent.length, 0);
+    const run = await invoke('run', { ...args, draftRevision });
+    assert(run && 'error' in run && run.error === 'task-failed' && run.stderr === 'error');
+    assert.deepEqual(sent.pop(), {
+      type: 'command',
+      ifBound: pin,
+      operation: { action: 'run', task: 'build', draftRevision },
+    });
+    const log = await invoke('task_log', { ...args, logId, tail: 4 });
+    assert(log && !('error' in log) && 'exitCode' in log && log.exitCode === 1);
+    assert.deepEqual(sent.pop(), {
+      type: 'command',
+      ifBound: pin,
+      operation: { action: 'run', task: 'build', logId, tail: 4 },
+    });
+    live.generation++;
+    await assert.rejects(invoke('run', args), /stale-selection/);
+    runtime.pinnedTasks = false;
+    const old = await select();
+    await assert.rejects(invoke('run', { ...args, selection: old.selection }), /upgrade-service/);
+    runtime.isolatedPatches = false;
+    runtime.tasks = [];
+    const restricted = await select();
+    assert.equal(restricted.development.isolatedPatches, false);
+    await assert.rejects(
+      invoke('apply_patch', { selection: restricted.selection, ...patch }),
+      /patch-disabled/,
+    );
+    await assert.rejects(invoke('run', { ...args, selection: restricted.selection }), /no-tasks/);
+    assert.equal(sent.length, 0);
+  },
+);
