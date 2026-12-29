@@ -51,13 +51,20 @@ export const ActionNameSchema = z.enum([
   'stat',
   'read',
   'search',
+  'find',
+  'batch_read',
+  'read_image',
   'write',
   'patch',
   'delete',
+  'file_chunk_read',
+  'file_chunk_write',
   'exec',
   'job_start',
   'job_status',
   'job_log',
+  'job_list',
+  'job_wait',
   'job_cancel',
 ]);
 export type ActionName = z.infer<typeof ActionNameSchema>;
@@ -99,6 +106,52 @@ export const SearchParamsSchema = z.object({
   contextLines: z.number().int().min(0).max(10).default(0),
 });
 export type SearchParams = z.infer<typeof SearchParamsSchema>;
+
+export const FindParamsSchema = z.object({
+  workspace: z.string().min(1).optional(),
+  path: z.string().default('.'),
+  pattern: z.string().min(1),
+  exclude: z.array(z.string()).optional(),
+  maxDepth: z.number().int().min(1).max(32).default(16),
+  maxResults: z.number().int().min(1).max(2000).default(200),
+  includeDirs: z.boolean().optional(),
+});
+export type FindParams = z.infer<typeof FindParamsSchema>;
+
+export const BatchReadParamsSchema = z.object({
+  workspace: z.string().min(1).optional(),
+  paths: z.array(z.string().min(1)).min(1).max(16),
+  startLine: z.number().int().min(1).default(1),
+  limit: z.number().int().min(1).max(1000).default(200),
+  maxBytesPerFile: z.number().int().min(1024).max(262144).default(65536),
+});
+export type BatchReadParams = z.infer<typeof BatchReadParamsSchema>;
+
+export const ReadImageParamsSchema = z.object({
+  workspace: z.string().min(1).optional(),
+  path: z.string().min(1),
+  maxBytes: z.number().int().min(1024).max(4194304).default(4194304),
+});
+export type ReadImageParams = z.infer<typeof ReadImageParamsSchema>;
+
+export const FileChunkReadParamsSchema = z.object({
+  workspace: z.string().min(1).optional(),
+  path: z.string().min(1),
+  offset: z.number().int().min(0).default(0),
+  length: z.number().int().min(1).max(1048576).default(524288),
+});
+export type FileChunkReadParams = z.infer<typeof FileChunkReadParamsSchema>;
+
+export const FileChunkWriteParamsSchema = z.object({
+  workspace: z.string().min(1).optional(),
+  path: z.string().min(1),
+  offset: z.number().int().min(0).default(0),
+  data: z.string(),
+  truncate: z.boolean().optional(),
+  createDirs: z.boolean().default(true),
+  final: z.boolean().optional(),
+});
+export type FileChunkWriteParams = z.infer<typeof FileChunkWriteParamsSchema>;
 
 export const WriteParamsSchema = z.object({
   workspace: z.string().min(1).optional(),
@@ -163,9 +216,25 @@ export type ExecParams = z.infer<typeof ExecParamsSchema>;
 
 export const JobStartParamsSchema = z.object({
   ...ExecBaseShape,
+  name: z
+    .string()
+    .regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/)
+    .optional(),
   timeoutSec: z.number().int().min(1).max(14400).default(1800),
 });
 export type JobStartParams = z.infer<typeof JobStartParamsSchema>;
+
+export const JobListParamsSchema = z.object({
+  includeFinished: z.boolean().default(true),
+});
+export type JobListParams = z.infer<typeof JobListParamsSchema>;
+
+export const JobWaitParamsSchema = z.object({
+  jobId: z.string().min(1),
+  timeoutSec: z.number().int().min(1).max(3600).default(120),
+  tailBytes: z.number().int().min(256).max(262144).default(32768),
+});
+export type JobWaitParams = z.infer<typeof JobWaitParamsSchema>;
 
 export const JobStatusParamsSchema = z.object({
   jobId: z.string().min(1),
@@ -189,13 +258,20 @@ export const ActionParamSchemas = {
   stat: StatParamsSchema,
   read: ReadParamsSchema,
   search: SearchParamsSchema,
+  find: FindParamsSchema,
+  batch_read: BatchReadParamsSchema,
+  read_image: ReadImageParamsSchema,
   write: WriteParamsSchema,
   patch: PatchParamsSchema,
   delete: DeleteParamsSchema,
+  file_chunk_read: FileChunkReadParamsSchema,
+  file_chunk_write: FileChunkWriteParamsSchema,
   exec: ExecParamsSchema,
   job_start: JobStartParamsSchema,
   job_status: JobStatusParamsSchema,
   job_log: JobLogParamsSchema,
+  job_list: JobListParamsSchema,
+  job_wait: JobWaitParamsSchema,
   job_cancel: JobCancelParamsSchema,
 } as const;
 
@@ -276,6 +352,30 @@ export const WireFrameSchema = z.discriminatedUnion('type', [
     applied: z.boolean().optional(),
     previousBuildId: z.string().optional(),
     newBuildId: z.string().optional(),
+    error: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('tcp_open'),
+    streamId: z.string().min(1),
+    host: z.string().min(1),
+    port: z.number().int().min(1).max(65535),
+  }),
+  z.object({
+    type: z.literal('tcp_opened'),
+    streamId: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal('tcp_data'),
+    streamId: z.string().min(1),
+    data: z.string(),
+  }),
+  z.object({
+    type: z.literal('tcp_end'),
+    streamId: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal('tcp_close'),
+    streamId: z.string().min(1),
     error: z.string().optional(),
   }),
 ]);

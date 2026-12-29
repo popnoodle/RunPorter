@@ -12,7 +12,7 @@ const SUPPORTED_VERSIONS = new Set([
   '2025-03-26',
   '2024-11-05',
 ]);
-const MAX_RESPONSE_BYTES = 1024 * 1024;
+const MAX_RESPONSE_BYTES = 6 * 1024 * 1024;
 const MAX_INPUT_LINE_BYTES = 16 * 1024 * 1024;
 
 const DeviceField = {
@@ -59,6 +59,30 @@ const ToolDefs = [
     readOnly: true,
     destructive: false,
     schema: z.object({ ...DeviceField, ...ActionParamSchemas.search.shape }),
+  },
+  {
+    name: 'runporter_find',
+    description: 'Find files by glob pattern (e.g. "*.cs", "**/*Shader*") on a remote device.',
+    action: 'find' as ActionName,
+    readOnly: true,
+    destructive: false,
+    schema: z.object({ ...DeviceField, ...ActionParamSchemas.find.shape }),
+  },
+  {
+    name: 'runporter_batch_read',
+    description: 'Read up to 16 UTF-8 text files on a remote device in a single call.',
+    action: 'batch_read' as ActionName,
+    readOnly: true,
+    destructive: false,
+    schema: z.object({ ...DeviceField, ...ActionParamSchemas.batch_read.shape }),
+  },
+  {
+    name: 'runporter_read_image',
+    description: 'Read a PNG, JPEG, GIF, or WebP image from a remote device and return it as an MCP image content block.',
+    action: 'read_image' as ActionName,
+    readOnly: true,
+    destructive: false,
+    schema: z.object({ ...DeviceField, ...ActionParamSchemas.read_image.shape }),
   },
   {
     name: 'runporter_write',
@@ -129,12 +153,62 @@ const ToolDefs = [
     schema: z.object({ ...DeviceField, ...ActionParamSchemas.job_log.shape }),
   },
   {
+    name: 'runporter_job_list',
+    description: 'List active and recent background jobs on a remote device.',
+    action: 'job_list' as ActionName,
+    readOnly: true,
+    destructive: false,
+    schema: z.object({ ...DeviceField, ...ActionParamSchemas.job_list.shape }),
+  },
+  {
+    name: 'runporter_job_wait',
+    description: 'Wait for a background job (by jobId or name) to finish and return its final status and log tail.',
+    action: 'job_wait' as ActionName,
+    readOnly: true,
+    destructive: false,
+    schema: z.object({ ...DeviceField, ...ActionParamSchemas.job_wait.shape }),
+  },
+  {
     name: 'runporter_job_cancel',
     description: 'Cancel a running background job on a remote device.',
     action: 'job_cancel' as ActionName,
     readOnly: false,
     destructive: true,
     schema: z.object({ ...DeviceField, ...ActionParamSchemas.job_cancel.shape }),
+  },
+  {
+    name: 'runporter_forward_list',
+    description: 'List active TCP port forwards from this host loopback to remote devices.',
+    action: null as null,
+    localOp: 'forward_list' as const,
+    readOnly: true,
+    destructive: false,
+    schema: z.object({}),
+  },
+  {
+    name: 'runporter_forward_add',
+    description: 'Forward 127.0.0.1:<localPort> (0 for auto) on this host to <target> (host:port) reachable from a remote device.',
+    action: null as null,
+    localOp: 'forward_add' as const,
+    readOnly: false,
+    destructive: true,
+    schema: z.object({
+      ...DeviceField,
+      localPort: z.number().int().min(0).max(65535),
+      target: z.string().min(1),
+      name: z.string().max(64).optional(),
+    }),
+  },
+  {
+    name: 'runporter_forward_remove',
+    description: 'Close an active TCP port forward by its ID.',
+    action: null as null,
+    localOp: 'forward_remove' as const,
+    readOnly: false,
+    destructive: true,
+    schema: z.object({
+      id: z.string().min(1),
+    }),
   },
 ];
 
@@ -209,7 +283,20 @@ export async function runMcpServer(): Promise<number> {
     pending.set(id, ac);
     try {
       if (def.action === null) {
-        const res = await client.devices(ac.signal);
+        const localOp = 'localOp' in def ? def.localOp : undefined;
+        let res: unknown;
+        if (localOp === 'forward_list') {
+          res = await client.listForwards(ac.signal);
+        } else if (localOp === 'forward_add') {
+          res = await client.addForward(
+            parsed.data as { device: string; localPort: number; target: string; name?: string },
+            ac.signal,
+          );
+        } else if (localOp === 'forward_remove') {
+          res = await client.removeForward((parsed.data as { id: string }).id, ac.signal);
+        } else {
+          res = await client.devices(ac.signal);
+        }
         if (!ac.signal.aborted) {
           send({
             id,
@@ -239,6 +326,34 @@ export async function runMcpServer(): Promise<number> {
       if (ac.signal.aborted) return;
 
       if (res.ok) {
+        if (def.action === 'read_image') {
+          const img = res.result as {
+            path: string;
+            mimeType: string;
+            size: number;
+            sha256: string;
+            data: string;
+          };
+          send({
+            id,
+            result: {
+              content: [
+                { type: 'image', data: img.data, mimeType: img.mimeType },
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    path: img.path,
+                    mimeType: img.mimeType,
+                    size: img.size,
+                    sha256: img.sha256,
+                  }),
+                },
+              ],
+              isError: false,
+            },
+          });
+          return;
+        }
         send({
           id,
           result: {

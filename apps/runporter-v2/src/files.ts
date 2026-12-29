@@ -1,6 +1,7 @@
 import { applyPatch } from 'diff';
 import {
   closeSync,
+  createReadStream,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -11,13 +12,20 @@ import {
   rmSync,
   statSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { dirname, join, relative } from 'node:path';
 import {
   RunPorterError,
+  type BatchReadParams,
   type DeleteParams,
+  type FileChunkReadParams,
+  type FileChunkWriteParams,
+  type FindParams,
   type ListParams,
   type PatchParams,
+  type ReadImageParams,
   type ReadParams,
   type SearchParams,
   type StatParams,
@@ -444,4 +452,265 @@ export function deletePath(resolvedPath: string, params: DeleteParams) {
   }
   rmSync(resolvedPath, { recursive: Boolean(params.recursive), force: false });
   return { path: resolvedPath, deleted: true as const };
+}
+
+export function findFiles(resolvedRoot: string, params: FindParams) {
+  if (!existsSync(resolvedRoot)) {
+    throw new RunPorterError('ENOENT', `Directory does not exist: ${resolvedRoot}`);
+  }
+  const st = statSync(resolvedRoot);
+  if (!st.isDirectory()) {
+    throw new RunPorterError('ENOTDIR', `Path is not a directory: ${resolvedRoot}`);
+  }
+
+  const ci = process.platform === 'win32';
+  const patternRe = globToRegExp(params.pattern, ci);
+  const patternHasSlash = params.pattern.includes('/') || params.pattern.includes('\\');
+  const excludeSet = new Set(params.exclude ?? []);
+  const matches: Array<{ path: string; kind: 'file' | 'dir'; size?: number }> = [];
+  let truncated = false;
+  let scanned = 0;
+  const deadline = Date.now() + 5000;
+
+  const walk = (dir: string, depth: number) => {
+    if (truncated || Date.now() > deadline) {
+      truncated = true;
+      return;
+    }
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      if (Date.now() > deadline) {
+        truncated = true;
+        return;
+      }
+      if (excludeSet.has(name)) continue;
+      if (DEFAULT_IGNORES.has(name) && !params.pattern.includes(name)) continue;
+      const full = join(dir, name);
+      let lst;
+      try {
+        lst = lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (lst.isSymbolicLink()) continue;
+      scanned++;
+      const rel = relative(resolvedRoot, full).replaceAll('\\', '/');
+      if (params.exclude?.length && matchesGlobList(rel, name, params.exclude)) continue;
+
+      const isDir = lst.isDirectory();
+      const isFile = lst.isFile();
+      if ((isFile || (isDir && params.includeDirs)) && (patternRe.test(rel) || (!patternHasSlash && patternRe.test(name)))) {
+        if (matches.length >= params.maxResults) {
+          truncated = true;
+          return;
+        }
+        matches.push({
+          path: rel,
+          kind: isDir ? 'dir' : 'file',
+          ...(isFile ? { size: lst.size } : {}),
+        });
+      }
+      if (isDir && depth < params.maxDepth) {
+        walk(full, depth + 1);
+      }
+      if (truncated) return;
+    }
+  };
+
+  walk(resolvedRoot, 1);
+  matches.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return { root: resolvedRoot, matches, truncated, scanned };
+}
+
+export function batchReadFiles(
+  params: BatchReadParams,
+  resolveOne: (rawPath: string) => string,
+) {
+  const maxTotalBytes = 512 * 1024;
+  let usedBytes = 0;
+  const results: Array<{
+    path: string;
+    ok: boolean;
+    startLine?: number;
+    endLine?: number;
+    totalLines?: number;
+    truncated?: boolean;
+    sha256?: string;
+    content?: string;
+    error?: string;
+  }> = [];
+
+  for (const rawPath of params.paths) {
+    if (usedBytes >= maxTotalBytes) {
+      results.push({ path: rawPath, ok: false, error: 'Batch total size limit (512 KiB) reached.' });
+      continue;
+    }
+    try {
+      const resolved = resolveOne(rawPath);
+      const allowance = Math.min(params.maxBytesPerFile, maxTotalBytes - usedBytes);
+      const read = readFileRange(resolved, {
+        path: rawPath,
+        startLine: params.startLine,
+        limit: params.limit,
+        maxBytes: allowance,
+        encoding: 'utf8',
+      });
+      usedBytes += Buffer.byteLength(read.content, 'utf8');
+      results.push({
+        path: rawPath,
+        ok: true,
+        startLine: read.startLine,
+        endLine: read.endLine,
+        totalLines: read.totalLines,
+        truncated: read.truncated,
+        sha256: read.sha256,
+        content: read.content,
+      });
+    } catch (err) {
+      results.push({
+        path: rawPath,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+  return { files: results };
+}
+
+function detectImageMime(buf: Buffer): string | undefined {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return 'image/png';
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    buf.length >= 6 &&
+    buf[0] === 0x47 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x38
+  ) {
+    return 'image/gif';
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  return undefined;
+}
+
+export function readImageFile(resolvedPath: string, params: ReadImageParams) {
+  if (!existsSync(resolvedPath)) {
+    throw new RunPorterError('ENOENT', `Image file does not exist: ${resolvedPath}`);
+  }
+  const st = statSync(resolvedPath);
+  if (!st.isFile()) {
+    throw new RunPorterError('EISDIR', `Path is not a file: ${resolvedPath}`);
+  }
+  if (st.size > params.maxBytes) {
+    throw new RunPorterError(
+      'FILE_TOO_LARGE',
+      `Image is ${st.size} bytes (max ${params.maxBytes} bytes).`,
+    );
+  }
+  const buf = readFileSync(resolvedPath);
+  const mimeType = detectImageMime(buf);
+  if (!mimeType) {
+    throw new RunPorterError(
+      'INVALID_IMAGE',
+      `Unsupported image format for "${resolvedPath}". Supported: PNG, JPEG, GIF, WebP.`,
+    );
+  }
+  return {
+    path: resolvedPath,
+    mimeType,
+    size: buf.length,
+    sha256: sha256Hex(buf),
+    data: buf.toString('base64'),
+  };
+}
+
+export function readFileChunk(resolvedPath: string, params: FileChunkReadParams) {
+  if (!existsSync(resolvedPath)) {
+    throw new RunPorterError('ENOENT', `File does not exist: ${resolvedPath}`);
+  }
+  const st = statSync(resolvedPath);
+  if (!st.isFile()) {
+    throw new RunPorterError('EISDIR', `Path is not a file: ${resolvedPath}`);
+  }
+  if (params.offset >= st.size) {
+    return {
+      path: resolvedPath,
+      offset: params.offset,
+      bytesRead: 0,
+      size: st.size,
+      eof: true,
+      data: '',
+    };
+  }
+  const readLen = Math.min(params.length, st.size - params.offset);
+  const buf = Buffer.alloc(readLen);
+  const fd = openSync(resolvedPath, 'r');
+  let bytesRead = 0;
+  try {
+    bytesRead = readSync(fd, buf, 0, readLen, params.offset);
+  } finally {
+    closeSync(fd);
+  }
+  return {
+    path: resolvedPath,
+    offset: params.offset,
+    bytesRead,
+    size: st.size,
+    eof: params.offset + bytesRead >= st.size,
+    data: buf.subarray(0, bytesRead).toString('base64'),
+  };
+}
+
+function hashFileStream(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = createHash('sha256');
+    const stream = createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.once('end', () => resolve(hash.digest('hex')));
+    stream.once('error', reject);
+  });
+}
+
+export async function writeFileChunk(resolvedPath: string, params: FileChunkWriteParams) {
+  if (params.createDirs) {
+    mkdirSync(dirname(resolvedPath), { recursive: true });
+  }
+  const buf = Buffer.from(params.data, 'base64');
+  const shouldTruncate = params.offset === 0 && params.truncate !== false;
+  const flags = shouldTruncate || !existsSync(resolvedPath) ? 'w' : 'r+';
+  const fd = openSync(resolvedPath, flags);
+  try {
+    if (buf.length > 0) {
+      let written = 0;
+      while (written < buf.length) {
+        written += writeSync(fd, buf, written, buf.length - written, params.offset + written);
+      }
+    }
+  } finally {
+    closeSync(fd);
+  }
+  const st = statSync(resolvedPath);
+  const sha256 = params.final ? await hashFileStream(resolvedPath) : undefined;
+  return {
+    path: resolvedPath,
+    offset: params.offset,
+    bytesWritten: buf.length,
+    size: st.size,
+    ...(sha256 ? { sha256 } : {}),
+  };
 }

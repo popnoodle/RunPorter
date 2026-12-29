@@ -306,10 +306,25 @@ export function isCatastrophicCommand(
   return undefined;
 }
 
-const READ_ACTIONS = new Set<ActionName>(['list', 'stat', 'read', 'search']);
-const WRITE_ACTIONS = new Set<ActionName>(['write', 'patch', 'delete']);
+const READ_ACTIONS = new Set<ActionName>([
+  'list',
+  'stat',
+  'read',
+  'search',
+  'find',
+  'batch_read',
+  'read_image',
+  'file_chunk_read',
+]);
+const WRITE_ACTIONS = new Set<ActionName>(['write', 'patch', 'delete', 'file_chunk_write']);
 const EXEC_ACTIONS = new Set<ActionName>(['exec', 'job_start']);
-const JOB_QUERY_ACTIONS = new Set<ActionName>(['job_status', 'job_log', 'job_cancel']);
+const JOB_QUERY_ACTIONS = new Set<ActionName>([
+  'job_status',
+  'job_log',
+  'job_list',
+  'job_wait',
+  'job_cancel',
+]);
 
 export type PolicyEvalRequest = {
   action: ActionName;
@@ -332,6 +347,27 @@ export function evaluatePolicy(policy: EffectivePolicy, req: PolicyEvalRequest):
       return { decision: 'deny', reason: 'Sandbox is read-only; job control is disabled.' };
     }
     return { decision: 'allow', reason: 'Job control allowed.' };
+  }
+
+  // Evaluate every path in batch_read so no disallowed file can piggyback.
+  if (req.action === 'batch_read') {
+    const paths = Array.isArray(req.params.paths)
+      ? req.params.paths.filter((p): p is string => typeof p === 'string')
+      : [];
+    if (paths.length === 0) {
+      return { decision: 'deny', reason: 'batch_read requires a non-empty paths array.' };
+    }
+    let askDecision: PolicyDecision | undefined;
+    for (const p of paths) {
+      const sub = evaluatePolicy(policy, {
+        ...req,
+        action: 'read',
+        params: { path: p },
+      });
+      if (sub.decision === 'deny') return sub;
+      if (sub.decision === 'ask' && !askDecision) askDecision = sub;
+    }
+    return askDecision ?? { decision: 'allow', reason: 'Batch read allowed.' };
   }
 
   if (READ_ACTIONS.has(req.action) || WRITE_ACTIONS.has(req.action)) {

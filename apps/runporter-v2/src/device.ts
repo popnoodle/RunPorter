@@ -7,14 +7,20 @@ import { AuditLogger } from './audit.ts';
 import { defaultHomeDir } from './client.ts';
 import { JobManager, detectShells, runCommand } from './exec.ts';
 import {
+  batchReadFiles,
   deletePath,
+  findFiles,
   listDir,
   patchFile,
+  readFileChunk,
   readFileRange,
+  readImageFile,
   searchFiles,
   statPath,
+  writeFileChunk,
   writeFileContent,
 } from './files.ts';
+import { DeviceForwardClient } from './forward.ts';
 import {
   evaluatePolicy,
   mergePolicyLimits,
@@ -84,7 +90,8 @@ export class RunPorterDevice {
   private readonly home: string;
   private readonly config: DeviceConfig;
   private readonly audit: AuditLogger;
-  private readonly jobs = new JobManager();
+  private readonly jobs: JobManager;
+  private readonly forwards = new DeviceForwardClient();
   private readonly inFlight = new Map<string, AbortController>();
   private readonly shells: string[];
   private effectivePolicy: EffectivePolicy;
@@ -101,6 +108,11 @@ export class RunPorterDevice {
     this.home = home;
     this.config = config ?? loadDeviceConfig(home);
     this.audit = new AuditLogger(join(home, 'device-audit.jsonl'));
+    this.jobs = new JobManager(join(home, 'jobs'));
+    const reclaimed = this.jobs.sweepOrphans();
+    if (reclaimed.length > 0) {
+      log(`[runporter] Reclaimed orphan background job(s): ${reclaimed.join(', ')}`);
+    }
     this.shells = detectShells();
     this.effectivePolicy = { ...this.config.policy };
     this.log = log;
@@ -246,6 +258,20 @@ export class RunPorterDevice {
           return;
         }
 
+        if (
+          frame.type === 'tcp_open' ||
+          frame.type === 'tcp_data' ||
+          frame.type === 'tcp_end' ||
+          frame.type === 'tcp_close'
+        ) {
+          this.forwards.handleFrame(
+            frame,
+            (out) => this.sendFrame(out),
+            this.effectivePolicy.sandbox !== 'read-only',
+          );
+          return;
+        }
+
         if (frame.type === 'rpc_cancel') {
           this.inFlight.get(frame.id)?.abort();
           return;
@@ -266,6 +292,7 @@ export class RunPorterDevice {
 
       ws.once('close', () => {
         clearHeartbeat();
+        this.forwards.closeAll();
         signal?.removeEventListener('abort', cleanupEarly);
         if (!authed) {
           reject(new Error('Connection closed before authentication completed.'));
@@ -348,6 +375,7 @@ export class RunPorterDevice {
     }
     for (const ac of this.inFlight.values()) ac.abort();
     this.inFlight.clear();
+    this.forwards.closeAll();
     this.jobs.disposeAll();
     const ws = this.ws;
     this.ws = undefined;
@@ -437,6 +465,35 @@ export class RunPorterDevice {
           result = searchFiles(resolved, p);
           break;
         }
+        case 'find': {
+          const p = ActionParamSchemas.find.parse(parsedParams);
+          const { resolved } = resolveTargetPath(this.effectivePolicy, wsName, p.path);
+          result = findFiles(resolved, p);
+          break;
+        }
+        case 'batch_read': {
+          const p = ActionParamSchemas.batch_read.parse(parsedParams);
+          result = batchReadFiles(p, (rawPath) => resolveTargetPath(this.effectivePolicy, wsName, rawPath).resolved);
+          break;
+        }
+        case 'read_image': {
+          const p = ActionParamSchemas.read_image.parse(parsedParams);
+          const { resolved } = resolveTargetPath(this.effectivePolicy, wsName, p.path);
+          result = readImageFile(resolved, p);
+          break;
+        }
+        case 'file_chunk_read': {
+          const p = ActionParamSchemas.file_chunk_read.parse(parsedParams);
+          const { resolved } = resolveTargetPath(this.effectivePolicy, wsName, p.path);
+          result = readFileChunk(resolved, p);
+          break;
+        }
+        case 'file_chunk_write': {
+          const p = ActionParamSchemas.file_chunk_write.parse(parsedParams);
+          const { resolved } = resolveTargetPath(this.effectivePolicy, wsName, p.path);
+          result = await writeFileChunk(resolved, p);
+          break;
+        }
         case 'write': {
           const p = ActionParamSchemas.write.parse(parsedParams);
           const { resolved } = resolveTargetPath(this.effectivePolicy, wsName, p.path);
@@ -479,6 +536,16 @@ export class RunPorterDevice {
         case 'job_log': {
           const p = ActionParamSchemas.job_log.parse(parsedParams);
           result = this.jobs.log(p);
+          break;
+        }
+        case 'job_list': {
+          const p = ActionParamSchemas.job_list.parse(parsedParams);
+          result = this.jobs.list(p.includeFinished);
+          break;
+        }
+        case 'job_wait': {
+          const p = ActionParamSchemas.job_wait.parse(parsedParams);
+          result = await this.jobs.wait(p.jobId, p.timeoutSec, p.tailBytes, ac.signal);
           break;
         }
         case 'job_cancel': {

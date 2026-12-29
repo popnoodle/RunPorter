@@ -80,7 +80,27 @@ args = ["/path/to/runporter-v2/bin/runporter.js", "mcp"]
 }
 ```
 
-提供的 13 个工具：`runporter_devices`、`runporter_list`、`runporter_stat`、`runporter_read`、`runporter_search`、`runporter_write`、`runporter_patch`、`runporter_delete`、`runporter_exec`、`runporter_job_start`、`runporter_job_status`、`runporter_job_log`、`runporter_job_cancel`。
+提供的 21 个工具：`runporter_devices`、`runporter_list`、`runporter_stat`、`runporter_read`、`runporter_batch_read`、`runporter_read_image`、`runporter_search`、`runporter_find`、`runporter_write`、`runporter_patch`、`runporter_delete`、`runporter_exec`、`runporter_job_start`、`runporter_job_status`、`runporter_job_log`、`runporter_job_list`、`runporter_job_wait`、`runporter_job_cancel`、`runporter_forward_list`、`runporter_forward_add`、`runporter_forward_remove`。
+
+### 进阶 CLI（后台任务、端口转发、大文件分块、开机自启）
+
+```sh
+# 按文件名通配符查找
+node dist/runporter-v2/bin/runporter.js find win "*.cs" --workspace project --max-depth 5
+
+# 列出/阻塞等待后台任务
+node dist/runporter-v2/bin/runporter.js jobs win
+node dist/runporter-v2/bin/runporter.js job-wait win <jobIdOrName> --timeout 300
+
+# TCP 端口转发（把 Windows 的 127.0.0.1:3000 映射到本地 127.0.0.1:13000）
+node dist/runporter-v2/bin/runporter.js forward add win 13000 127.0.0.1:3000 --name dev-server
+node dist/runporter-v2/bin/runporter.js forward list
+node dist/runporter-v2/bin/runporter.js forward remove <id>
+
+# 跨平台开机自启（Windows 隐藏计划任务 / macOS LaunchAgent / Linux systemd --user）
+node bin/runporter.js service install online
+node bin/runporter.js service status online
+```
 
 ---
 

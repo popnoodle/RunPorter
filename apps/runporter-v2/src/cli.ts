@@ -1,4 +1,5 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { closeSync, openSync, readFileSync, readSync, statSync, writeSync } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
 import { RunPorterClient, defaultHomeDir } from './client.ts';
 import { RunPorterDevice, loadDeviceConfig, saveDeviceConfig } from './device.ts';
@@ -16,6 +17,7 @@ import {
   loadServerConfig,
   revokeDeviceInConfig,
 } from './server.ts';
+import { installService, serviceStatus, uninstallService, type ServiceRole } from './service.ts';
 import { EXIT_RESTART_FOR_UPDATE, runSupervisedOnline } from './updater.ts';
 
 function usage(): string {
@@ -32,6 +34,7 @@ function usage(): string {
     'Device (Windows / macOS / Linux):',
     '  runporter device join --url <wss://...> --fingerprint <sha256> --token <tok> [--name <name>] [--workspace alias=path]... [--sandbox off|workspace|read-only] [--approval bypass|auto|manual] [--no-auto-update] [--proxy http://host:port]',
     '  runporter online',
+    '  runporter service install|uninstall|status <server|online>',
     '',
     'Caller (CLI / Agents):',
     '  runporter devices [--json]',
@@ -41,10 +44,14 @@ function usage(): string {
     '  runporter stat <device> <path> [--workspace ws] [--json]',
     '  runporter read <device> <path> [--workspace ws] [--start-line n] [--limit n] [--json]',
     '  runporter search <device> <query> [--path dir] [--workspace ws] [--regex] [--json]',
+    '  runporter find <device> <pattern> [--path dir] [--workspace ws] [--max-depth n] [--json]',
     '  runporter write <device> <path> [--workspace ws] [--file localPath] (reads stdin if --file omitted)',
     '  runporter delete <device> <path> [--workspace ws] [--recursive]',
     '  runporter upload <device> <localPath> <remotePath> [--workspace ws]',
     '  runporter download <device> <remotePath> <localPath> [--workspace ws]',
+    '  runporter jobs <device> [--running] [--json]',
+    '  runporter job-wait <device> <jobIdOrName> [--timeout sec] [--json]',
+    '  runporter forward list [--json] | add <device> <localPort> <host:port> [--name label] | remove <id>',
     '  runporter approvals',
     '  runporter mcp',
     '',
@@ -266,6 +273,33 @@ export async function runCli(rawArgs: string[]): Promise<number> {
     return outcome === 'restart' ? EXIT_RESTART_FOR_UPDATE : 0;
   }
 
+  if (cmd === 'service') {
+    const sub = args.shift();
+    const roleRaw = args.shift();
+    if (!sub || (roleRaw !== 'server' && roleRaw !== 'online')) {
+      throw new Error('Usage: runporter service install|uninstall|status <server|online>');
+    }
+    const role: ServiceRole = roleRaw;
+    if (sub === 'install') {
+      const res = installService(role, { homeDir: home });
+      console.log(`Installed ${res.platform} service "${res.name}"`);
+      console.log(`  config: ${res.path}`);
+      console.log(`  log:    ${res.logPath}`);
+      return 0;
+    }
+    if (sub === 'uninstall') {
+      const res = uninstallService(role, home);
+      console.log(`${res.removed ? 'Removed' : 'Not found:'} service "${res.name}"`);
+      return 0;
+    }
+    if (sub === 'status') {
+      const res = serviceStatus(role);
+      console.log(JSON.stringify(res, null, 2));
+      return 0;
+    }
+    throw new Error(`Unknown service subcommand "${sub}". Use install, uninstall, or status.`);
+  }
+
   const client = new RunPorterClient();
 
   if (cmd === 'update') {
@@ -451,6 +485,127 @@ export async function runCli(rawArgs: string[]): Promise<number> {
     return 0;
   }
 
+  if (cmd === 'find') {
+    const device = args.shift();
+    const pattern = args.shift();
+    if (!device || !pattern) {
+      throw new Error('Usage: runporter find <device> <pattern> [--path dir] [--workspace ws] [--max-depth n] [--json]');
+    }
+    const workspace = takeFlag(args, '--workspace');
+    const path = takeFlag(args, '--path') ?? '.';
+    const maxDepthRaw = takeFlag(args, '--max-depth');
+    const asJson = takeBool(args, '--json');
+    const out = assertOk<{ matches: Array<{ path: string; kind: string; size?: number }>; truncated: boolean }>(
+      await client.rpc({
+        device,
+        workspace,
+        action: 'find',
+        params: {
+          path,
+          pattern,
+          ...(maxDepthRaw ? { maxDepth: Number(maxDepthRaw) } : {}),
+        },
+      }),
+    );
+    if (asJson) console.log(JSON.stringify(out, null, 2));
+    else {
+      for (const m of out.matches) console.log(m.path);
+      if (out.truncated) console.log('... (truncated)');
+    }
+    return 0;
+  }
+
+  if (cmd === 'jobs') {
+    const device = args.shift();
+    if (!device) throw new Error('Usage: runporter jobs <device> [--running] [--json]');
+    const runningOnly = takeBool(args, '--running');
+    const asJson = takeBool(args, '--json');
+    const out = assertOk<{ jobs: Array<Record<string, unknown>> }>(
+      await client.rpc({
+        device,
+        action: 'job_list',
+        params: { includeFinished: !runningOnly },
+      }),
+    );
+    if (asJson) console.log(JSON.stringify(out, null, 2));
+    else if (out.jobs.length === 0) console.log('No jobs.');
+    else {
+      for (const j of out.jobs) {
+        const label = j.name ? `${String(j.name)} (${String(j.jobId)})` : String(j.jobId);
+        console.log(`${String(j.status).padEnd(10)}  ${label}  exit=${String(j.exitCode ?? '-')}  ${String(j.label)}`);
+      }
+    }
+    return 0;
+  }
+
+  if (cmd === 'job-wait') {
+    const device = args.shift();
+    const jobId = args.shift();
+    if (!device || !jobId) throw new Error('Usage: runporter job-wait <device> <jobIdOrName> [--timeout sec] [--json]');
+    const timeoutRaw = takeFlag(args, '--timeout');
+    const asJson = takeBool(args, '--json');
+    const out = assertOk<{
+      status: string;
+      exitCode: number | null;
+      stdout?: string;
+      stderr?: string;
+      timedOutWaiting: boolean;
+    }>(
+      await client.rpc({
+        device,
+        action: 'job_wait',
+        params: { jobId, ...(timeoutRaw ? { timeoutSec: Number(timeoutRaw) } : {}) },
+      }),
+    );
+    if (asJson) console.log(JSON.stringify(out, null, 2));
+    else {
+      if (out.stdout) process.stdout.write(out.stdout);
+      if (out.stderr) process.stderr.write(out.stderr);
+      if (out.timedOutWaiting) console.error(`[runporter] Timed out waiting (status=${out.status})`);
+    }
+    return out.timedOutWaiting ? 124 : (out.exitCode ?? 1);
+  }
+
+  if (cmd === 'forward') {
+    const sub = args.shift() ?? 'list';
+    if (sub === 'list') {
+      const asJson = takeBool(args, '--json');
+      const data = await client.listForwards();
+      if (asJson) console.log(JSON.stringify(data, null, 2));
+      else if (data.forwards.length === 0) console.log('No active forwards.');
+      else {
+        for (const f of data.forwards) {
+          console.log(`${String(f.id)}  127.0.0.1:${String(f.localPort)} -> ${String(f.deviceName)}:${String(f.target)}  (${String(f.name)})`);
+        }
+      }
+      return 0;
+    }
+    if (sub === 'add') {
+      const device = args.shift();
+      const localPortRaw = args.shift();
+      const target = args.shift();
+      if (!device || !localPortRaw || !target) {
+        throw new Error('Usage: runporter forward add <device> <localPort> <host:port> [--name label]');
+      }
+      const name = takeFlag(args, '--name');
+      const res = await client.addForward({
+        device,
+        localPort: Number(localPortRaw),
+        target,
+        ...(name ? { name } : {}),
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return 0;
+    }
+    if (sub === 'remove' || sub === 'rm') {
+      const id = args.shift();
+      if (!id) throw new Error('Usage: runporter forward remove <id>');
+      console.log(JSON.stringify(await client.removeForward(id)));
+      return 0;
+    }
+    throw new Error(`Unknown forward subcommand "${sub}". Use list, add, or remove.`);
+  }
+
   if (cmd === 'upload') {
     const device = args.shift();
     const localPath = args.shift();
@@ -459,16 +614,56 @@ export async function runCli(rawArgs: string[]): Promise<number> {
       throw new Error('Usage: runporter upload <device> <localPath> <remotePath> [--workspace ws]');
     }
     const workspace = takeFlag(args, '--workspace');
-    const content = readFileSync(localPath).toString('base64');
-    const out = assertOk(
-      await client.rpc({
-        device,
-        workspace,
-        action: 'write',
-        params: { path: remotePath, content, encoding: 'base64' },
-      }),
-    );
-    console.log(JSON.stringify(out));
+    const CHUNK = 512 * 1024;
+    const totalSize = statSync(localPath).size;
+    const hash = createHash('sha256');
+    const fd = openSync(localPath, 'r');
+    let offset = 0;
+    let lastResult: { path?: string; size?: number; sha256?: string } = {};
+    try {
+      const buf = Buffer.alloc(CHUNK);
+      if (totalSize === 0) {
+        lastResult = assertOk(
+          await client.rpc({
+            device,
+            workspace,
+            action: 'file_chunk_write',
+            params: { path: remotePath, offset: 0, data: '', truncate: true, final: true },
+          }),
+        );
+      } else {
+        while (offset < totalSize) {
+          const readLen = Math.min(CHUNK, totalSize - offset);
+          const n = readSync(fd, buf, 0, readLen, offset);
+          if (n <= 0) break;
+          const slice = buf.subarray(0, n);
+          hash.update(slice);
+          const isFinal = offset + n >= totalSize;
+          lastResult = assertOk(
+            await client.rpc({
+              device,
+              workspace,
+              action: 'file_chunk_write',
+              params: {
+                path: remotePath,
+                offset,
+                data: slice.toString('base64'),
+                truncate: offset === 0,
+                final: isFinal,
+              },
+            }),
+          );
+          offset += n;
+        }
+      }
+    } finally {
+      closeSync(fd);
+    }
+    const localSha = hash.digest('hex');
+    if (lastResult.sha256 && lastResult.sha256 !== localSha) {
+      throw new Error(`Upload checksum mismatch (local=${localSha}, remote=${lastResult.sha256}).`);
+    }
+    console.log(JSON.stringify({ ...lastResult, sha256: localSha, size: totalSize }));
     return 0;
   }
 
@@ -480,16 +675,35 @@ export async function runCli(rawArgs: string[]): Promise<number> {
       throw new Error('Usage: runporter download <device> <remotePath> <localPath> [--workspace ws]');
     }
     const workspace = takeFlag(args, '--workspace');
-    const out = assertOk<{ content: string; truncated: boolean }>(
-      await client.rpc({
-        device,
-        workspace,
-        action: 'read',
-        params: { path: remotePath, encoding: 'base64', maxBytes: 4194304 },
-      }),
-    );
-    writeFileSync(localPath, Buffer.from(out.content, 'base64'));
-    console.log(JSON.stringify({ saved: localPath, truncated: out.truncated }));
+    const CHUNK = 512 * 1024;
+    const hash = createHash('sha256');
+    const fd = openSync(localPath, 'w');
+    let offset = 0;
+    try {
+      while (true) {
+        const res = assertOk<{ offset: number; bytesRead: number; size: number; eof: boolean; data: string }>(
+          await client.rpc({
+            device,
+            workspace,
+            action: 'file_chunk_read',
+            params: { path: remotePath, offset, length: CHUNK },
+          }),
+        );
+        const chunk = res.data ? Buffer.from(res.data, 'base64') : Buffer.alloc(0);
+        if (chunk.length > 0) {
+          hash.update(chunk);
+          let written = 0;
+          while (written < chunk.length) {
+            written += writeSync(fd, chunk, written, chunk.length - written, offset + written);
+          }
+          offset += chunk.length;
+        }
+        if (res.eof || res.bytesRead === 0) break;
+      }
+    } finally {
+      closeSync(fd);
+    }
+    console.log(JSON.stringify({ saved: localPath, size: offset, sha256: hash.digest('hex') }));
     return 0;
   }
 

@@ -190,7 +190,29 @@ test('real TLS+WSS E2E: pinning, auth rejection, concurrent MCPs, reconnect, and
   const tools = ((listA.result as { tools: Array<{ name: string }> }).tools ?? []).map((x) => x.name);
   assert.ok(tools.includes('runporter_exec'));
   assert.ok(tools.includes('runporter_patch'));
-  assert.equal(tools.length, 13);
+  assert.ok(tools.includes('runporter_find'));
+  assert.ok(tools.includes('runporter_batch_read'));
+  assert.ok(tools.includes('runporter_read_image'));
+  assert.ok(tools.includes('runporter_job_list'));
+  assert.ok(tools.includes('runporter_job_wait'));
+  assert.ok(tools.includes('runporter_forward_add'));
+  assert.equal(tools.length, 21);
+
+  // Verify native MCP image content block via runporter_read_image
+  const pngBytes = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4AWMAAQAABQABNtCI3QAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  writeFileSync(join(workspaceDir, 'tiny.png'), pngBytes);
+  const imgRes = await mcpA.request('tools/call', {
+    name: 'runporter_read_image',
+    arguments: { device: 'dev', path: 'tiny.png' },
+  });
+  const imgContent = (imgRes.result as { content: Array<{ type: string; mimeType?: string; data?: string }>; isError: boolean });
+  assert.equal(imgContent.isError, false, JSON.stringify(imgRes));
+  assert.equal(imgContent.content[0]!.type, 'image');
+  assert.equal(imgContent.content[0]!.mimeType, 'image/png');
+  assert.equal(imgContent.content[0]!.data, pngBytes.toString('base64'));
 
   // Concurrent write + exec across both MCP clients simultaneously
   const [writeRes, execRes] = await Promise.all([

@@ -1,17 +1,23 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { randomBytes, createHash } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
-import { JobManager, runCommand, selectGitBashPath } from '../src/exec.ts';
+import { JobManager, runCommand, selectGitBashPath, sweepPosixOrphans } from '../src/exec.ts';
 import {
+  batchReadFiles,
   deletePath,
+  findFiles,
   listDir,
   patchFile,
+  readFileChunk,
   readFileRange,
+  readImageFile,
   searchFiles,
   statPath,
+  writeFileChunk,
   writeFileContent,
 } from '../src/files.ts';
 
@@ -228,4 +234,140 @@ test('selectGitBashPath prefers Git Bash and ignores WSL/WindowsApps bash shims'
     () => true,
   );
   assert.equal(none, undefined);
+});
+
+test('findFiles, batchReadFiles, readImageFile, and 5 MiB chunked IO work cleanly', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'rpv2-extfiles-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  writeFileContent(join(dir, 'src', 'a.cs'), { path: 'src/a.cs', content: 'class A {}\n', encoding: 'utf8', createDirs: true });
+  writeFileContent(join(dir, 'src', 'sub', 'b.cs'), { path: 'src/sub/b.cs', content: 'class B {}\n', encoding: 'utf8', createDirs: true });
+  writeFileContent(join(dir, 'notes.md'), { path: 'notes.md', content: '# hi\n', encoding: 'utf8', createDirs: true });
+
+  const found = findFiles(dir, { path: '.', pattern: '*.cs', maxDepth: 16, maxResults: 50 });
+  assert.deepEqual(
+    found.matches.map((m) => m.path),
+    ['src/a.cs', 'src/sub/b.cs'],
+  );
+
+  const shallow = findFiles(dir, { path: '.', pattern: '*.cs', maxDepth: 2, maxResults: 50 });
+  assert.deepEqual(
+    shallow.matches.map((m) => m.path),
+    ['src/a.cs'],
+  );
+
+  const batch = batchReadFiles(
+    { paths: ['src/a.cs', 'notes.md', 'missing.txt'], startLine: 1, limit: 50, maxBytesPerFile: 4096 },
+    (p) => join(dir, p),
+  );
+  assert.equal(batch.files.length, 3);
+  assert.equal(batch.files[0]!.ok, true);
+  assert.match(batch.files[0]!.content ?? '', /class A/);
+  assert.equal(batch.files[1]!.ok, true);
+  assert.equal(batch.files[2]!.ok, false);
+
+  // Valid 1x1 PNG
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4AWMAAQAABQABNtCI3QAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  const pngPath = join(dir, 'pixel.png');
+  writeFileSync(pngPath, png);
+  const img = readImageFile(pngPath, { path: 'pixel.png', maxBytes: 1024 * 1024 });
+  assert.equal(img.mimeType, 'image/png');
+  assert.deepEqual(Buffer.from(img.data, 'base64'), png);
+  assert.throws(() => readImageFile(join(dir, 'notes.md'), { path: 'notes.md', maxBytes: 1024 * 1024 }), /Unsupported image/);
+
+  // 5 MiB chunked round-trip
+  const big = randomBytes(5 * 1024 * 1024);
+  const expectedSha = createHash('sha256').update(big).digest('hex');
+  const bigPath = join(dir, 'big.bin');
+  const CHUNK = 512 * 1024;
+  let lastWrite;
+  for (let off = 0; off < big.length; off += CHUNK) {
+    const slice = big.subarray(off, Math.min(off + CHUNK, big.length));
+    lastWrite = await writeFileChunk(bigPath, {
+      path: 'big.bin',
+      offset: off,
+      data: slice.toString('base64'),
+      truncate: off === 0,
+      createDirs: true,
+      final: off + slice.length >= big.length,
+    });
+  }
+  assert.equal(lastWrite?.sha256, expectedSha);
+
+  const chunks: Buffer[] = [];
+  let rOff = 0;
+  while (true) {
+    const r = readFileChunk(bigPath, { path: 'big.bin', offset: rOff, length: CHUNK });
+    if (r.bytesRead > 0) {
+      chunks.push(Buffer.from(r.data, 'base64'));
+      rOff += r.bytesRead;
+    }
+    if (r.eof) break;
+  }
+  assert.equal(createHash('sha256').update(Buffer.concat(chunks)).digest('hex'), expectedSha);
+});
+
+test('JobManager supports named jobs, list, wait, disk logs, and sweepPosixOrphans', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'rpv2-jobmgr-'));
+  const jobsDir = join(dir, 'jobs');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const jobs = new JobManager(jobsDir);
+  t.after(() => jobs.disposeAll());
+
+  const started = jobs.start(
+    {
+      name: 'build-job',
+      program: process.execPath,
+      args: ['-e', 'console.log("disk-log-ok"); setTimeout(() => console.log("finished"), 150);'],
+      timeoutSec: 30,
+      maxOutputBytes: 4096,
+    },
+    dir,
+  );
+  assert.equal(started.name, 'build-job');
+  assert.throws(
+    () =>
+      jobs.start(
+        { name: 'build-job', program: process.execPath, args: ['-e', '1'], timeoutSec: 10, maxOutputBytes: 4096 },
+        dir,
+      ),
+    /already running/i,
+  );
+
+  const waited = await jobs.wait('build-job', 10, 4096);
+  assert.equal(waited.timedOutWaiting, false);
+  assert.equal(waited.status, 'completed');
+  assert.match(waited.stdout ?? '', /disk-log-ok/);
+  assert.match(waited.stdout ?? '', /finished/);
+  assert.equal(existsSync(join(jobsDir, `${started.jobId}.stdout.log`)), true);
+  assert.match(readFileSync(join(jobsDir, `${started.jobId}.stdout.log`), 'utf8'), /disk-log-ok/);
+
+  const listed = jobs.list(true);
+  assert.equal(listed.jobs.length, 1);
+  assert.equal(listed.jobs[0]!.name, 'build-job');
+
+  // Orphan cleanup checks startToken before killing.
+  const runFile = join(dir, 'running.json');
+  writeFileSync(
+    runFile,
+    JSON.stringify([
+      { id: '1', name: 'stale', pid: 4242, pgid: 4242, startToken: 'ps:Mon Jan 1' },
+      { id: '2', name: 'reused', pid: 4343, pgid: 4343, startToken: 'ps:Old' },
+    ]),
+  );
+  const killed: number[] = [];
+  const reclaimed = sweepPosixOrphans(runFile, {
+    readProcessStart: (pid) => (pid === 4242 ? 'ps:Mon Jan 1' : 'ps:New'),
+    killGroup: (pgid, sig) => {
+      if (sig === 'SIGTERM') killed.push(pgid);
+      return false;
+    },
+  });
+  assert.deepEqual(reclaimed, ['stale']);
+  assert.deepEqual(killed, [4242]);
+  assert.equal(existsSync(runFile), false);
 });

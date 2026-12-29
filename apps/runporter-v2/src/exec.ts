@@ -1,6 +1,18 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { join, win32 } from 'node:path';
 import type { ExecParams, JobLogParams, JobStartParams, ShellKind, TaskSpec } from './protocol.ts';
 import { RunPorterError } from './protocol.ts';
@@ -130,6 +142,7 @@ export function resolveSpawnSpec(
       const wrapped =
         '[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); ' +
         '$OutputEncoding=[Console]::OutputEncoding; ' +
+        '$PSStyle.OutputRendering=[Management.Automation.OutputRendering]::PlainText; ' +
         cmd;
       return {
         file: exe,
@@ -354,8 +367,174 @@ export function runCommand(
   });
 }
 
+// Adapted from CC Desk Tunnel bg-manager.mjs: read OS start-time token for PID-reuse-safe cleanup.
+export function readPosixProcessStart(pid: number, platform = process.platform): string | null {
+  if (!Number.isInteger(pid) || pid <= 1) return null;
+  if (platform === 'linux') {
+    try {
+      const statLine = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const closeParen = statLine.lastIndexOf(')');
+      if (closeParen < 0) return null;
+      const fields = statLine
+        .slice(closeParen + 2)
+        .trim()
+        .split(/\s+/);
+      return fields[19] ? `linux:${fields[19]}` : null;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const res = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+    });
+    const trimmed = (res.stdout ?? '').trim();
+    return res.status === 0 && trimmed ? `ps:${trimmed}` : null;
+  } catch {
+    return null;
+  }
+}
+
+export function sweepPosixOrphans(
+  runningPath: string,
+  opts?: {
+    readProcessStart?: (pid: number) => string | null;
+    killGroup?: (pgid: number, signal: NodeJS.Signals | 0) => boolean;
+  },
+): string[] {
+  if (process.platform === 'win32' && !opts?.killGroup) return [];
+  if (!existsSync(runningPath)) return [];
+  const readStart = opts?.readProcessStart ?? readPosixProcessStart;
+  const killGroup =
+    opts?.killGroup ??
+    ((pgid: number, signal: NodeJS.Signals | 0) => {
+      try {
+        process.kill(-pgid, signal);
+        return true;
+      } catch (err) {
+        return signal === 0 && (err as NodeJS.ErrnoException)?.code === 'EPERM';
+      }
+    });
+
+  let entries: unknown;
+  try {
+    entries = JSON.parse(readFileSync(runningPath, 'utf8'));
+  } catch {
+    rmSync(runningPath, { force: true });
+    return [];
+  }
+  const reclaimed: string[] = [];
+  if (Array.isArray(entries)) {
+    for (const raw of entries) {
+      const item = raw as { id?: string; name?: string; pid?: number; pgid?: number; startToken?: string };
+      const pid = item?.pid;
+      const pgid = item?.pgid ?? pid;
+      const expected = item?.startToken;
+      if (
+        typeof pid !== 'number' ||
+        !Number.isInteger(pid) ||
+        pid <= 1 ||
+        typeof pgid !== 'number' ||
+        !Number.isInteger(pgid) ||
+        pgid <= 1 ||
+        typeof expected !== 'string' ||
+        !expected
+      ) {
+        continue;
+      }
+      const actual = readStart(pid);
+      if (!actual || actual !== expected) continue;
+      reclaimed.push(item.name ?? item.id ?? String(pid));
+      killGroup(pgid, 'SIGTERM');
+      const timer = setTimeout(() => {
+        if (killGroup(pgid, 0)) killGroup(pgid, 'SIGKILL');
+      }, 1500);
+      timer.unref();
+    }
+  }
+  rmSync(runningPath, { force: true });
+  return reclaimed;
+}
+
+const JOB_LOG_ROTATE_BYTES = 4 * 1024 * 1024;
+
+class RotatingLogWriter {
+  private readonly logPath: string;
+  private readonly rotateBytes: number;
+  private size = 0;
+
+  constructor(logPath: string, rotateBytes = JOB_LOG_ROTATE_BYTES) {
+    this.logPath = logPath;
+    this.rotateBytes = rotateBytes;
+    mkdirSync(join(logPath, '..'), { recursive: true });
+    try {
+      this.size = statSync(logPath).size;
+    } catch {
+      this.size = 0;
+    }
+  }
+
+  write(chunk: Buffer): void {
+    if (chunk.length === 0) return;
+    try {
+      appendFileSync(this.logPath, chunk, { mode: 0o600 });
+      this.size += chunk.length;
+      if (this.rotateBytes > 0 && this.size >= this.rotateBytes) {
+        renameSync(this.logPath, `${this.logPath}.1`);
+        this.size = 0;
+      }
+    } catch {
+      // Non-fatal; in-memory BoundedBuffer still retains tail.
+    }
+  }
+}
+
+function readTailFromSingleFile(filePath: string, maxBytes: number): { buffer: Buffer; truncated: boolean } {
+  if (!existsSync(filePath)) return { buffer: Buffer.alloc(0), truncated: false };
+  try {
+    const size = statSync(filePath).size;
+    if (size === 0) return { buffer: Buffer.alloc(0), truncated: false };
+    const len = Math.min(size, maxBytes);
+    const offset = size - len;
+    const buffer = Buffer.alloc(len);
+    const fd = openSync(filePath, 'r');
+    let readTotal = 0;
+    try {
+      while (readTotal < len) {
+        const n = readSync(fd, buffer, readTotal, len - readTotal, offset + readTotal);
+        if (n <= 0) break;
+        readTotal += n;
+      }
+    } finally {
+      closeSync(fd);
+    }
+    return { buffer: buffer.subarray(0, readTotal), truncated: offset > 0 };
+  } catch {
+    return { buffer: Buffer.alloc(0), truncated: false };
+  }
+}
+
+export function readTailFromFile(logPath: string, maxBytes: number): { text: string; truncated: boolean } {
+  const main = readTailFromSingleFile(logPath, maxBytes);
+  let buf = main.buffer;
+  let truncated = main.truncated;
+  if (buf.length < maxBytes && existsSync(`${logPath}.1`)) {
+    const prev = readTailFromSingleFile(`${logPath}.1`, maxBytes - buf.length);
+    buf = Buffer.concat([prev.buffer, buf]);
+    truncated = truncated || prev.truncated;
+  }
+  let start = 0;
+  if (truncated) {
+    while (start < 3 && start < buf.length && (buf[start]! & 0xc0) === 0x80) start++;
+  }
+  return { text: buf.subarray(start).toString('utf8'), truncated };
+}
+
 type JobRecord = {
   id: string;
+  name?: string;
   label: string;
   shell: string;
   cwd: string;
@@ -365,16 +544,73 @@ type JobRecord = {
   exitCode: number | null;
   signal: string | null;
   pid?: number;
+  startToken?: string | null;
   stdout: BoundedBuffer;
   stderr: BoundedBuffer;
+  stdoutLogPath?: string;
+  stderrLogPath?: string;
+  done: Promise<void>;
   cancel: () => void;
 };
 
 export class JobManager {
   private readonly jobs = new Map<string, JobRecord>();
   private readonly maxFinished = 64;
+  private readonly jobsDir?: string;
+
+  constructor(jobsDir?: string) {
+    this.jobsDir = jobsDir;
+    if (jobsDir) {
+      mkdirSync(jobsDir, { recursive: true, mode: 0o700 });
+    }
+  }
+
+  sweepOrphans(): string[] {
+    if (!this.jobsDir) return [];
+    return sweepPosixOrphans(join(this.jobsDir, 'running.json'));
+  }
+
+  private persistRunning(): void {
+    if (!this.jobsDir || process.platform === 'win32') return;
+    const active = [...this.jobs.values()]
+      .filter((j) => j.status === 'running' && j.pid && j.startToken)
+      .map((j) => ({
+        id: j.id,
+        name: j.name,
+        pid: j.pid,
+        pgid: j.pid,
+        startToken: j.startToken,
+      }));
+    const runningPath = join(this.jobsDir, 'running.json');
+    try {
+      if (active.length === 0) rmSync(runningPath, { force: true });
+      else writeFileSync(runningPath, JSON.stringify(active, null, 2) + '\n', { mode: 0o600 });
+    } catch {
+      // ignore
+    }
+  }
+
+  private findJob(jobIdOrName: string): JobRecord | undefined {
+    const direct = this.jobs.get(jobIdOrName);
+    if (direct) return direct;
+    const matches = [...this.jobs.values()]
+      .filter((j) => j.name === jobIdOrName)
+      .sort((a, b) => b.startedAt - a.startedAt);
+    return matches[0];
+  }
 
   start(params: JobStartParams, cwd: string, taskSpec?: TaskSpec) {
+    if (params.name) {
+      const existing = [...this.jobs.values()].find(
+        (j) => j.name === params.name && j.status === 'running',
+      );
+      if (existing) {
+        throw new RunPorterError(
+          'ALREADY_RUNNING',
+          `A job named "${params.name}" is already running (jobId=${existing.id}).`,
+        );
+      }
+    }
     const spec = resolveSpawnSpec(params, taskSpec);
     if (!existsSync(cwd)) {
       throw new RunPorterError('ENOENT', `Working directory does not exist: ${cwd}`);
@@ -383,6 +619,10 @@ export class JobManager {
     const timeoutSec = taskSpec?.timeoutSec ?? params.timeoutSec;
     const stdout = new BoundedBuffer(params.maxOutputBytes);
     const stderr = new BoundedBuffer(params.maxOutputBytes);
+    const stdoutLogPath = this.jobsDir ? join(this.jobsDir, `${id}.stdout.log`) : undefined;
+    const stderrLogPath = this.jobsDir ? join(this.jobsDir, `${id}.stderr.log`) : undefined;
+    const stdoutWriter = stdoutLogPath ? new RotatingLogWriter(stdoutLogPath) : undefined;
+    const stderrWriter = stderrLogPath ? new RotatingLogWriter(stderrLogPath) : undefined;
     const label = taskSpec
       ? `task:${params.task}`
       : (params.command ?? [params.program, ...(params.args ?? [])].filter(Boolean).join(' ')).slice(
@@ -406,6 +646,10 @@ export class JobManager {
 
     let cancelled = false;
     let timedOut = false;
+    let resolveDone!: () => void;
+    const done = new Promise<void>((r) => {
+      resolveDone = r;
+    });
 
     const timer = setTimeout(() => {
       if (record.status !== 'running') return;
@@ -414,8 +658,12 @@ export class JobManager {
     }, timeoutSec * 1000);
     timer.unref();
 
+    const startToken =
+      process.platform !== 'win32' && child.pid ? readPosixProcessStart(child.pid) : null;
+
     const record: JobRecord = {
       id,
+      name: params.name,
       label,
       shell: spec.shellLabel,
       cwd,
@@ -424,8 +672,12 @@ export class JobManager {
       exitCode: null,
       signal: null,
       pid: child.pid,
+      startToken,
       stdout,
       stderr,
+      stdoutLogPath,
+      stderrLogPath,
+      done,
       cancel: () => {
         if (record.status !== 'running') return;
         cancelled = true;
@@ -435,16 +687,27 @@ export class JobManager {
 
     this.jobs.set(id, record);
     this.evictOld();
+    this.persistRunning();
 
-    child.stdout?.on('data', (chunk: Buffer) => stdout.append(chunk));
-    child.stderr?.on('data', (chunk: Buffer) => stderr.append(chunk));
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdout.append(chunk);
+      stdoutWriter?.write(chunk);
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr.append(chunk);
+      stderrWriter?.write(chunk);
+    });
 
     child.once('error', (err) => {
       clearTimeout(timer);
-      stderr.append(Buffer.from(`SPAWN_FAILED: ${err.message}\n`));
+      const msg = Buffer.from(`SPAWN_FAILED: ${err.message}\n`);
+      stderr.append(msg);
+      stderrWriter?.write(msg);
       record.status = 'failed';
       record.exitCode = -1;
       record.finishedAt = Date.now();
+      this.persistRunning();
+      resolveDone();
     });
 
     child.once('close', (code, sig) => {
@@ -455,10 +718,13 @@ export class JobManager {
       if (cancelled) record.status = 'cancelled';
       else if (timedOut) record.status = 'timed_out';
       else record.status = code === 0 ? 'completed' : 'failed';
+      this.persistRunning();
+      resolveDone();
     });
 
     return {
       jobId: id,
+      ...(params.name ? { name: params.name } : {}),
       status: record.status,
       pid: record.pid,
       shell: record.shell,
@@ -467,11 +733,10 @@ export class JobManager {
     };
   }
 
-  status(jobId: string) {
-    const job = this.jobs.get(jobId);
-    if (!job) throw new RunPorterError('NOT_FOUND', `Unknown jobId "${jobId}".`);
+  private summarize(job: JobRecord) {
     return {
       jobId: job.id,
+      ...(job.name ? { name: job.name } : {}),
       label: job.label,
       shell: job.shell,
       cwd: job.cwd,
@@ -487,31 +752,100 @@ export class JobManager {
     };
   }
 
+  status(jobIdOrName: string) {
+    const job = this.findJob(jobIdOrName);
+    if (!job) throw new RunPorterError('NOT_FOUND', `Unknown job "${jobIdOrName}".`);
+    return this.summarize(job);
+  }
+
+  list(includeFinished = true) {
+    const items = [...this.jobs.values()]
+      .filter((j) => includeFinished || j.status === 'running')
+      .sort((a, b) => b.startedAt - a.startedAt)
+      .map((j) => this.summarize(j));
+    return { jobs: items };
+  }
+
   log(params: JobLogParams) {
-    const job = this.jobs.get(params.jobId);
-    if (!job) throw new RunPorterError('NOT_FOUND', `Unknown jobId "${params.jobId}".`);
+    const job = this.findJob(params.jobId);
+    if (!job) throw new RunPorterError('NOT_FOUND', `Unknown job "${params.jobId}".`);
+    const stdoutRes =
+      params.stream === 'stderr'
+        ? undefined
+        : job.stdoutLogPath && existsSync(job.stdoutLogPath)
+          ? readTailFromFile(job.stdoutLogPath, params.tailBytes)
+          : {
+              text: job.stdout.text(params.tailBytes),
+              truncated: job.stdout.truncated || job.stdout.totalBytes > params.tailBytes,
+            };
+    const stderrRes =
+      params.stream === 'stdout'
+        ? undefined
+        : job.stderrLogPath && existsSync(job.stderrLogPath)
+          ? readTailFromFile(job.stderrLogPath, params.tailBytes)
+          : {
+              text: job.stderr.text(params.tailBytes),
+              truncated: job.stderr.truncated || job.stderr.totalBytes > params.tailBytes,
+            };
     return {
       jobId: job.id,
+      ...(job.name ? { name: job.name } : {}),
       status: job.status,
-      stdout: params.stream === 'stderr' ? undefined : job.stdout.text(params.tailBytes),
-      stderr: params.stream === 'stdout' ? undefined : job.stderr.text(params.tailBytes),
-      stdoutTruncated: job.stdout.truncated || job.stdout.totalBytes > params.tailBytes,
-      stderrTruncated: job.stderr.truncated || job.stderr.totalBytes > params.tailBytes,
+      stdout: stdoutRes?.text,
+      stderr: stderrRes?.text,
+      stdoutTruncated: stdoutRes?.truncated ?? false,
+      stderrTruncated: stderrRes?.truncated ?? false,
     };
   }
 
-  cancel(jobId: string) {
-    const job = this.jobs.get(jobId);
-    if (!job) throw new RunPorterError('NOT_FOUND', `Unknown jobId "${jobId}".`);
+  async wait(jobIdOrName: string, timeoutSec: number, tailBytes: number, signal?: AbortSignal) {
+    const job = this.findJob(jobIdOrName);
+    if (!job) throw new RunPorterError('NOT_FOUND', `Unknown job "${jobIdOrName}".`);
+    let timedOutWaiting = false;
+    if (job.status === 'running') {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          timedOutWaiting = true;
+          resolve();
+        }, timeoutSec * 1000);
+        timer.unref();
+        const onAbort = () => {
+          clearTimeout(timer);
+          timedOutWaiting = true;
+          resolve();
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        void job.done.then(() => {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        });
+      });
+    }
+    const logs = this.log({ jobId: job.id, stream: 'both', tailBytes });
+    return {
+      ...this.summarize(job),
+      timedOutWaiting,
+      stdout: logs.stdout,
+      stderr: logs.stderr,
+      stdoutTruncated: logs.stdoutTruncated,
+      stderrTruncated: logs.stderrTruncated,
+    };
+  }
+
+  cancel(jobIdOrName: string) {
+    const job = this.findJob(jobIdOrName);
+    if (!job) throw new RunPorterError('NOT_FOUND', `Unknown job "${jobIdOrName}".`);
     const wasRunning = job.status === 'running';
     job.cancel();
-    return { jobId: job.id, cancelRequested: wasRunning, status: job.status };
+    return { jobId: job.id, ...(job.name ? { name: job.name } : {}), cancelRequested: wasRunning, status: job.status };
   }
 
   disposeAll(): void {
     for (const job of this.jobs.values()) {
       if (job.status === 'running') job.cancel();
     }
+    this.persistRunning();
   }
 
   private evictOld(): void {
@@ -520,7 +854,17 @@ export class JobManager {
       .sort((a, b) => (a.finishedAt ?? 0) - (b.finishedAt ?? 0));
     while (finished.length > this.maxFinished) {
       const oldest = finished.shift();
-      if (oldest) this.jobs.delete(oldest.id);
+      if (oldest) {
+        this.jobs.delete(oldest.id);
+        if (oldest.stdoutLogPath) {
+          rmSync(oldest.stdoutLogPath, { force: true });
+          rmSync(`${oldest.stdoutLogPath}.1`, { force: true });
+        }
+        if (oldest.stderrLogPath) {
+          rmSync(oldest.stderrLogPath, { force: true });
+          rmSync(`${oldest.stderrLogPath}.1`, { force: true });
+        }
+      }
     }
   }
 }

@@ -24,6 +24,7 @@ import {
   type WireFrame,
 } from './protocol.ts';
 import { generateSelfSignedCert, sha256Hex } from './tls.ts';
+import { ServerForwardManager } from './forward.ts';
 import { getLocalBuildInfo, loadLocalBundle } from './updater.ts';
 
 export const ServerDeviceRecordSchema = z.object({
@@ -255,6 +256,7 @@ export class RunPorterServer {
   private readonly startedAt = Date.now();
   private readonly live = new Map<string, LiveDevice>();
   private readonly pending = new Map<string, PendingRpc>();
+  private readonly forwards = new ServerForwardManager();
   private readonly pendingUpdates = new Map<
     string,
     {
@@ -380,6 +382,7 @@ export class RunPorterServer {
       dev.ws.terminate();
       this.failPendingForDevice(id, 'SERVER_STOPPING', 'Server is shutting down.');
     }
+    this.forwards.closeAll();
     this.live.clear();
     this.wss?.close();
     const closes: Promise<unknown>[] = [];
@@ -411,6 +414,7 @@ export class RunPorterServer {
       this.pendingUpdates.delete(deviceId);
       upd.resolve({ ok: false, error: message });
     }
+    this.forwards.removeForDevice(deviceId);
   }
 
   private handleDeviceSocket(ws: WebSocket): void {
@@ -548,6 +552,16 @@ export class RunPorterServer {
             error: parsed.error,
           });
         }
+        return;
+      }
+
+      if (
+        parsed.type === 'tcp_opened' ||
+        parsed.type === 'tcp_data' ||
+        parsed.type === 'tcp_end' ||
+        parsed.type === 'tcp_close'
+      ) {
+        this.forwards.handleDeviceFrame(authedDeviceId, parsed);
         return;
       }
 
@@ -722,6 +736,59 @@ export class RunPorterServer {
         });
       });
       sendJson(res, ack.ok ? 200 : 500, ack);
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/forwards') {
+      sendJson(res, 200, { forwards: this.forwards.list() });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/forwards') {
+      const schema = z.object({
+        device: z.string().min(1),
+        localPort: z.number().int().min(0).max(65535),
+        target: z.string().min(1),
+        name: z.string().max(64).optional(),
+      });
+      const parsed = schema.parse(await readJsonBody(req));
+      const rec = findDeviceRecord(this.config, parsed.device);
+      if (!rec) {
+        sendJson(res, 404, { error: `Unknown or revoked device "${parsed.device}".` });
+        return;
+      }
+      const live = this.live.get(rec.id);
+      if (!live) {
+        sendJson(res, 503, { error: `Device "${rec.name}" is currently offline.` });
+        return;
+      }
+      if (live.effectivePolicy.sandbox === 'read-only') {
+        sendJson(res, 403, { error: 'Sandbox is read-only; TCP forwarding is disabled.' });
+        return;
+      }
+      const fwd = await this.forwards.add({
+        deviceId: rec.id,
+        deviceName: rec.name,
+        localPort: parsed.localPort,
+        target: parsed.target,
+        name: parsed.name,
+        sendFrame: (frame) => this.sendFrame(live.ws, frame),
+      });
+      this.emit(`Forward opened: 127.0.0.1:${fwd.localPort} -> ${rec.name}:${fwd.target} (${fwd.id})`);
+      sendJson(res, 200, fwd);
+      return;
+    }
+
+    const fwdDelMatch = /^\/forwards\/([^/]+)$/.exec(url.pathname);
+    if (req.method === 'DELETE' && fwdDelMatch) {
+      const id = decodeURIComponent(fwdDelMatch[1]!);
+      const removed = this.forwards.remove(id);
+      if (!removed) {
+        sendJson(res, 404, { error: `Forward "${id}" not found.` });
+        return;
+      }
+      this.emit(`Forward closed: ${id}`);
+      sendJson(res, 200, { ok: true, id });
       return;
     }
 

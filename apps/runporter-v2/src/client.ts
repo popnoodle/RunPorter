@@ -54,7 +54,7 @@ export class RunPorterClient {
   }
 
   private async req<T>(
-    method: 'GET' | 'POST',
+    method: 'GET' | 'POST' | 'DELETE',
     path: string,
     body?: unknown,
     signal?: AbortSignal,
@@ -143,5 +143,37 @@ export class RunPorterClient {
       newBuildId?: string;
       error?: string;
     }>('POST', `/devices/${encodeURIComponent(device)}/update`, {}, signal);
+  }
+
+  listForwards(signal?: AbortSignal) {
+    return this.req<{ forwards: Array<Record<string, unknown>> }>(
+      'GET',
+      '/forwards',
+      undefined,
+      signal,
+    );
+  }
+
+  addForward(
+    payload: { device: string; localPort: number; target: string; name?: string },
+    signal?: AbortSignal,
+  ) {
+    return this.req<{
+      id: string;
+      name: string;
+      deviceId: string;
+      deviceName: string;
+      localPort: number;
+      target: string;
+    }>('POST', '/forwards', payload, signal);
+  }
+
+  removeForward(id: string, signal?: AbortSignal) {
+    return this.req<{ ok: boolean; id: string }>(
+      'DELETE',
+      `/forwards/${encodeURIComponent(id)}`,
+      undefined,
+      signal,
+    );
   }
 }

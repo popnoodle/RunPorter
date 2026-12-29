@@ -255,3 +255,51 @@ test('workspace sandbox blocks symlink escape outside workspace root', (t) => {
     'deny',
   );
 });
+
+test('batch_read rejects entire batch if any path escapes sandbox or matches denyPaths', () => {
+  const wsPolicy = { ...basePosix, sandbox: 'workspace' as const, approvalMode: 'bypass' as const };
+  assert.equal(
+    evaluatePolicy(wsPolicy, {
+      action: 'batch_read',
+      params: { paths: ['src/a.ts', 'src/b.ts'] },
+      platform: 'darwin',
+      userHome: '/Users/dev',
+    }).decision,
+    'allow',
+  );
+  assert.equal(
+    evaluatePolicy(wsPolicy, {
+      action: 'batch_read',
+      params: { paths: ['src/a.ts', 'certs/prod.pem'] },
+      platform: 'darwin',
+      userHome: '/Users/dev',
+    }).decision,
+    'deny',
+  );
+  assert.equal(
+    evaluatePolicy(wsPolicy, {
+      action: 'batch_read',
+      params: { paths: ['src/a.ts', '/tmp/outside.txt'] },
+      platform: 'darwin',
+      userHome: '/Users/dev',
+    }).decision,
+    'deny',
+  );
+  const roPolicy = { ...basePosix, sandbox: 'read-only' as const, approvalMode: 'bypass' as const };
+  assert.equal(
+    evaluatePolicy(roPolicy, { action: 'find', params: { path: '.', pattern: '*.ts' }, platform: 'darwin', userHome: '/Users/dev' }).decision,
+    'allow',
+  );
+  assert.equal(
+    evaluatePolicy(roPolicy, { action: 'read_image', params: { path: 'shot.png' }, platform: 'darwin', userHome: '/Users/dev' }).decision,
+    'allow',
+  );
+  assert.equal(
+    evaluatePolicy(roPolicy, { action: 'file_chunk_write', params: { path: 'out.bin', offset: 0, data: '' }, platform: 'darwin', userHome: '/Users/dev' }).decision,
+    'deny',
+  );
+  assert.equal(
+    evaluatePolicy(roPolicy, { action: 'job_list', params: {}, platform: 'darwin', userHome: '/Users/dev' }).decision,
+    'deny',
+  );
+});
