@@ -20,8 +20,10 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import ssh2 from 'ssh2';
 import { devTools, catalog } from '../bin/dev-mcp.ts';
-import { devRegistry } from '../bin/dev.ts';
+import { sshEntry } from '../bin/doctor.ts';
+import { checkRegistration, devRegistry } from '../bin/dev.ts';
 import { hostPolicy, validate, checkRoots } from '../bin/dev-policy.ts';
+import { diagnosticLease } from '../bin/dev-diagnostics.ts';
 import { endpoint } from '../bin/dev-host.ts';
 import { rootsId, dispatch } from '../bin/dev-workspace.ts';
 import { ephemeralKey } from '../src/ssh.ts';
@@ -119,9 +121,14 @@ function fixture(t: TestContext) {
       root,
       readdirSync(root).find((s) => s.endsWith(suffix))!,
     );
-  async function start() {
+  async function start(temporary = false) {
     cfg.loginKey = JSON.parse(await run(['dev', 'init', 'lab'])).publicKey;
-    const server = endpoint(other, cfg, host.private, controller.signal);
+    const lease = temporary
+      ? diagnosticLease(other, cfg, 1, controller, Date.now, async () => [
+          { name: 'Unity.exe', pid: 7001 },
+        ])
+      : undefined;
+    const server = endpoint(other, cfg, host.private, controller.signal, lease);
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     const addr = server.address();
@@ -133,6 +140,7 @@ function fixture(t: TestContext) {
       hostKey: host.public,
       aliases: [target],
       projects: cfg.projects,
+      diagnostics: cfg.diagnostics,
     };
   }
   async function pair() {
@@ -170,7 +178,12 @@ test('same UID, old direct access and mixed MCP modes fail closed', posix, async
     await run(args, {}, 2);
   assert.deepEqual(
     catalog.map((x) => x.name),
-    ['runporter_dev_projects', 'runporter_dev_doctor', 'runporter_dev_run'],
+    [
+      'runporter_dev_projects',
+      'runporter_dev_doctor',
+      'runporter_dev_run',
+      'runporter_dev_inspect',
+    ],
   );
   assert(catalog[2].annotations.destructiveHint);
 });
@@ -436,3 +449,207 @@ test('timed out task blocks new work on the broker and the device', posix, async
   assert.throws(() => tools.select({ target, project: '其他' }), /dev-result-pending/);
   await assert.rejects(call('build'), /select-dev-project/);
 });
+
+test(
+  'temporary SSH support reads across two non-Git roots over the real subsystem and logs no content',
+  posix,
+  async (t) => {
+    const { other, dir, run, start, cfg } = fixture(t);
+    const logs = join(dir, 'Logs'),
+      code = join(dir, 'Engine');
+    mkdirSync(logs);
+    mkdirSync(code);
+    writeFileSync(join(logs, 'Editor.log'), 'first\nImportProbe failed\n');
+    writeFileSync(join(code, 'Asset.cpp'), 'void ImportProbe(){}');
+    writeFileSync(join(logs, 'secret.log'), 'do-not-send');
+    symlinkSync(join(code, 'Asset.cpp'), join(logs, 'alias.log'));
+    linkSync(join(logs, 'secret.log'), join(logs, 'copy.log'));
+    cfg.diagnostics = {
+      roots: [
+        { name: 'logs', path: logs, extensions: ['log'] },
+        { name: 'engine', path: code, extensions: ['cpp'] },
+      ],
+      processes: ['Unity.exe'],
+      maxMinutes: 5,
+      editProjects: [],
+    };
+    const config = await start(true);
+    await run(['dev', 'pair', 'lab'], config);
+    const tools = devTools(['lab']);
+    t.after(tools.close);
+    const call = (query: object) =>
+      tools.call({ name: 'runporter_dev_inspect', arguments: { target, query } }, sig());
+    const info = await call({ action: 'status' });
+    assert(info && 'session' in info);
+    const session = info.session;
+    assert(!JSON.stringify(info).includes(dir));
+    const matches = await call({ session, action: 'search', query: 'ImportProbe' });
+    assert(matches && 'matches' in matches && matches.matches?.length === 2);
+    const files = await call({ session, action: 'list', root: 'engine' });
+    assert(files && 'entries' in files && files.entries?.[0].path === 'Asset.cpp');
+    const result = await call({ session, action: 'tail', root: 'logs', path: 'Editor.log' });
+    assert(result && 'text' in result && result.text.endsWith('failed\n'));
+    const procs = await call({ session, action: 'processes' });
+    assert(
+      procs &&
+        'processes' in procs &&
+        typeof procs.processes[0] !== 'string' &&
+        procs.processes[0].pid === 7001,
+    );
+    for (const path of [
+      '../Engine/Asset.cpp',
+      '/etc/passwd',
+      'secret.log',
+      'copy.log',
+      'alias.log',
+      'NUL.log',
+      'Editor.log:ads',
+    ])
+      await assert.rejects(call({ session, action: 'read', root: 'logs', path }));
+    await assert.rejects(call({ session, action: 'run', command: 'anything' }));
+    await assert.rejects(
+      call({ session, action: 'tail', root: 'other', path: 'Editor.log' }),
+      /unknown-diagnostic-root/,
+    );
+    const choice = tools.select({ target, project });
+    const denied = await tools.call(
+      { name: 'runporter_dev_run', arguments: { selection: choice.selection, task: 'build' } },
+      sig(),
+    );
+    assert(denied && 'error' in denied && denied.error === 'diagnostic-task-denied');
+    const audit = readFileSync(join(other, 'diagnostic-' + session + '.jsonl'), 'utf8');
+    assert.match(audit, /denied/);
+    assert.doesNotMatch(audit, /ImportProbe|Editor.log|secret|Asset.cpp/);
+  },
+);
+test(
+  'non-Git only diagnostics require a live owner lease and refuse expired and revoked selections',
+  posix,
+  async (t) => {
+    const { cfg, dir, other } = fixture(t);
+    cfg.projects = [];
+    cfg.diagnostics = {
+      roots: [{ name: 'logs', path: join(dir, 'logs'), extensions: ['log'] }],
+      processes: [],
+      maxMinutes: 3,
+      editProjects: [],
+    };
+    mkdirSync(join(dir, 'logs'));
+    writeFileSync(join(dir, 'logs', 'large.log'), '甲'.repeat(5000));
+    assert(rootsId(cfg, other));
+    const controller = new AbortController();
+    let now = 1;
+    assert.throws(() => diagnosticLease(other, cfg, 4, controller), /duration/);
+    const lease = diagnosticLease(other, cfg, 1, controller, () => now);
+    const op = {
+      action: 'read' as const,
+      root: 'logs',
+      path: 'large.log',
+      session: lease.status.session,
+    };
+    const first = await lease.query(op);
+    assert('nextOffset' in first && first.nextOffset === 4095);
+    await assert.rejects(
+      lease.query({ ...op, session: 'aaaaaaaa-bbbb-4aaa-8ccc-111111111111' }),
+      /stale-diagnostic/,
+    );
+    now += 60001;
+    await assert.rejects(lease.query(op), /expired/);
+    controller.abort();
+    const otherController = new AbortController(),
+      second = diagnosticLease(other, cfg, 1, otherController);
+    await assert.rejects(second.query(op), /stale-diagnostic/);
+    otherController.abort();
+    await assert.rejects(second.query({ action: 'status' }), /expired/);
+  },
+);
+
+test(
+  'an ordinary endpoint never activates diagnostics just because the policy was reviewed',
+  posix,
+  async (t) => {
+    const { cfg, dir, start, run } = fixture(t);
+    const path = join(dir, 'logs');
+    mkdirSync(path);
+    cfg.projects = [];
+    cfg.diagnostics = {
+      roots: [{ name: 'logs', path, extensions: ['log'] }],
+      processes: [],
+      editProjects: [],
+      maxMinutes: 1,
+    };
+    await run(['dev', 'pair', 'lab'], await start());
+    const tools = devTools(['lab']);
+    t.after(tools.close);
+    await assert.rejects(
+      tools.call(
+        { name: 'runporter_dev_inspect', arguments: { target, query: { action: 'status' } } },
+        sig(),
+      ),
+      /diagnostic-not-active/,
+    );
+  },
+);
+
+test(
+  'the temporary host allows only reviewed Git edits, even in an editable project',
+  posix,
+  async (t) => {
+    const { cfg, dir, start, run, file } = fixture(t);
+    const path = join(dir, 'logs');
+    mkdirSync(path);
+    cfg.diagnostics = {
+      roots: [{ name: 'logs', path, extensions: ['log'] }],
+      processes: [],
+      editProjects: [project],
+      maxMinutes: 1,
+    };
+    await run(['dev', 'pair', 'lab'], await start(true));
+    const tools = devTools(['lab']);
+    t.after(tools.close);
+    const { selection } = tools.select({ target, project });
+    const call = (task: string, fields = {}) =>
+      tools.call({ name: 'runporter_dev_run', arguments: { selection, task, ...fields } }, sig());
+    const read = await call('read');
+    assert(read && 'version' in read && read.version);
+    const patch = await call('patch', {
+      version: read.version,
+      stdin: '@@ -1 +1 @@\n-// before\n+// repaired\n',
+    });
+    assert(patch && 'exitCode' in patch && patch.exitCode === 0);
+    assert.equal(readFileSync(file, 'utf8'), '// repaired\n');
+    const denied = await call('build');
+    assert(denied && 'error' in denied && denied.error === 'diagnostic-task-denied');
+  },
+);
+
+test(
+  'passive SSH preflight separates tool filtering, visibility, registration and project scope',
+  posix,
+  (t) => {
+    const { dir } = directory(t);
+    const path = join(dir, 'absent.sock');
+    const cfg = {
+      transport: { args: ['mcp', '--ssh-dev', String(process.getuid!() + 1), path] },
+      disabled_tools: ['runporter_dev_inspect'],
+    };
+    const entry = sshEntry(cfg);
+    assert.equal(entry.broker, 'socket-missing');
+    assert('filtered' in entry && entry.filtered?.includes('runporter_dev_inspect'));
+    assert(!JSON.stringify(entry).includes(path));
+    assert.equal(sshEntry(undefined).entry, 'unknown');
+    assert.equal(sshEntry({ enabled: false }).entry, 'disabled');
+    const data = {
+      mode: 'ssh',
+      devices: [{ profile: 'lab', aliases: [target], projects: [project] }],
+    };
+    const absent = checkRegistration(data, 'other');
+    const denied = checkRegistration(data, target, 'other');
+    const found = checkRegistration(data, target, project);
+    const empty = checkRegistration(data, 'lab');
+    assert('error' in absent && absent.error === 'ssh-not-registered');
+    assert('error' in denied && denied.error === 'project-not-authorized');
+    assert('registration' in found && found.registration === 'found');
+    assert('diagnostics' in empty && empty.diagnostics === 'not-configured');
+  },
+);

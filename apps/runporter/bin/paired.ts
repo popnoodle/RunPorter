@@ -24,7 +24,7 @@ import { parseArgs } from 'node:util';
 import { profileName, readProfiles } from './profiles.ts';
 import { display, entry, request } from './request.ts';
 import { discover, skillRegistry } from './skill.ts';
-import { diagnose, codexSummary } from './doctor.ts';
+import { diagnose, codexSummary, hostSession, sshSummary } from './doctor.ts';
 import { dispatchBinding } from '../src/local.ts';
 import { native, windowsRoot } from '../src/windows.ts';
 import { commands, FileFault, requireFile } from '../src/file-policy.ts';
@@ -34,6 +34,8 @@ import { compileProfile, permission } from '../src/profile.ts';
 import { releaseId } from '../src/release.ts';
 
 export const pairedUsage = [
+  'runporter publish-result <absolute-results-host.json> < summary.json',
+  'runporter --profile <name> results [--project <name>] [--id <experiment> | --offset N]',
   'runporter [--profile <name>] doctor [--codex [--visible-tools <csv>]] [--project <name>]',
   'runporter --profile <name> self-test [--project <name>]',
   'runporter enable-dev [management.sock] [--review | --rollback]',
@@ -372,6 +374,38 @@ async function wizard(inv: Inventory, args: string[]) {
 }
 
 export async function pairedCli(command: string, args: string[], named?: string) {
+  if (command === 'publish-result') {
+    requireFile(!named && args.length === 1, 'arguments');
+    return display(await (await import('./results.ts')).publishCli(args[0]));
+  }
+  if (command === 'results') {
+    requireFile(named && process.platform !== 'win32', 'explicit-profile-required');
+    const { values: v } = parseArgs({
+      args,
+      options: { project: { type: 'string' }, id: { type: 'string' }, offset: { type: 'string' } },
+    });
+    requireFile(v.offset === undefined || /^(?:0|[1-9][0-9]{0,2})$/.test(v.offset), 'arguments');
+    const tools = (await import('./skill-mcp.ts')).skillTools([named], false);
+    const signal = new AbortController().signal;
+    const choice = await tools.call(
+      { name: 'runporter_devices', arguments: { target: named, project: v.project } },
+      signal,
+    );
+    requireFile(choice && 'selection' in choice && choice.selection, 'select-project');
+    const result = await tools.call(
+      {
+        name: 'runporter_results',
+        arguments: {
+          selection: choice.selection,
+          id: v.id,
+          offset: v.offset === undefined ? undefined : Number(v.offset),
+        },
+      },
+      signal,
+    );
+    requireFile(result, 'arguments');
+    return display(result);
+  }
   if (process.platform === 'win32') {
     requireFile(!named && command !== 'self-test', 'arguments');
     if (command === 'control-workspace') {
@@ -438,16 +472,18 @@ export async function pairedCli(command: string, args: string[], named?: string)
     },
   });
   if (command === 'self-test') requireFile(named && !values.codex, 'explicit-profile-required');
+  const ssh = values.codex ? sshSummary() : undefined;
   const visible = values['visible-tools']?.split(',').filter(Boolean);
   requireFile(!visible || values.codex, 'arguments');
   if (
     !existsSync(join(process.env.RUNPORTER_HOME ?? join(homedir(), '.runporter'), 'profiles.json'))
   ) {
     requireFile(command === 'doctor', 'unknown-profile');
-    return display({ state: 'no-profiles', next: '请核对原调用账号和配置目录。' });
+    return display({ state: 'no-profiles', ssh, next: '请核对原调用账号和配置目录。' });
   }
   const names = named ? [profileName.parse(named)] : readProfiles().profiles.map((p) => p.name);
-  if (!names.length) return display({ state: 'no-profiles', next: '先检查已有部署和调用账号。' });
+  if (!names.length)
+    return display({ state: 'no-profiles', ssh, next: '先检查已有部署和调用账号。' });
   for (const name of names) {
     const registry = skillRegistry([name]);
     const stamp = registry.stamp();
@@ -460,6 +496,7 @@ export async function pairedCli(command: string, args: string[], named?: string)
         profile: name,
         state: 'not-visible',
         host,
+        ssh,
         next: '检查服务运行状态和调用权限，不能据此判断尚未安装。',
       });
       continue;
@@ -476,13 +513,19 @@ export async function pairedCli(command: string, args: string[], named?: string)
           ]
         : [];
       if (command === 'doctor') {
-        const diagnosis = diagnose(channel.bound, selected?.root ?? '(unbound)', roots);
+        const diagnosis = diagnose(
+          channel.bound,
+          selected?.root ?? '(unbound)',
+          roots,
+          hostSession(host, visible),
+        );
         display({
           profile: name,
           mapped: !!selected,
           ...diagnosis,
           next: diagnosis.next ?? (host && 'next' in host ? host.next : undefined),
           host,
+          ssh,
         });
         continue;
       }
@@ -511,6 +554,12 @@ export async function pairedCli(command: string, args: string[], named?: string)
 }
 
 const nextSteps: Record<string, string> = {
+  'invalid-result-index': '请由发布端核对摘要格式或文件完整性，无需重新执行实验。',
+  'result-not-approved': '请核对本机发布策略允许的阶段、指标单位、失败码和更新时间。',
+  'wrong-producer': '请核对本机发布账号和结果目录对应的生产者。',
+  'result-conflict': '请先核对现有实验编号、序号、时间和终态，避免覆盖新结果。',
+  'result-index-full': '请由所有者归档旧摘要后再发布。',
+  'publisher-busy': '请先确认发布端没有其他写入，再由所有者核对发布锁和目录权限。',
   'managed-package-required':
     '原安装受包管理器维护，请从可信程序包用 manage.mjs install 创建独立候选目录。',
   disconnected: '原只读连接不可用，请先核对现有调用入口和运行中的服务。',

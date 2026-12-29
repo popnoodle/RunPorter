@@ -12,6 +12,7 @@ Use RunPorter to search a workstation’s source tree from your laptop or have C
 | Build and test in a specific environment | Register a task and run it by name. Use [`task-log`](docs/runporter-workspaces.md#构建快照和任务日志) to filter errors or read the last few lines. |
 | Let an AI assistant try a fix | Allow [draft patches](docs/runporter-workspaces.md#隔离补丁) to selected files. Rebuild from the draft, then [review and apply](docs/runporter-workspaces.md#本地审阅与交付) the changes on the device. |
 | Transfer files from a script | Authorize [CLI downloads, uploads or updates](docs/runporter-files.md) separately. Check the original file’s digest before writing. |
+| Query existing experiments or troubleshoot across directories | [Setup guide in Chinese](docs/runporter-diagnostics.md) covers published results and temporary SSH access. |
 | Use Git and compilers on a development machine | [SSH development](#ssh-development) uses a separate account and tasks for a disposable checkout. |
 
 ## How restricted mode works
@@ -162,6 +163,7 @@ This applies to all listed profiles. If using `enabled_tools`, include the tools
 | Log tail | `tail` scans up to 256 KiB from EOF, applies a literal `filter` and returns the last `lines` matches, default 50, maximum 1,000. `partialScan` indicates a bounded suffix. |
 | Images | `image` reads non-interlaced PNG and JPEG files up to 1 MiB and 8 megapixels. The device decodes the file in a disposable process using WebAssembly without host access. Only the JPEG thumbnail (at most 44,000 bytes) travels through the tunnel for this tool. Each MCP response still fits in 64 KiB. |
 | Device information | `info` shares connection facts by default. Set `policy.views` to `{"info":true}` on both peers and increment the policy revision to report OS, architecture, Node version, memory and available disk figures. |
+| Experiments | `runporter_results` lists local producer summaries for the selected project. Supply `id` to read metrics. Queries never launch or repeat a job. |
 | Git | `git_status` and `git_diff` compare selected live files to an owner-reviewed commit baseline. Remote requests cannot inspect the index, invoke hooks or open `.git`. |
 | Git snapshots | Optional `--metadata` exports branch, selected commit history and authorized changes for `git_branch`, `git_history` and `git_changes`. Results describe the time of export. |
 | macOS and Linux desktops | `present-screen` requires separate local capture and sharing consent. See [remote assistance](docs/runporter-workflows.en.md#remote-assistance). |
@@ -184,6 +186,8 @@ Here the repository root maps to `src` in the workspace. The owner supplies `pol
 The baseline contains source text. It accepts up to 16 UTF-8 files, 128 KiB each and 512 KiB total. Live file permissions still apply. Line-ending-only changes are reported separately. Re-export after changing commits. Plain `bind` or `unbind` removes the stored baseline. Revocation cannot erase copies already shared with a caller.
 
 ## SSH development
+
+For previously published experiments, run `runporter --profile win results --project 全部` on the existing read-only pairing. For temporary access to non-Git trees, the owner reviews `dev-host <policy> --plan` and opens a timed session with `--diagnose 30`. Use `runporter_dev_inspect` with a status query first. Type `revoke` on the host to end access. See the [examples](docs/runporter-diagnostics.md).
 
 Run approved Git, build and test operations in a **separate development checkout**. Keep production read-only projects on `runporter`. Keep `runporter_dev`, its accounts, maintenance sessions and administrative privileges out of read-only sessions.
 

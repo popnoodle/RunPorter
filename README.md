@@ -12,6 +12,7 @@ RunPorter 是一个跨设备开发工具。你可以从笔记本检索工作站�
 | 在指定环境里跑构建和测试 | 提前登记任务，按名称运行。用 [`task-log`](docs/runporter-workspaces.md#构建快照和任务日志) 筛选错误或查看末尾几行。 |
 | 让 AI 尝试修复错误 | 允许它对指定文件提交[隔离补丁](docs/runporter-workspaces.md#隔离补丁)，用草稿重新构建，再由设备所有者[审阅和应用](docs/runporter-workspaces.md#本地审阅与交付)。 |
 | 在脚本中传输文件 | 单独授权 CLI [下载、上传或更新文件](docs/runporter-files.md)，写入时可核对原文件摘要。 |
+| 查已有实验或临时排障 | [使用指南](docs/runporter-diagnostics.md)介绍只读查询已发布结果，以及限时 SSH 跨目录排障。 |
 | 在独立开发机上直接使用 Git 和编译器 | [SSH 开发模式](#ssh-开发模式)使用独立账号和任务，适合可丢弃的开发副本。 |
 
 ## 受限模式的工作方式
@@ -162,6 +163,7 @@ args = ["mcp", "--skill", "app", "--paired-dev"]
 | 文件尾部 | `tail` 从末尾最多扫描 256 KiB，先按 `filter` 过滤再取 `lines` 行，默认 50，最多 1000。`partialScan` 表示未扫描整个文件。 |
 | 图片 | `image` 读取授权的 PNG（非交错）和 JPEG，原图最多 1 MiB、800 万像素。设备端独立进程在无宿主接口的 WebAssembly 环境中解码，`image` 只传回最多 44,000 字节的 JPEG 缩略图，MCP 响应仍限 64 KiB。 |
 | 设备信息 | `info` 默认只显示连接信息。在两端的 `policy.views` 设置 `{"info":true}` 并递增授权版本后，返回系统、架构、Node 版本、内存和可用的磁盘容量。 |
+| 已有实验 | `runporter_results` 列出当前项目已发布的摘要，按 `id` 查看指标。无需构建授权，查询不会启动任务。 |
 | Git | `git_status` 和 `git_diff` 对照本地审阅的提交基线，仅比较指定文件和当前工作区。不会读取远端索引、执行钩子或开放 `.git`。 |
 | Git 导出快照 | 基线导出时可选 `--metadata`。`git_branch`、`git_history`、`git_changes` 分别查看导出时的分支、选定文件的历史和授权范围内的变更。 |
 | macOS 与 Linux 桌面 | `present-screen` 需要登录用户在本机确认截取与发送，详见[桌面确认](docs/runporter-workflows.md#5-远程辅助)。 |
@@ -184,6 +186,8 @@ runporter skill bind-base app --alias 工作机 --root src --project 文档=docs
 基线包含源码，限 16 个 UTF-8 文件、每个 128 KiB、总计 512 KiB。每次查询仍要通过当前文件的授权。仅换行符不同会单列。更换提交后需重新导出。普通 `bind` 或 `unbind` 会移除基线。设备撤权不会删除已交给调用账号的资料。
 
 ## SSH 开发模式
+
+需要看工程外日志或非 Git 源码时，参阅[临时 SSH 排障](docs/runporter-diagnostics.md#临时-ssh-排障)。所有者预览后用 `dev-host <策略> --diagnose 30` 现场授权，调用端用 `runporter_dev_inspect` 查询。只看实验结果可用 `runporter --profile win results --project 全部`，沿用已配对的只读文件通路。
 
 在**独立开发副本**上运行选定的 Git、编译和测试操作。正式只读项目继续用 `runporter`。只读会话不要注册 `runporter_dev`，也不要共享开发账号、维护连接或管理权限。
 

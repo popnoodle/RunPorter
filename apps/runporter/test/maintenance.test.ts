@@ -28,6 +28,8 @@ import {
 import { parseWindowsJson, type Inventory, type Role } from '../bin/windows-maintenance.ts';
 import {
   migrationTarget,
+  upgradeLog,
+  beforeStop,
   preflightReceipt,
   programItems,
   checkReceipt,
@@ -204,6 +206,7 @@ function deployment(t: TestContext) {
     log.push(r.phase);
   };
   const host: UpgradeHost = {
+    preflight() {},
     check(p) {
       assert.deepEqual(p, tasks);
     },
@@ -384,4 +387,80 @@ test('rollback rechecks the package after stopping tasks', async (t) => {
   x.host.stop = async () => writeFileSync(join(x.target, 'bin', 'runporter'), 'newer edit');
   await assert.rejects(restoreProgram(x.r, x.host, x.save), /recovery-required/);
   assert.equal(x.read(), 'newer edit');
+});
+
+test('a failed second attempt preserves the first checkpoint across restart and failed activation', async (t) => {
+  const x = deployment(t),
+    home = temporary(t),
+    log = upgradeLog(home);
+  await switchProgram(x.r, x.source, x.host, log.save);
+  for (const fault of ['drift', 'expiry', 'interrupted', 'disk-full', 'activation']) {
+    writeFileSync(join(x.source, 'bin', 'runporter'), fault);
+    const r = {
+      ...x.r,
+      id: randomUUID(),
+      phase: 'staging' as const,
+      items: programItems(x.target, x.source),
+    };
+    if (fault === 'drift') writeFileSync(join(x.source, 'bin', 'runporter'), 'changed');
+    if (fault === 'expiry') r.receipt = preflightReceipt(x.base, Date.now() - 1000000);
+    if (fault === 'disk-full') {
+      const stopped = x.log.filter((s) => s === 'stop').length;
+      await assert.rejects(
+        switchProgram(r, x.source, x.host, (item) => {
+          if (item.phase === 'stopping') throw new Error('ENOSPC');
+          log.save(item);
+        }),
+        /ENOSPC/,
+      );
+      assert.equal(x.log.filter((s) => s === 'stop').length, stopped);
+    } else if (fault === 'interrupted') log.save(r);
+    else
+      await assert.rejects(
+        switchProgram(
+          r,
+          x.source,
+          {
+            ...x.host,
+            async verify(_, rollback) {
+              if (!rollback) throw new FileFault('read-check-failed');
+            },
+          },
+          log.save,
+        ),
+        /program-drift|preflight-expired|restored-after-read-check-failed/,
+      );
+    assert.equal(upgradeLog(home).read()?.id, x.r.id);
+    const status = upgradeLog(home).status();
+    if (fault === 'activation') assert.equal(status?.readOnly, 'mac-verification-required');
+    else assert(status?.phase === 'active' && status.staged);
+  }
+  await restoreProgram(log.read()!, x.host, log.save);
+  assert.equal(x.read(), 'before');
+  assert.equal(log.read()?.phase, 'restored');
+});
+test('stale or non-readonly local bindings never stop either task', async (t) => {
+  for (const wrong of ['base', 'grant', 'slots', 'proposal']) {
+    const x = deployment(t);
+    x.host.preflight = (r) =>
+      beforeStop(r.receipt, {
+        base: wrong === 'base' ? digestOf('other') : x.base,
+        slots:
+          wrong === 'slots'
+            ? []
+            : [
+                {
+                  sandbox: wrong === 'grant' ? 'workspace' : 'read-only',
+                  tasks: [],
+                  progress: wrong === 'proposal' ? { phase: 'prepared' } : undefined,
+                },
+              ],
+      });
+    await assert.rejects(
+      switchProgram(x.r, x.source, x.host, x.save),
+      /binding-changed|read-only-baseline-required/,
+    );
+    assert(!x.log.includes('stop'));
+    assert.equal(x.read(), 'before');
+  }
 });

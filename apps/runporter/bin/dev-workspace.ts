@@ -25,7 +25,7 @@ import {
 } from './dev-policy.ts';
 
 const windows = process.platform === 'win32';
-function physical(path: string, dir = false, tool = false) {
+export function physical(path: string, dir = false, tool = false) {
   requireFile(isAbsolute(path) && realpathSync.native(path) === path, 'dev-path-alias');
   const st = lstatSync(path, { bigint: true });
   requireFile(
@@ -114,7 +114,11 @@ function git(p: Project, args: string[], input?: Buffer) {
 }
 export function rootsId(g: Grant, home: string) {
   validate(g);
-  const paths = [...g.projects.map((p) => p.root), home];
+  const paths = [
+    ...g.projects.map((p) => p.root),
+    ...(g.diagnostics?.roots ?? []).map((e) => e.path),
+    home,
+  ];
   const dirs = paths.map(chain);
   for (const [i, ids] of dirs.entries())
     requireFile(

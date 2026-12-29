@@ -49,6 +49,7 @@ test(
       'stat',
       'read',
       'batch_read',
+      'results',
       'search',
       'tree',
       'find',

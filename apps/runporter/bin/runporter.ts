@@ -58,6 +58,7 @@ if (
     'enable-dev',
     'upgrade-paired',
     'control-workspace',
+    'publish-result',
     'dev-host',
   ].includes(command)
 ) {
@@ -97,7 +98,7 @@ const caller =
 if (
   named !== undefined &&
   !caller &&
-  !['doctor', 'self-test', 'upgrade-paired'].includes(command)
+  !['doctor', 'self-test', 'upgrade-paired', 'results'].includes(command)
 ) {
   console.error(profilesUsage);
   process.exit(2);
@@ -167,7 +168,15 @@ async function approvals() {
   }
 }
 if (
-  ['doctor', 'self-test', 'enable-dev', 'upgrade-paired', 'control-workspace'].includes(command)
+  [
+    'doctor',
+    'self-test',
+    'enable-dev',
+    'upgrade-paired',
+    'control-workspace',
+    'publish-result',
+    'results',
+  ].includes(command)
 ) {
   try {
     await pairedCli(command, process.argv.slice(3), named);

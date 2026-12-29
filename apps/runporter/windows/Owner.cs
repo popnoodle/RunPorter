@@ -27,6 +27,12 @@ internal static partial class Owner
         owner?.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid) == true ||
         owner?.Value == "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"; // TrustedInstaller
 
+    internal static void CheckResults(string path, SecurityIdentifier sid)
+    {
+        using var tree = new Tree(path, false);
+        Ancestors(tree, sid);
+    }
+
     internal static void CheckInstallation(Tree directory) =>
         Ancestors(directory, new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
 

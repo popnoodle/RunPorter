@@ -34,3 +34,25 @@ if ($writer.ToString() -match '[^\x00-\x7f]' -or ($writer.ToString() | ConvertFr
     throw 'internal reply changed'
 }
 . (Join-Path $PSScriptRoot 'inventory-fixture.ps1')
+
+# The SSH endpoint may disclose only same-account, approved names and flag presence.
+function Get-CimInstance {
+    @(
+        [pscustomobject]@{Name='Unity.exe';ProcessId=100;CommandLine='Unity.exe -batchmode -logFile C:\sensitive -custom '}
+        [pscustomobject]@{Name='Unity.exe';ProcessId=200;CommandLine='Unity.exe -quit'}
+        [pscustomobject]@{Name='Unlisted.exe';ProcessId=300;CommandLine='Unlisted.exe -quit'}
+    )
+}
+function Invoke-CimMethod($InputObject,$MethodName) {
+    if ($MethodName -ne 'GetOwnerSid') {throw 'unexpected method'}
+    if ($InputObject.ProcessId -eq 200) { return @{Sid='S-1-5-18'} }
+    return @{Sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value}
+}
+$writer = New-Object IO.StringWriter
+try {
+    [Console]::SetOut($writer)
+    & (Join-Path $PSScriptRoot '..\..\windows\Diagnostics.ps1') 'Unity.exe'
+} finally { [Console]::SetOut($output) }
+$rows = @($writer.ToString() | ConvertFrom-Json)
+if ($rows.Count -ne 1 -or $rows[0].pid -ne 100 -or ($rows[0].flags -join ',') -ne 'batchmode,logfile' -or
+    $writer.ToString() -match 'sensitive|custom|CommandLine|Sid') { throw 'process disclosure' }

@@ -7,7 +7,7 @@ import ssh2 from 'ssh2';
 import { z } from 'zod';
 import { ephemeralKey, publicKey } from '../src/ssh.ts';
 import { privateBytes, stateDirectory, load, runtimeLock } from '../src/profile.ts';
-import { requireFile, sha256 } from '../src/file-policy.ts';
+import { FileFault, requireFile, sha256 } from '../src/file-policy.ts';
 import { profileName } from './profiles.ts';
 import { key } from './skill.ts';
 import { readInput } from './request.ts';
@@ -20,9 +20,11 @@ export const devUsage = [
   'runporter dev pair|update <profile> < reviewed.json',
   'runporter dev list | remove <profile>',
   'runporter dev serve <caller-uid> <absolute.sock> <profile[,profile...]> | resolve',
+  'runporter dev check <broker-uid> <absolute.sock> [<target> [<project>]]',
   'runporter dev doctor <broker-uid> <absolute.sock> <target> <project>',
   'runporter dev run <broker-uid> <absolute.sock> <target> <project> <task> [--stdin <version>]',
-  'runporter dev-host <absolute-policy.json> | --resolve',
+  'runporter dev inspect <broker-uid> <absolute.sock> <target> < query.json',
+  'runporter dev-host <absolute-policy.json> [--plan | --diagnose <minutes>] | --resolve',
 ].join('\n');
 const record = z.strictObject({
   name: profileName,
@@ -78,11 +80,24 @@ export function devRegistry(names: string[]) {
       profile: name,
       aliases: config.aliases,
       projects: config.projects.map((p) => p.name),
+      ...(config.diagnostics ? { diagnostics: 'owner-session-required' } : {}),
     }));
   requireFile(Buffer.byteLength(JSON.stringify(list())) < 48000, 'dev-catalog-limit');
   return {
     check,
     list,
+    diagnostic(target: string) {
+      check();
+      const item = items.find((i) => [i.name, ...i.config.aliases].map(key).includes(key(target)));
+      requireFile(item, 'unknown-dev-device');
+      requireFile(item.config.diagnostics, 'diagnostics-not-configured');
+      return {
+        config: item.config,
+        secret: files(item.name).secret,
+        identity: item.identity,
+        roots: item.roots,
+      };
+    },
     select(target: string, project: string) {
       check();
       const item = items.find((i) => [i.name, ...i.config.aliases].map(key).includes(key(target)));
@@ -97,6 +112,42 @@ export function devRegistry(names: string[]) {
         roots: item.roots,
       };
     },
+  };
+}
+
+export function checkRegistration(data: unknown, target?: string, project?: string) {
+  const { devices } = z
+    .object({
+      mode: z.literal('ssh'),
+      devices: z.array(
+        z.object({
+          profile: z.string(),
+          aliases: z.array(z.string()),
+          projects: z.array(z.string()),
+          diagnostics: z.literal('owner-session-required').optional(),
+        }),
+      ),
+    })
+    .parse(data);
+  const base = { broker: 'verified', connection: 'not-checked' };
+  if (!target) return { ...base, registrations: devices.length };
+  const item = devices.find((d) => [d.profile, ...d.aliases].some((n) => key(n) === key(target)));
+  if (!item)
+    return {
+      ...base,
+      error: 'ssh-not-registered',
+      next: '当前代理名单没有此设备，请核对独立 SSH 登记。',
+    };
+  if (project && !item.projects.some((p) => key(p) === key(project)))
+    return { ...base, error: 'project-not-authorized', next: '此 SSH 登记未授权该 Git 项目。' };
+  return {
+    ...base,
+    registration: 'found',
+    project: project ? 'listed' : 'not-requested',
+    diagnostics: item.diagnostics ?? 'not-configured',
+    next: item.diagnostics
+      ? '设备所有者开启限时会话后，用 dev inspect 查询 status。'
+      : '当前登记没有临时排障策略。',
   };
 }
 
@@ -124,6 +175,57 @@ export async function devCli([action, name, ...rest]: string[]) {
       return { resolved: true };
     } finally {
       lock.close();
+    }
+  }
+  if (action === 'check') {
+    requireFile(
+      rest.length >= 1 && rest.length <= 3 && rest.every((x) => x.length > 0),
+      'invalid-dev-arguments',
+    );
+    const { proxy } = await import('./dev-broker.ts');
+    const client = await proxy(Number(name), rest[0]).catch((e: unknown) => {
+      const code = (e as NodeJS.ErrnoException)?.code;
+      return {
+        error:
+          e instanceof FileFault
+            ? e.code
+            : code === 'ENOENT' || code === 'ECONNREFUSED'
+              ? 'broker-not-listening'
+              : 'broker-not-visible',
+      };
+    });
+    if ('error' in client)
+      return {
+        ...client,
+        connection: 'not-checked',
+        next: '请核对独立代理启动状态和调用账号。已有 MCP 占用代理时请在该会话列出设备。',
+      };
+    try {
+      const data = await client.call(
+        { name: 'runporter_dev_projects', arguments: {} },
+        AbortSignal.timeout(5000),
+      );
+      return checkRegistration(data, rest[1], rest[2]);
+    } finally {
+      client.close();
+    }
+  }
+  if (action === 'inspect') {
+    requireFile(rest.length === 2 && !process.stdin.isTTY, 'invalid-dev-arguments');
+    const query = JSON.parse(
+      new TextDecoder('utf8', { fatal: true }).decode(await readInput('-', 4096)),
+    );
+    const { proxy } = await import('./dev-broker.ts');
+    const client = await proxy(Number(name), rest[0]);
+    try {
+      const result = await client.call(
+        { name: 'runporter_dev_inspect', arguments: { target: rest[1], query } },
+        AbortSignal.timeout(30000),
+      );
+      requireFile(result, 'dev-call');
+      return result;
+    } finally {
+      client.close();
     }
   }
   if (action === 'doctor' || action === 'run') {

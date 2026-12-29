@@ -68,6 +68,7 @@ const recordSchema = z.strictObject({
   tasks: pair,
   release: z.string(),
   receipt: z.string(),
+  baseline: hash.optional(),
   items: z.array(item).max(components.length),
   phase: z.enum([
     'staging',
@@ -83,12 +84,63 @@ const recordSchema = z.strictObject({
   error: z.string().optional(),
 });
 type Record = z.infer<typeof recordSchema>;
-const logFor = (home: string) => journal(home, 'upgrade', recordSchema);
+// Keep the legacy journal as the crash-recovery pointer. Staging a new
+// package must never replace it. Only a verified activation promotes a new
+// checkpoint. Each installation keeps its previous usable rollback record.
+export function upgradeLog(home: string) {
+  const cursor = journal(home, 'upgrade', recordSchema);
+  const latest = journal(home, 'upgrade-candidate', z.uuid());
+  const attempt = (id: string) => journal(home, 'attempt-' + id, recordSchema);
+  const checkpoint = (target: string) =>
+    journal(home, 'active-' + digestOf(win32.normalize(target).toLowerCase()), recordSchema);
+  function read() {
+    const current = cursor.read();
+    if (current?.phase === 'restored') {
+      const prior = checkpoint(current.target).read();
+      if (
+        prior?.phase === 'active' &&
+        prior.id !== current.id &&
+        same(prior.target, current.target)
+      )
+        return prior;
+    }
+    return current;
+  }
+  function save(r: Record) {
+    attempt(r.id).save(r);
+    if (r.phase === 'staging') latest.save(r.id);
+    if (r.phase === 'staging' || r.phase === 'staged') return;
+    if (r.phase === 'stopping') {
+      const prior = read();
+      if (prior?.phase === 'active') checkpoint(prior.target).save(prior);
+    }
+    cursor.save(r);
+  }
+  function status() {
+    const current = cursor.read();
+    const id = latest.read();
+    const candidate = id && id !== current?.id ? attempt(id).read() : undefined;
+    const staged =
+      candidate && ['staging', 'staged'].includes(candidate.phase) ? candidate : undefined;
+    const r = current ?? staged;
+    return (
+      r && {
+        release: r.release,
+        phase: r.phase,
+        error: r.error,
+        staged: staged && { phase: staged.phase, release: staged.release },
+        ...(r.phase === 'restored'
+          ? { tasks: 'verified', readOnly: 'mac-verification-required' }
+          : {}),
+      }
+    );
+  }
+  return { read, save, status };
+}
 export function upgradeStatus() {
   const home = maintenanceRoot(false);
   if (!home) return;
-  const r = logFor(home).read();
-  return r && { release: r.release, phase: r.phase, error: r.error };
+  return upgradeLog(home).status();
 }
 
 // This opaque, short-lived comparison value conveys no authority. It ties
@@ -276,6 +328,7 @@ export function programItems(target: string, candidate: string) {
 type Persist = (r: Record) => void;
 export interface UpgradeHost {
   check: (tasks: Pair) => void;
+  preflight: (r: Record) => void;
   stop: (tasks: Pair) => Promise<void>;
   start: (tasks: Pair) => void | Promise<void>;
   verify: (record: Record, rollback: boolean) => Promise<void>;
@@ -361,9 +414,13 @@ export async function switchProgram(
   save(r);
   host.check(r.tasks);
   checkReceipt(r.receipt);
+  host.preflight(r);
+  checkReceipt(r.receipt);
+  // No services have changed yet. A journal failure here must never
+  // trigger a compensating stop or overwrite the last valid cursor.
+  r.phase = 'stopping';
+  save(r);
   try {
-    r.phase = 'stopping';
-    save(r);
     await host.stop(r.tasks);
     host.check(r.tasks);
     checkLayout(r);
@@ -438,7 +495,40 @@ export function verifyDevice(
     'binding-changed',
   );
 }
+type Inspection = {
+  base: string;
+  slots: { sandbox: string; tasks: unknown[]; progress?: { phase: string } }[];
+};
+export function beforeStop(receipt: string | undefined, info: Inspection) {
+  requireFile(info.slots.length === 1, 'read-only-baseline-required');
+  const slot = info.slots[0];
+  requireFile(
+    slot.sandbox === 'read-only' &&
+      slot.tasks.length === 0 &&
+      (!slot.progress || ['restored', 'cancelled'].includes(slot.progress.phase)),
+    'read-only-baseline-required',
+  );
+  requireFile(hash.safeParse(info.base).success, 'binding-changed');
+  if (receipt) checkReceipt(receipt, info.base);
+  return info.base;
+}
+function baseline(online: Role, receipt?: string) {
+  let info: Inspection;
+  try {
+    info = adminCall(online, { action: 'inspect' });
+  } catch (e) {
+    // A known modern installation with a broken pipe must not silently
+    // degrade into a legacy migration.
+    if (!online.version && e instanceof FileFault && e.code === 'windows-pair-admin-failed') return;
+    throw e;
+  }
+  return beforeStop(receipt, info);
+}
 const host: UpgradeHost = {
+  preflight(r) {
+    const current = baseline(actualRoles(currentInventory(), r), r.receipt);
+    requireFile(current === r.baseline, 'binding-changed');
+  },
   check(tasks) {
     for (const task of [tasks.online, tasks.worker]) windowsStep('check-role', task);
   },
@@ -522,7 +612,7 @@ export async function upgradeWindows(inv: Inventory, args: string[]) {
   if (v.rollback) {
     const home = maintenanceRoot(false);
     requireFile(home, 'rollback-unavailable');
-    const previous = logFor(home).read();
+    const previous = upgradeLog(home).read();
     requireFile(
       previous &&
         [
@@ -543,7 +633,7 @@ export async function upgradeWindows(inv: Inventory, args: string[]) {
     display({ phase: previous.phase, target: previous.target, backup: locations(previous).backup });
     await confirm('恢复原程序并重新启动原计划任务。');
     return exclusive(async (root) => {
-      const log = logFor(root);
+      const log = upgradeLog(root);
       requireFile(digestOf(log.read() ?? null) === digestOf(previous), 'stale-plan');
       if (previous.phase === 'active')
         verifyDevice(
@@ -554,6 +644,7 @@ export async function upgradeWindows(inv: Inventory, args: string[]) {
       display({
         phase: 'restored',
         tasks: 'verified',
+        readOnly: 'mac-verification-required',
         next: '在 Mac 重新运行 upgrade-paired --plan 验证原只读通道。',
       });
     });
@@ -561,6 +652,7 @@ export async function upgradeWindows(inv: Inventory, args: string[]) {
   const { target, tasks } = migrationTarget(inv, programFiles, programRoot);
   native('check-installation', [target]);
   if (v.preflight) checkReceipt(v.preflight);
+  const base = baseline(role(inv, 'online'), v.preflight);
   const status = upgradeStatus();
   requireFile(
     !status || ['staging', 'staged', 'restored', 'active'].includes(status.phase),
@@ -577,6 +669,7 @@ export async function upgradeWindows(inv: Inventory, args: string[]) {
     tasks,
     items,
     receipt: v.preflight ?? '',
+    baseline: base,
     phase: 'staging',
     release: releaseId,
   };
@@ -584,7 +677,11 @@ export async function upgradeWindows(inv: Inventory, args: string[]) {
     target,
     candidate: programRoot,
     release: releaseId,
-    preflight: v.preflight ? 'matched-build' : 'required',
+    preflight: v.preflight ? (base ? 'binding-verified' : 'matched-build') : 'required',
+    binding: base ? 'local-baseline-available' : 'check-after-reconnect',
+    warning: base
+      ? undefined
+      : '旧版缺少维护管道，绑定待回连核实。若设备或工作区不匹配，连接会中断并尝试回退。',
     backup: locations(r).backup,
     roles: inv.roles.map((p) => ({
       role: p.role,
@@ -607,13 +704,13 @@ export async function upgradeWindows(inv: Inventory, args: string[]) {
   verifyLaunchers(tasks, v['launcher-sha256'] ?? []);
   await confirm('确认备份、重启这两个任务并验证只读连接。此操作不会开启开发授权。');
   return exclusive(async (home) => {
-    const log = logFor(home);
+    const log = upgradeLog(home);
     const prior = log.read();
     requireFile(
       !prior || ['staging', 'staged', 'restored', 'active'].includes(prior.phase),
       'recovery-required',
     );
-    actualRoles(currentInventory(), r);
+    host.preflight(r);
     await switchProgram(r, programRoot, host, log.save);
     display({
       phase: r.phase,

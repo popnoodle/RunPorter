@@ -430,6 +430,11 @@ internal static partial class Program
                     while (Worker(pipe, Peer(broker), self, root, loaded)) { }
                     break;
                 case ["bridge", var pipe, var worker]: Bridge(pipe, Peer(worker), self); break;
+                case ["results-directory", var resultRoot]: Owner.CheckResults(resultRoot, self); break;
+                case ["results-policy", var resultPolicy]:
+                    Check(Path.IsPathFullyQualified(resultPolicy) && Path.GetFileName(resultPolicy) == "results-host.json");
+                    Console.OpenStandardOutput().Write(Owner.ProtectedFile(resultPolicy));
+                    break;
                 case ["dev-policy", var path]: Owner.DevPolicy(path); break;
                 case ["home", var home]: Owner.Guard(home, self); break;
                 case ["read", var home, var name, var expected]: Owner.Read(home, name, expected, self); break;

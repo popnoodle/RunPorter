@@ -1,3 +1,4 @@
+import { queryResults, resultQuery } from './results.ts';
 import { z } from 'zod';
 import {
   commandRequest,
@@ -55,6 +56,10 @@ const developmentTools = {
   ],
 } as const;
 const definitions = {
+  results: [
+    resultQuery.extend(selected),
+    'List existing owner-published experiment summaries for the selected project, or specify id for metrics. Never starts or retries an experiment.',
+  ],
   ...developmentTools,
   doctor: [
     z.strictObject({
@@ -258,6 +263,7 @@ export function skillTools(
         return result;
       };
       async function dispatch() {
+        if (name === 'results') return queryResults(root, resultQuery.parse(fields), send);
         if (name === 'doctor') {
           const { visibleTools } = definitions.doctor[0].parse(args);
           return diagnose(client.bound, root, roots, { pairedDev, desktop, visibleTools });

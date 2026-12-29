@@ -1,3 +1,6 @@
+import { lstatSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
+import { validUid } from '../src/peer.ts';
 import { execFileSync } from 'node:child_process';
 import { releaseId, installation } from '../src/release.ts';
 import type { LiveDevice } from './skill.ts';
@@ -50,6 +53,9 @@ export function development({ runtime }: LiveDevice, root: string, roots: string
 }
 
 const guidance = {
+  'approval-unknown': '服务未报告业务任务的审批方式，请由所有者核对当前任务策略。',
+  'probe-only': '当前只授权了合成自检。要运行实际构建，请由所有者登记业务任务。',
+  'session-unverified': '当前会话的运行工具尚未核实，请在该会话报告实际可见工具。',
   disconnected: '先核对设备在线状态和现有部署，当前无法判断远端是否安装。',
   'caller-read-only': '在已有入口启用 --paired-dev，再新开会话。不要重新配对。',
   'workspace-root-required': '构建和日志可能覆盖整个工作区，需明确选择已授权的根项目。',
@@ -78,24 +84,37 @@ export function diagnose(
   bound: LiveDevice,
   root: string,
   roots: string[],
-  session?: { pairedDev: boolean; desktop: boolean; visibleTools?: string[] },
+  session?: {
+    pairedDev: boolean;
+    desktop: boolean;
+    visibleTools?: string[];
+    refresh?: boolean;
+    runAllowed?: boolean;
+  },
 ) {
   const r = bound.runtime;
   const issues: Issue[] = [];
   const verified = bound.phase === 'verified';
   if (!verified) issues.push('disconnected');
   if (session && !session.pairedDev) issues.push('caller-read-only');
-  if (
-    session?.pairedDev &&
-    session.visibleTools &&
-    devTools.some((t) => !session.visibleTools!.includes(t))
-  )
+  if (session?.pairedDev && session.visibleTools && !session.visibleTools.includes('runporter_run'))
     issues.push('tool-filtered');
   if (!r) issues.push('unknown-runtime');
   if (r?.workerVersion === null) issues.push('upgrade-file-worker');
   if ([r?.serverVersion, r?.deviceVersion, r?.workerVersion].some((v) => v && v !== releaseId))
     issues.push('version-mismatch');
   const access = development(bound, root, roots);
+  const business = access.tasks.filter((name) => name !== 'runporter-probe');
+  const hasRun = session?.visibleTools?.includes('runporter_run');
+  if (session?.refresh) issues.push('refresh-session');
+  if (session?.runAllowed === false && !issues.includes('tool-filtered'))
+    issues.push('tool-filtered');
+  if (access.tasks.length && !business.length) issues.push('probe-only');
+  const approvalOf = (task: string) =>
+    r?.taskApprovals?.find((entry) => entry.task === task)?.approval ?? 'unknown';
+  if (business.some((task) => !['automatic', 'prompt', 'blocked'].includes(approvalOf(task))))
+    issues.push('approval-unknown');
+  if (business.length && hasRun === undefined) issues.push('session-unverified');
   const activation = r?.activation;
   if (activation?.phase === 'prepared') issues.push('awaiting-review');
   if (activation?.phase === 'approved' || activation?.phase === 'switching')
@@ -133,13 +152,32 @@ export function diagnose(
     'builder-unavailable',
     'builder-unknown',
     'builder-busy',
+    'approval-unknown',
     'task-blocked',
+    'probe-only',
     'caller-read-only',
+    'refresh-session',
     'tool-filtered',
     'self-test-required',
     'self-test-failed',
+    'session-unverified',
   ];
   const first = priority.find((i) => issues.includes(i));
+  const canInvoke =
+    !!session?.pairedDev && !session.refresh && session.runAllowed !== false && hasRun === true;
+  const healthy =
+    !!activation?.checked &&
+    activation.phase === 'active' &&
+    builder === 'available' &&
+    !issues.some((i) => !['task-blocked', 'approval-unknown'].includes(i));
+  const businessTasks = business.map((task) => {
+    const approval = approvalOf(task);
+    return {
+      task,
+      approval,
+      canRequest: healthy && canInvoke && ['automatic', 'prompt'].includes(approval),
+    };
+  });
   return {
     next: first ? guidance[first] : undefined,
     paired: verified ? true : 'unknown',
@@ -160,6 +198,8 @@ export function diagnose(
           ? 'not-run'
           : 'not-configured',
     businessTask: 'not-checked',
+    pairedRead: verified ? 'subject-to-file-policy' : 'unavailable',
+    experimentQuery: verified ? 'subject-to-file-policy' : 'unavailable',
     workspace: bound.workspace,
     root,
     revision: bound.revision,
@@ -191,8 +231,9 @@ export function diagnose(
     activation,
     development: access,
     taskApprovals: r?.taskApprovals,
-    ready:
-      !issues.length && !!activation?.checked && builder === 'available' && !!access.tasks.length,
+    businessTasks,
+    sessionRun: hasRun === undefined ? 'unknown' : canInvoke ? 'visible' : 'unavailable',
+    ready: businessTasks.some((t) => t.canRequest),
     issues: issues.map((code) => ({ code, next: guidance[code] })),
   };
 }
@@ -211,11 +252,10 @@ export function hostSummary(input: unknown, profile: string, visible?: string[])
   const index = args.indexOf('--skill');
   const enabled = config.enabled_tools;
   const disabled = config.disabled_tools;
-  const allowed = devTools.filter(
-    (t) =>
-      (!Array.isArray(enabled) || enabled.includes(t)) &&
-      !(Array.isArray(disabled) && disabled.includes(t)),
-  );
+  const toolAllowed = (t: string) =>
+    (!Array.isArray(enabled) || enabled.includes(t)) &&
+    !(Array.isArray(disabled) && disabled.includes(t));
+  const allowed = devTools.filter(toolAllowed);
   const pairedDev = args.includes('--paired-dev');
   const selected = index >= 0 && !!args[index + 1]?.split(',').includes(profile);
   const loaded = visible?.filter((t) => devTools.includes(t));
@@ -227,6 +267,12 @@ export function hostSummary(input: unknown, profile: string, visible?: string[])
     desktop: args.includes('--desktop'),
     selected,
     allowed,
+    resultsTool:
+      config.enabled === false || !selected
+        ? 'unavailable'
+        : toolAllowed('runporter_results')
+          ? 'allowed'
+          : 'filtered',
     visible: loaded,
     next:
       config.enabled === false
@@ -253,5 +299,91 @@ export function codexSummary(profile: string, visible?: string[]) {
     return hostSummary(JSON.parse(output), profile, visible);
   } catch {
     return { state: 'not-visible' };
+  }
+}
+
+// Host configuration is evidence of a configured entry only. No SSH login
+// or broker connection is made by paired diagnostics.
+export function hostSession(host: ReturnType<typeof codexSummary> | undefined, visible?: string[]) {
+  if (!host || !('pairedDev' in host)) return;
+  return {
+    pairedDev: !!host.pairedDev,
+    desktop: !!host.desktop,
+    visibleTools: visible,
+    refresh: host.session === 'refresh-session',
+    runAllowed:
+      host.state === 'configured' && !!host.selected && !!host.allowed?.includes('runporter_run'),
+  };
+}
+// Inspect only the configured local socket entry. A socket on disk is
+// insufficient evidence of a live broker, registration or owner session.
+export function sshEntry(input: unknown) {
+  const cfg = input as {
+    enabled?: boolean;
+    transport?: { args?: unknown };
+    enabled_tools?: unknown;
+    disabled_tools?: unknown;
+  };
+  const args = cfg?.transport?.args;
+  const base = { connection: 'not-checked', broker: 'unknown', registration: 'unknown' };
+  if (cfg?.enabled === false) return { ...base, entry: 'disabled' };
+  if (!Array.isArray(args) || !args.every((x) => typeof x === 'string'))
+    return { ...base, entry: 'unknown' };
+  const i = args.indexOf('--ssh-dev');
+  if (
+    i < 1 ||
+    args[i - 1] !== 'mcp' ||
+    i + 3 !== args.length ||
+    !validUid(Number(args[i + 1])) ||
+    !isAbsolute(args[i + 2])
+  )
+    return { ...base, entry: 'invalid', next: '请核对独立开发 MCP 的代理账号和套接字配置。' };
+  const names = ['runporter_dev_projects', 'runporter_dev_inspect'];
+  const filtered = names.filter(
+    (n) =>
+      (Array.isArray(cfg.enabled_tools) && !cfg.enabled_tools.includes(n)) ||
+      (Array.isArray(cfg.disabled_tools) && cfg.disabled_tools.includes(n)),
+  );
+  const uid = Number(args[i + 1]);
+  let broker = 'unknown';
+  if (uid === process.getuid?.()) broker = 'separate-uid-required';
+  else
+    try {
+      const st = lstatSync(args[i + 2], { throwIfNoEntry: false });
+      broker = !st
+        ? 'socket-missing'
+        : !st.isSocket() || st.uid !== uid
+          ? 'socket-mismatch'
+          : 'socket-present';
+    } catch {
+      /* Current caller lacks visibility. */
+    }
+  return {
+    ...base,
+    entry: 'configured',
+    broker,
+    filtered,
+    next: filtered.length
+      ? '独立开发入口缺少排障工具，请核对工具白名单并刷新会话。'
+      : broker === 'socket-missing'
+        ? '未发现代理套接字，请核对代理是否启动及入口配置。'
+        : broker === 'socket-present'
+          ? '用独立开发会话列出 SSH 登记，或在代理空闲时运行 dev check。'
+          : '请在本机核对独立代理身份和套接字权限。',
+  };
+}
+export function sshSummary() {
+  try {
+    return sshEntry(
+      JSON.parse(
+        execFileSync('codex', ['mcp', 'get', 'runporter_dev', '--json'], {
+          encoding: 'utf8',
+          stdio: 'pipe',
+          timeout: 6000,
+        }),
+      ),
+    );
+  } catch {
+    return sshEntry(undefined);
   }
 }

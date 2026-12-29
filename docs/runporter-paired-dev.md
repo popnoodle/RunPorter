@@ -12,6 +12,10 @@ runporter --profile win doctor --codex --project 全部
 
 `doctor` 可检查全部本机 profile。`--codex` 另读 `codex mcp get runporter --json` 的启动参数和工具过滤项，仅输出相关开关、是否选中该 profile 和可见工具。宿主不会自动告诉子进程哪些工具对当前会话可见。可加 `--visible-tools runporter_run,runporter_task_log` 提供实际清单，旧会话完全没有开发工具时填 `--visible-tools ''`。若返回 `refresh-session`，重新打开会话。未提供清单时保留未核对状态。在会话里用 `runporter_devices` 选择项目，再用只读 `runporter_doctor` 看当前进程加载的开关和授权。
 
+看已有实验请直接使用 [results 查询](runporter-diagnostics.md)，设备只读或没有固定任务也可以查询已发布的摘要。`--codex` 同时查看独立的 `runporter_dev` 启动配置。SSH 显示 `not-checked` 表示没有发起登录。需要跨目录排障时由所有者单独开限时会话。
+
+`ready` 只表示当前会话至少可以申请一个业务任务。逐项核对 `businessTasks` 中的 `canRequest` 和审批方式。`automatic` 沿用已有授权，`prompt` 仍会要求审批。`probe-only` 仅有合成自检，`session-unverified` 表示没有收到会话实际工具清单。缺少运行工具、配置过期或审批未知的任务不能判为就绪。业务执行结果以实际任务回执为准，诊断本身保留 `businessTask=not-checked`。
+
 Windows 在可信的独立包目录运行 `node bin/runporter doctor`。核对运行中的 online、windows-worker、windows-builder、计划任务和程序来源。`--local` 才展示本机路径、PID 和账号详情，不要转发。普通账号可能看不到其他账号的进程。旧进程没有版本标记时只能报未知。未发现活动进程或已登记任务也不能证明磁盘上没有另一份安装。先核查原启动入口，避免重复安装。
 
 Windows PowerShell 5.1 和 PowerShell 7 可直接使用 `node bin/runporter doctor | ConvertFrom-Json`。Windows 的管道 JSON 会转义非 ASCII 字符，终端仍显示中文。不要把标准错误合入正常输出。先检查退出码，`windows-…-invalid-json` 表示对应本机步骤返回了无法解析的结果，进程启动失败和重连未就绪有各自的错误码。
@@ -48,7 +52,11 @@ node bin/runporter upgrade-paired --plan --preflight $preflight
 node bin/runporter upgrade-paired --apply --preflight $preflight --launcher-sha256 $onlineHash --launcher-sha256 $fileHash
 ```
 
+本机维护管道可用时，向导在预览和停服前核对活动只读基线。应用时必须与 Mac 的短时预检值一致。若出现 `binding-changed`，请核对设备、工作区和授权修订，再生成预检值。旧版缺少维护管道时，`check-after-reconnect` 提示只能在回连后核验，选错设备可能导致临时中断和回退。
+
 以本次确认前显示的备份位置为准。向导暂存并核对程序组件，然后停用运行中的进程，保留任务注册、启动身份、设备登记和工作区。先启动原文件任务，再启动原设备任务。回连时核对服务、设备、文件进程的版本、原只读授权摘要及文件通道读取。成功后回到**原安装目录**核对 `doctor`，在 Mac 重跑只读预检。此时仍需另行授权构建。
+
+每次候选暂存单独记录。`upgrade.staged` 表示尚未切换的候选。再次暂存失败、预检失效或磁盘写入失败会保留此前成功的回退入口。恢复后 `tasks=verified` 表示已核对原任务，`readOnly=mac-verification-required` 表示仍需在 Mac 核对只读访问。
 
 切换失败会尝试从原目录下的 `.runporter-upgrade-<id>/previous` 恢复程序并验证两个原任务。中断或出现 `recovery-required` 时保留候选包和备份，在候选包目录查看 `doctor` 的 `upgrade` 阶段。若程序或任务已被其他操作修改，先核对差异。可用 `node bin/runporter upgrade-paired --rollback` 恢复最近一次切换。旧版可能没有本机维护管道，恢复后务必回到 Mac 再跑 `upgrade-paired --plan` 核对只读访问。程序回退和下文的授权撤销相互独立，仍有开发授权时先撤销授权。
 

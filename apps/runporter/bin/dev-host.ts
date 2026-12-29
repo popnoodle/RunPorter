@@ -1,11 +1,14 @@
 import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+import { confirm } from './windows-maintenance.ts';
+import { diagnosticLease } from './dev-diagnostics.ts';
 import { dirname, isAbsolute, join } from 'node:path';
 import { existsSync, realpathSync, lstatSync, writeFileSync } from 'node:fs';
 import ssh2 from 'ssh2';
 import { z } from 'zod';
 import { ephemeralKey, keyServer } from '../src/ssh.ts';
 import { privateBytes, runtimeLock, withStateDirectory } from '../src/profile.ts';
-import { FileFault, requireFile } from '../src/file-policy.ts';
+import { FileFault, requireFile, sha256 } from '../src/file-policy.ts';
 import { native, windowsPrivate } from '../src/windows.ts';
 import { checkDirectory } from '../src/peer.ts';
 import { readInput, display } from './request.ts';
@@ -26,6 +29,7 @@ export function endpoint(
   cfg: z.infer<typeof hostPolicy>,
   secret: Buffer,
   signal: AbortSignal,
+  diagnostics?: ReturnType<typeof diagnosticLease>,
 ) {
   const account = process.platform === 'win32' ? windowsPrivate(home).sid : process.getuid?.();
   requireFile(cfg.account === account, 'dev-account-mismatch');
@@ -90,25 +94,55 @@ export function endpoint(
               const message = packet.parse(
                 JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(Buffer.concat(pieces))),
               );
-              const { op, nonce } = message;
+              const { op, nonce, diagnostic } = message;
+              requireFile(!(op && diagnostic), 'invalid-dev-arguments');
               requireFile(
                 message.policy === policy &&
-                  (!op || message.roots === roots) &&
+                  (!(op || diagnostic) || message.roots === roots) &&
                   rootsId(cfg, home) === roots,
                 'dev-binding',
               );
               journal.check();
               let result: Result = { exitCode: 0, stdout: '', stderr: '', truncated: false };
-              if (op) {
-                journal.start(nonce, op);
+              if (diagnostic) {
                 try {
-                  result = await dispatch(cfg, op);
-                } catch (err) {
-                  const error = err instanceof FileFault ? err.code : 'dev-exec-unknown';
-                  result = { exitCode: 1, stdout: '', stderr: '', truncated: false, error };
+                  requireFile(diagnostics, 'diagnostic-not-active');
+                  result.stdout = JSON.stringify(await diagnostics.query(diagnostic));
+                  requireFile(Buffer.byteLength(JSON.stringify(result)) <= 60000, 'limit');
+                  requireFile(rootsId(cfg, home) === roots, 'dev-binding');
+                  diagnostics.check();
+                } catch (e) {
+                  result = {
+                    exitCode: 1,
+                    stdout: '',
+                    stderr: '',
+                    truncated: false,
+                    error: e instanceof FileFault ? e.code : 'diagnostic-unavailable',
+                  };
                 }
-                requireFile(rootsId(cfg, home) === roots, 'dev-binding');
-                if (result.error !== 'dev-exec-unknown') journal.clear();
+              } else if (op) {
+                let finish;
+                try {
+                  finish = diagnostics?.task(op);
+                } catch (e) {
+                  result = {
+                    ...result,
+                    exitCode: 1,
+                    error: e instanceof FileFault ? e.code : 'diagnostic-unavailable',
+                  };
+                }
+                if (!result.error) {
+                  journal.start(nonce, op);
+                  try {
+                    result = await dispatch(cfg, op);
+                  } catch (err) {
+                    const error = err instanceof FileFault ? err.code : 'dev-exec-unknown';
+                    result = { exitCode: 1, stdout: '', stderr: '', truncated: false, error };
+                  }
+                  requireFile(rootsId(cfg, home) === roots, 'dev-binding');
+                  finish?.(result.exitCode === 0);
+                  if (result.error !== 'dev-exec-unknown') journal.clear();
+                }
               }
               const answer = Buffer.from(
                 JSON.stringify(reply.parse({ nonce, policy, roots, ...result })),
@@ -137,13 +171,22 @@ export function endpoint(
   return server;
 }
 export async function devHost(args: string[]) {
-  requireFile(args.length === 1 && !!process.env.RUNPORTER_HOME, 'invalid-dev-arguments');
+  const temporary = args[1] === '--diagnose';
+  requireFile(args[0] !== '--resolve' || args.length === 1, 'invalid-dev-arguments');
+  requireFile(
+    (args.length === 1 ||
+      (args.length === 2 && args[1] === '--plan') ||
+      (temporary && args.length === 3 && /^[1-9]\d{0,2}$/.test(args[2]))) &&
+      !!process.env.RUNPORTER_HOME,
+    'invalid-dev-arguments',
+  );
   await withStateDirectory(async (home) => {
-    const lock = runtimeLock(home);
+    const lock = args[1] === '--plan' ? undefined : runtimeLock(home);
     const controller = new AbortController();
     const win = process.platform === 'win32';
     const file = join(home, 'dev-host.key');
     let secret: Buffer | undefined;
+    let terminal: ReturnType<typeof createInterface> | undefined;
     try {
       if (args[0] === '--resolve') {
         pending(home).clear();
@@ -163,7 +206,48 @@ export async function devHost(args: string[]) {
       const cfg = hostPolicy.parse(
         JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(config)),
       );
-      checkRoots([...cfg.projects.map((p) => p.root), path], win);
+      checkRoots(
+        [
+          ...cfg.projects.map((p) => p.root),
+          ...(cfg.diagnostics?.roots ?? []).map((r) => r.path),
+          path,
+        ],
+        win,
+      );
+      const account = win ? windowsPrivate(home).sid : process.getuid?.();
+      requireFile(account === cfg.account, 'dev-account-mismatch');
+      const roots = rootsId(cfg, home);
+      if (temporary || args[1] === '--plan') {
+        const minutes = Number(args[2]);
+        if (temporary)
+          requireFile(
+            cfg.diagnostics && minutes <= cfg.diagnostics.maxMinutes,
+            'invalid-diagnostic-duration',
+          );
+        display({
+          account,
+          identity: 'standard',
+          listen: cfg.listen,
+          port: cfg.port,
+          loginKeyHash: sha256(cfg.loginKey),
+          diagnostics: cfg.diagnostics,
+          minutes: temporary ? minutes : undefined,
+          projectEdits: cfg.projects
+            .filter((p) => cfg.diagnostics?.editProjects.includes(p.name))
+            .map((p) => ({
+              name: p.name,
+              root: p.root,
+              tasks: p.tasks.filter((t) => t.action !== 'run'),
+            })),
+          policy: policyId(cfg),
+          roots,
+        });
+        if (!temporary) return;
+        await confirm(
+          '本次限时排障允许读取上述目录和进程摘要，仅允许列出的 Git 补丁。输入 revoke 或关闭终端立即撤销。',
+        );
+        requireFile(rootsId(cfg, home) === roots, 'dev-binding');
+      }
       if (!existsSync(file)) {
         const pair = ephemeralKey(controller.signal);
         writeFileSync(file, win ? native('protect', [], pair.private) : pair.private, {
@@ -179,10 +263,25 @@ export async function devHost(args: string[]) {
         !(key instanceof Error) && key.type === 'ssh-ed25519' && key.isPrivateKey(),
         'dev-key',
       );
-      const server = endpoint(home, cfg, secret, controller.signal);
+      const lease = temporary ? diagnosticLease(home, cfg, Number(args[2]), controller) : undefined;
+      const server = endpoint(home, cfg, secret, controller.signal, lease);
       server.listen(cfg.port, cfg.listen);
       await once(server, 'listening');
+      if (lease) {
+        terminal = createInterface({
+          input: process.stdin,
+          output: process.stderr,
+          terminal: true,
+        });
+        const revoke = () => controller.abort();
+        terminal.once('close', revoke);
+        terminal.once('SIGINT', revoke);
+        terminal.on('line', (line) => {
+          if (line.trim() === 'revoke') revoke();
+        });
+      }
       display({
+        diagnostics: lease?.status,
         hostKey: 'ssh-ed25519 ' + key.getPublicSSH().toString('base64'),
         account: cfg.account,
         port: cfg.port,
@@ -190,8 +289,9 @@ export async function devHost(args: string[]) {
       await once(server, 'close');
     } finally {
       controller.abort();
+      terminal?.close();
       secret?.fill(0);
-      lock.close();
+      lock?.close();
     }
   });
 }

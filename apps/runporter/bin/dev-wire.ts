@@ -6,7 +6,15 @@ import ssh2 from 'ssh2';
 import { z } from 'zod';
 import { pinnedLogin } from '../src/ssh.ts';
 import { FileFault, requireFile } from '../src/file-policy.ts';
-import { entry, policyId, reply, packet, type DevProfile, type Operation } from './dev-policy.ts';
+import {
+  entry,
+  policyId,
+  reply,
+  packet,
+  type DevProfile,
+  type Operation,
+  type DiagnosticQuery,
+} from './dev-policy.ts';
 
 export const user = 'runporter-dev';
 export function pending(home: string) {
@@ -76,8 +84,15 @@ export function exchange(
   op?: Operation,
   journal?: ReturnType<typeof pending>,
   check?: () => void,
+  diagnostic?: DiagnosticQuery,
 ) {
-  const request = packet.parse({ nonce: randomUUID(), policy: policyId(config), roots, op });
+  const request = packet.parse({
+    nonce: randomUUID(),
+    policy: policyId(config),
+    roots,
+    op,
+    diagnostic,
+  });
   const data = Buffer.from(JSON.stringify(request));
   requireFile(data.length <= 65536, 'limit');
   return new Promise<z.infer<typeof reply>>((done, reject) => {

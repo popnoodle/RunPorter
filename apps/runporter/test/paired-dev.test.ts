@@ -35,7 +35,7 @@ import {
   effectiveTasks,
 } from '../src/paired-plan.ts';
 import { pairedCoordinator, syncOnce } from '../src/paired-sync.ts';
-import { diagnose, hostSummary } from '../bin/doctor.ts';
+import { diagnose, hostSummary, hostSession } from '../bin/doctor.ts';
 import { summarizeInventory } from '../bin/paired.ts';
 import { preflightReceipt, checkReceipt } from '../bin/program-upgrade.ts';
 
@@ -678,7 +678,51 @@ test('successful probe distinguishes a usable compiler from business task author
     runtime,
   };
   const ok = diagnose(bound, '.', []);
-  assert(ok.ready);
+  assert(!ok.ready && ok.issues.some((i) => i.code === 'probe-only'));
+  const cfg = {
+    transport: { args: ['mcp', '--skill', 'win', '--paired-dev'] },
+    enabled_tools: ['runporter_run'],
+  };
+  const tasks = {
+    ...bound,
+    runtime: {
+      ...runtime,
+      tasks: [probeTask, 'build'],
+      taskApprovals: [{ task: 'build', approval: 'prompt' }],
+    },
+  };
+  for (const visible of [undefined, [], ['runporter_run']]) {
+    const session = hostSession(hostSummary(cfg, 'win', visible), visible);
+    const details = diagnose(tasks, '.', [], session);
+    assert.equal(details.ready, !!visible?.length);
+    assert(!diagnose(bound, '.', [], session).ready);
+    if (!visible) assert.equal(details.sessionRun, 'unknown');
+    if (visible?.length === 0) assert(details.issues.some((i) => i.code === 'refresh-session'));
+  }
+  assert(
+    !diagnose(
+      tasks,
+      '.',
+      [],
+      hostSession(hostSummary({ ...cfg, enabled: false }, 'win', ['runporter_run']), [
+        'runporter_run',
+      ]),
+    ).ready,
+  );
+  const current = { pairedDev: true, desktop: false, visibleTools: ['runporter_run'] };
+  const changed = hostSummary({ transport: cfg.transport }, 'win', current.visibleTools);
+  assert(!diagnose(tasks, '.', [], hostSession(changed, current.visibleTools)).ready);
+  for (const approval of ['automatic', 'prompt', 'blocked', 'unknown']) {
+    const detail = diagnose(
+      { ...tasks, runtime: { ...tasks.runtime, taskApprovals: [{ task: 'build', approval }] } },
+      '.',
+      [],
+      current,
+    );
+    assert.equal(detail.ready, ['automatic', 'prompt'].includes(approval));
+    assert.equal(detail.businessTasks[0].approval, approval);
+    assert.equal(detail.businessTask, 'not-checked');
+  }
   assert.equal(ok.authorization, 'probe-only');
   assert.equal(ok.businessTask, 'not-checked');
   const stale = diagnose(

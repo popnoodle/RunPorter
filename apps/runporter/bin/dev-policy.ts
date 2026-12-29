@@ -52,9 +52,81 @@ const project = z.strictObject({
   instructions: z.string().max(1600).optional(),
   tasks: z.array(task).min(1).max(32),
 });
+const diagRoot = z.strictObject({
+  name: label,
+  path: absolute,
+  extensions: z
+    .array(
+      z.enum([
+        'log',
+        'txt',
+        'cs',
+        'cpp',
+        'h',
+        'hpp',
+        'c',
+        'ts',
+        'js',
+        'py',
+        'md',
+        'shader',
+        'csv',
+        'jsonl',
+      ]),
+    )
+    .min(1)
+    .max(16),
+});
+const diagnostics = z.strictObject({
+  roots: z.array(diagRoot).min(1).max(12),
+  processes: z
+    .array(z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,47}$/))
+    .max(12)
+    .default([]),
+  editProjects: z.array(label).max(16).default([]),
+  maxMinutes: z.int().min(1).max(120).default(30),
+});
+const localPath = z.string().min(1).max(512);
+const session = z.uuid();
+export const diagnosticQuery = z.discriminatedUnion('action', [
+  z.strictObject({ action: z.literal('status') }),
+  z.strictObject({
+    session,
+    action: z.literal('list'),
+    root: label,
+    path: localPath.optional(),
+    offset: z.int().min(0).max(12000).optional(),
+  }),
+  z.strictObject({
+    session,
+    action: z.literal('read'),
+    root: label,
+    path: localPath,
+    offset: z
+      .int()
+      .min(0)
+      .max(2 ** 40)
+      .optional(),
+  }),
+  z.strictObject({ session, action: z.literal('tail'), root: label, path: localPath }),
+  z.strictObject({
+    session,
+    action: z.literal('search'),
+    root: label.optional(),
+    path: localPath.optional(),
+    query: z
+      .string()
+      .min(1)
+      .max(200)
+      .regex(/^[^\p{C}]+$/u),
+  }),
+  z.strictObject({ session, action: z.literal('processes') }),
+]);
+export type DiagnosticQuery = z.infer<typeof diagnosticQuery>;
 export const grant = z.strictObject({
   account: z.union([z.int().refine(validUid), z.string().regex(/^S-1-5-21-(?:\d+-){3}[1-9]\d*$/)]),
-  projects: z.array(project).min(1).max(16),
+  projects: z.array(project).max(16),
+  diagnostics: diagnostics.optional(),
 });
 export const profile = grant.extend({
   host: z.union([z.ipv6(), z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$/)]),
@@ -80,7 +152,11 @@ export type DevProfile = z.infer<typeof profile>;
 export type Task = z.infer<typeof task>;
 export const digest = z.string().regex(/^[0-9a-f]{64}$/);
 export const policyId = (g: Grant) =>
-  sha256(JSON.stringify(grant.parse({ account: g.account, projects: g.projects })));
+  sha256(
+    JSON.stringify(
+      grant.parse({ account: g.account, projects: g.projects, diagnostics: g.diagnostics }),
+    ),
+  );
 export function distinct(values: string[]) {
   requireFile(new Set(values.map(key)).size === values.length, 'ambiguous-dev-name');
 }
@@ -95,12 +171,17 @@ export function checkRoots(roots: string[], windows: boolean) {
     );
 }
 export function validate(g: Grant) {
+  requireFile(g.projects.length || g.diagnostics, 'empty-dev-grant');
   distinct(g.projects.map((p) => p.name));
+  const extra = g.diagnostics?.roots ?? [];
+  distinct(extra.map((e) => e.name));
+  for (const name of g.diagnostics?.editProjects ?? [])
+    requireFile(
+      g.projects.some((p) => p.name === name),
+      'unknown-dev-project',
+    );
   const windows = typeof g.account === 'string';
-  checkRoots(
-    g.projects.map((p) => p.root),
-    windows,
-  );
+  checkRoots([...g.projects.map((p) => p.root), ...extra.map((e) => e.path)], windows);
   const absolutePath = (s: string) => {
     requireFile(
       windows ? /^[a-z]:\\[^\\]/i.test(s) && !/[/:*?"<>|]/.test(s.slice(2)) : /^\/[^/]/.test(s),
@@ -114,6 +195,7 @@ export function validate(g: Grant) {
       'invalid-dev-path',
     );
   };
+  for (const { path } of extra) absolutePath(path);
   for (const p of g.projects) {
     distinct(p.tasks.map((t) => t.name));
     absolutePath(p.root);
@@ -171,6 +253,7 @@ export const packet = z.strictObject({
   policy: digest,
   roots: digest.optional(),
   op: operation.optional(),
+  diagnostic: diagnosticQuery.optional(),
 });
 export const reply = z.strictObject({
   nonce: z.uuid(),

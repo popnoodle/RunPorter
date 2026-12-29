@@ -486,3 +486,87 @@ test(
     assert.equal(sent.length, 0);
   },
 );
+
+test(
+  'three existing rounds are available through a pinned read-only selection, with no launch or retry',
+  posix,
+  async (t) => {
+    const { bound } = await setup(t);
+    skillCli(['bind', 'app', '--alias', '工作机', '--root', '.', '--project', '日志=logs']);
+    const { skillTools } = await import('../bin/skill-mcp.ts');
+    const { sha256 } = await import('../src/file-policy.ts');
+    const live = {
+      ...bound,
+      revision: 7,
+      generation: 1,
+      policyDigest: 'b'.repeat(64),
+      runtime: { sandbox: 'read-only', tasks: [] },
+    };
+    const published = {
+      id: 'run-42',
+      sequence: 3,
+      updatedAt: Date.now(),
+      stage: 'import',
+      validRounds: 3,
+      state: 'completed',
+      validation: 'passed',
+      metrics: [{ name: 'duration', value: 26, unit: 's' }],
+    };
+    let calls = 0;
+    const server = skillTools(['app'], false, false, async () => ({
+      bound: structuredClone(live),
+      close() {},
+      async call(message) {
+        if ('type' in message && message.type === 'binding') {
+          if (calls === 3) live.generation++;
+          return { result: structuredClone(live) };
+        }
+        calls++;
+        assert.deepEqual(message, {
+          type: 'file',
+          ifBound: {
+            deviceId: live.deviceId,
+            workspace: 'demo',
+            revision: 7,
+            generation: live.generation,
+            policyDigest: live.policyDigest,
+          },
+          operation: { action: 'read', path: 'logs/RunPorterResults/index.json' },
+          data: undefined,
+        });
+        const bytes = Buffer.from(
+          JSON.stringify({
+            format: 1,
+            producer: 'import-lab',
+            expiresAfterSeconds: 3600,
+            results: [published],
+          }),
+        );
+        return {
+          result: {
+            info: { kind: 'content', length: bytes.length, sha256: sha256(bytes) },
+            data: bytes.toString('base64'),
+          },
+        };
+      },
+    }));
+    const call = (name: string, args: object) =>
+      server.call({ name: 'runporter_' + name, arguments: args }, new AbortController().signal);
+    const choice = await call('devices', { target: 'app', project: '日志' });
+    assert(choice && 'selection' in choice);
+    const selection = choice.selection;
+    assert.equal(await call('results', { selection, path: '../outside' }), undefined);
+    const list = await call('results', { selection });
+    assert(list && 'results' in list && list.results?.[0].validRounds === 3);
+    const row = await call('results', { selection, id: 'run-42' });
+    assert(
+      row &&
+        'result' in row &&
+        row.result &&
+        'metrics' in row.result &&
+        row.result.metrics[0].value === 26,
+    );
+    await assert.rejects(call('results', { selection }), /stale-selection/);
+    assert.equal(calls, 3);
+  },
+);
