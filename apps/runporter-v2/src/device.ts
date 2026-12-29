@@ -32,6 +32,7 @@ import {
   type WireFrame,
 } from './protocol.ts';
 import { dialWss } from './tls.ts';
+import { applyBundleUpdate, getLocalBuildInfo } from './updater.ts';
 
 export const DeviceConfigSchema = z.object({
   serverUrl: z.string().url(),
@@ -42,6 +43,7 @@ export const DeviceConfigSchema = z.object({
   token: z.string().min(1),
   deviceName: z.string().min(1).default(hostname()),
   proxyUrl: z.string().url().optional(),
+  autoUpdate: z.boolean().default(true),
   policy: DevicePolicySchema.default({
     sandbox: 'off',
     approvalMode: 'bypass',
@@ -89,6 +91,10 @@ export class RunPorterDevice {
   private ws?: WebSocket;
   private stopping = false;
   private reconnectTimer?: NodeJS.Timeout;
+  private reconnectWake?: () => void;
+  private heartbeatTimer?: NodeJS.Timeout;
+  private attemptedUpdateBuild?: string;
+  private restartRequested = false;
   private log: (msg: string) => void;
 
   constructor(home = defaultHomeDir(), config?: DeviceConfig, log: (msg: string) => void = (m) => console.error(m)) {
@@ -101,6 +107,7 @@ export class RunPorterDevice {
   }
 
   private buildHello(): DeviceHello {
+    const local = getLocalBuildInfo();
     return {
       name: this.config.deviceName,
       hostname: hostname(),
@@ -110,6 +117,9 @@ export class RunPorterDevice {
       shells: this.shells,
       workspaces: this.config.policy.workspaces,
       policy: this.config.policy,
+      buildId: local.buildId,
+      depsHash: local.depsHash,
+      autoUpdate: this.config.autoUpdate,
     };
   }
 
@@ -130,12 +140,26 @@ export class RunPorterDevice {
 
     return new Promise<{ deviceId: string; deviceName: string }>((resolve, reject) => {
       let authed = false;
+      let lastSeen = Date.now();
+      const touch = () => {
+        lastSeen = Date.now();
+      };
+      const clearHeartbeat = () => {
+        if (this.heartbeatTimer) {
+          clearInterval(this.heartbeatTimer);
+          this.heartbeatTimer = undefined;
+        }
+      };
       const cleanupEarly = () => {
         if (!authed) ws.close();
       };
       signal?.addEventListener('abort', cleanupEarly, { once: true });
 
+      ws.on('ping', touch);
+      ws.on('pong', touch);
+
       ws.on('message', (data) => {
+        touch();
         let frame: WireFrame;
         try {
           frame = WireFrameSchema.parse(JSON.parse(data.toString('utf8')));
@@ -153,6 +177,38 @@ export class RunPorterDevice {
             authed = true;
             signal?.removeEventListener('abort', cleanupEarly);
             this.effectivePolicy = mergePolicyLimits(this.config.policy, frame.serverPolicy);
+            clearHeartbeat();
+            this.heartbeatTimer = setInterval(() => {
+              if (ws.readyState !== WebSocket.OPEN) return;
+              if (Date.now() - lastSeen > 35_000) {
+                this.log('[runporter] Heartbeat timed out; reconnecting...');
+                ws.terminate();
+                return;
+              }
+              try {
+                ws.ping();
+              } catch {
+                ws.terminate();
+              }
+            }, 15_000);
+            this.heartbeatTimer.unref();
+
+            const local = getLocalBuildInfo();
+            if (
+              this.config.autoUpdate &&
+              local.isPackaged &&
+              frame.serverBuildId &&
+              frame.serverBuildId !== local.buildId &&
+              frame.serverDepsHash === local.depsHash &&
+              this.attemptedUpdateBuild !== frame.serverBuildId
+            ) {
+              this.attemptedUpdateBuild = frame.serverBuildId;
+              this.log(
+                `[runporter] New build ${frame.serverBuildId} available (current ${local.buildId}); pulling update...`,
+              );
+              this.sendFrame({ type: 'update_pull' });
+            }
+
             resolve({ deviceId: frame.deviceId, deviceName: frame.deviceName });
             return;
           }
@@ -161,6 +217,31 @@ export class RunPorterDevice {
             ws.close();
             reject(new RunPorterError('UNAUTHORIZED', frame.reason));
             return;
+          }
+          return;
+        }
+
+        if (frame.type === 'update_bundle') {
+          try {
+            const res = applyBundleUpdate(frame);
+            this.sendFrame({
+              type: 'update_ack',
+              ok: true,
+              applied: res.applied,
+              previousBuildId: res.previousBuildId,
+              newBuildId: res.newBuildId,
+            });
+            this.log(
+              `[runporter] Applied update ${res.previousBuildId} -> ${res.newBuildId}; restarting...`,
+            );
+            this.restartRequested = true;
+            setTimeout(() => {
+              void this.stop();
+            }, 150);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.log(`[runporter] Update failed: ${msg}`);
+            this.sendFrame({ type: 'update_ack', ok: false, error: msg });
           }
           return;
         }
@@ -177,12 +258,14 @@ export class RunPorterDevice {
 
       ws.once('error', (err) => {
         if (!authed) {
+          clearHeartbeat();
           signal?.removeEventListener('abort', cleanupEarly);
           reject(err);
         }
       });
 
       ws.once('close', () => {
+        clearHeartbeat();
         signal?.removeEventListener('abort', cleanupEarly);
         if (!authed) {
           reject(new Error('Connection closed before authentication completed.'));
@@ -198,7 +281,7 @@ export class RunPorterDevice {
     });
   }
 
-  async runForever(signal?: AbortSignal): Promise<void> {
+  async runForever(signal?: AbortSignal): Promise<'stopped' | 'restart'> {
     let backoffMs = 1000;
     const onStop = () => {
       void this.stop();
@@ -232,11 +315,16 @@ export class RunPorterDevice {
 
         if (this.stopping || signal?.aborted) break;
         await new Promise<void>((resolve) => {
-          this.reconnectTimer = setTimeout(resolve, backoffMs);
-          this.reconnectTimer.unref();
+          this.reconnectWake = resolve;
+          this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = undefined;
+            this.reconnectWake = undefined;
+            resolve();
+          }, backoffMs);
         });
         backoffMs = Math.min(backoffMs * 2, 30_000);
       }
+      return this.restartRequested ? 'restart' : 'stopped';
     } finally {
       signal?.removeEventListener('abort', onStop);
       await this.stop();
@@ -245,9 +333,18 @@ export class RunPorterDevice {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
+    }
+    if (this.reconnectWake) {
+      const wake = this.reconnectWake;
+      this.reconnectWake = undefined;
+      wake();
     }
     for (const ac of this.inFlight.values()) ac.abort();
     this.inFlight.clear();

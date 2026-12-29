@@ -94,3 +94,19 @@ args = ["/path/to/runporter-v2/bin/runporter.js", "mcp"]
 | 项目内开发 | `workspace` | `auto` | 读写与命令限制在工作区内，任意 `exec` 需审批，固定 `tasks` 自动放行 |
 | 严格审阅 | `workspace` | `manual` | 所有写/删/命令均需在服务端运行 `runporter approvals` 逐次确认 |
 | 纯只读 | `read-only` | 任意 | 仅允许工作区与 `readRoots` 内读取，禁止写删与执行 |
+
+---
+
+## 6. 远程自动更新（无需手工再拷 zip）
+
+只要两端运行的是打包产物 `dist/runporter-v2/`，且运行时依赖（`ws`/`zod`/`diff`）未变化：
+
+- **连接时自动更新**（默认开启，可用 `--no-auto-update` 关闭）：服务端更新并重启后，设备重连时会自动比对 `runporterBuild`、经现有 TLS 指纹固定隧道拉取新包、做 SHA-256 校验与 `--help` 冒烟测试，备份旧版到 `.update-prev` 后自动重启加载新版。新版若在 5 秒内启动崩溃，监督进程会自动回滚到上一版本。
+- **从 Mac 主动推送更新**：
+
+```sh
+npm run package:runporter-v2
+node dist/runporter-v2/bin/runporter.js update win
+```
+
+> 仅当新增或升级 `dependencies` 时，才需要重新拷贝一次 `runporter-v2.zip`。

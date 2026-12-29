@@ -16,6 +16,7 @@ import {
   loadServerConfig,
   revokeDeviceInConfig,
 } from './server.ts';
+import { EXIT_RESTART_FOR_UPDATE, runSupervisedOnline } from './updater.ts';
 
 function usage(): string {
   return [
@@ -29,11 +30,12 @@ function usage(): string {
     '  runporter device revoke <name-or-id>',
     '',
     'Device (Windows / macOS / Linux):',
-    '  runporter device join --url <wss://...> --fingerprint <sha256> --token <tok> [--name <name>] [--workspace alias=path]... [--sandbox off|workspace|read-only] [--approval bypass|auto|manual] [--proxy http://host:port]',
+    '  runporter device join --url <wss://...> --fingerprint <sha256> --token <tok> [--name <name>] [--workspace alias=path]... [--sandbox off|workspace|read-only] [--approval bypass|auto|manual] [--no-auto-update] [--proxy http://host:port]',
     '  runporter online',
     '',
     'Caller (CLI / Agents):',
     '  runporter devices [--json]',
+    '  runporter update <device>',
     '  runporter exec|ssh <device> [--workspace ws] [--cwd dir] [--shell sh] [--timeout sec] [--json] -- <command...>',
     '  runporter list <device> [path] [--workspace ws] [--recursive] [--json]',
     '  runporter stat <device> <path> [--workspace ws] [--json]',
@@ -205,6 +207,7 @@ export async function runCli(rawArgs: string[]): Promise<number> {
       const token = takeFlag(args, '--token');
       const deviceName = takeFlag(args, '--name');
       const proxyUrl = takeFlag(args, '--proxy');
+      const noAutoUpdate = takeBool(args, '--no-auto-update');
       const sandbox: SandboxMode = SandboxModeSchema.parse(takeFlag(args, '--sandbox') ?? 'off');
       const approvalMode: ApprovalMode = ApprovalModeSchema.parse(
         takeFlag(args, '--approval') ?? 'bypass',
@@ -226,6 +229,7 @@ export async function runCli(rawArgs: string[]): Promise<number> {
           token,
           deviceName: deviceName ?? 'device',
           proxyUrl,
+          autoUpdate: !noAutoUpdate,
           policy: {
             sandbox,
             approvalMode,
@@ -246,6 +250,9 @@ export async function runCli(rawArgs: string[]): Promise<number> {
   }
 
   if (cmd === 'online') {
+    if (process.env.RUNPORTER_V2_SUPERVISED !== '1' && process.argv[1]) {
+      return runSupervisedOnline(process.argv[1], ['online', ...args]);
+    }
     const cfg = loadDeviceConfig(home);
     const device = new RunPorterDevice(home, cfg);
     const ac = new AbortController();
@@ -255,11 +262,24 @@ export async function runCli(rawArgs: string[]): Promise<number> {
     };
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);
-    await device.runForever(ac.signal);
-    return 0;
+    const outcome = await device.runForever(ac.signal);
+    return outcome === 'restart' ? EXIT_RESTART_FOR_UPDATE : 0;
   }
 
   const client = new RunPorterClient();
+
+  if (cmd === 'update') {
+    const device = args.shift();
+    if (!device) throw new Error('Usage: runporter update <device>');
+    const res = await client.updateDevice(device);
+    if (!res.ok) {
+      throw new Error(res.error ?? 'Update failed');
+    }
+    console.log(
+      `Updated "${device}": ${res.previousBuildId ?? '?'} -> ${res.newBuildId ?? '?'} (device is restarting)`,
+    );
+    return 0;
+  }
 
   if (cmd === 'devices') {
     const asJson = takeBool(args, '--json');
@@ -276,9 +296,10 @@ export async function runCli(rawArgs: string[]): Promise<number> {
       const online = d.online ? 'ONLINE ' : 'offline';
       const plat = d.platform ? `${String(d.platform)}/${String(d.arch)}` : '-';
       const shells = Array.isArray(d.shells) ? d.shells.join(',') : '-';
+      const build = typeof d.buildId === 'string' ? `  build=${d.buildId}` : '';
       const pol = d.effectivePolicy as { sandbox?: string; approvalMode?: string } | undefined;
       console.log(
-        `${online}  ${String(d.name)}  (${plat})  shells=${shells}  policy=${pol ? `${pol.sandbox}+${pol.approvalMode}` : '-'}`,
+        `${online}  ${String(d.name)}  (${plat})  shells=${shells}  policy=${pol ? `${pol.sandbox}+${pol.approvalMode}` : '-'}${build}`,
       );
     }
     return 0;

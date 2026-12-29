@@ -208,6 +208,9 @@ export const DeviceHelloSchema = z.object({
   shells: z.array(z.string()),
   workspaces: z.record(z.string(), z.string()),
   policy: DevicePolicySchema,
+  buildId: z.string().optional(),
+  depsHash: z.string().optional(),
+  autoUpdate: z.boolean().optional(),
 });
 export type DeviceHello = z.infer<typeof DeviceHelloSchema>;
 
@@ -230,6 +233,8 @@ export const WireFrameSchema = z.discriminatedUnion('type', [
     deviceId: z.string().min(1),
     deviceName: z.string().min(1),
     serverPolicy: ServerPolicyLimitSchema,
+    serverBuildId: z.string().optional(),
+    serverDepsHash: z.string().optional(),
   }),
   z.object({
     type: z.literal('auth_err'),
@@ -254,6 +259,24 @@ export const WireFrameSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('rpc_cancel'),
     id: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal('update_pull'),
+  }),
+  z.object({
+    type: z.literal('update_bundle'),
+    buildId: z.string().min(1),
+    depsHash: z.string().min(1),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    files: z.record(z.string(), z.string()),
+  }),
+  z.object({
+    type: z.literal('update_ack'),
+    ok: z.boolean(),
+    applied: z.boolean().optional(),
+    previousBuildId: z.string().optional(),
+    newBuildId: z.string().optional(),
+    error: z.string().optional(),
   }),
 ]);
 export type WireFrame = z.infer<typeof WireFrameSchema>;

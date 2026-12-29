@@ -24,6 +24,7 @@ import {
   type WireFrame,
 } from './protocol.ts';
 import { generateSelfSignedCert, sha256Hex } from './tls.ts';
+import { getLocalBuildInfo, loadLocalBundle } from './updater.ts';
 
 export const ServerDeviceRecordSchema = z.object({
   id: z.string().min(1),
@@ -254,18 +255,35 @@ export class RunPorterServer {
   private readonly startedAt = Date.now();
   private readonly live = new Map<string, LiveDevice>();
   private readonly pending = new Map<string, PendingRpc>();
+  private readonly pendingUpdates = new Map<
+    string,
+    {
+      resolve: (ack: { ok: boolean; applied?: boolean; previousBuildId?: string; newBuildId?: string; error?: string }) => void;
+      timer: NodeJS.Timeout;
+    }
+  >();
   private readonly approvals = new Map<string, PendingApproval>();
   private httpsServer?: ReturnType<typeof createHttpsServer>;
   private apiServer?: ReturnType<typeof createHttpServer>;
   private wss?: WebSocketServer;
   private heartbeatTimer?: NodeJS.Timeout;
+  private readonly log: (msg: string) => void;
   wssPort = 0;
   apiPort = 0;
 
-  constructor(home = defaultHomeDir(), config?: ServerConfig) {
+  constructor(
+    home = defaultHomeDir(),
+    config?: ServerConfig,
+    log: (msg: string) => void = (m) => console.error(m),
+  ) {
     this.home = home;
     this.config = config ?? loadServerConfig(home);
     this.audit = new AuditLogger(join(home, 'server-audit.jsonl'));
+    this.log = log;
+  }
+
+  private emit(msg: string): void {
+    this.log(`[runporter ${new Date().toISOString()}] ${msg}`);
   }
 
   reloadConfig(): void {
@@ -329,6 +347,7 @@ export class RunPorterServer {
     this.heartbeatTimer = setInterval(() => {
       for (const [id, dev] of this.live) {
         if (dev.missedPongs >= 2) {
+          this.emit(`Device "${dev.record.name}" heartbeat timed out`);
           dev.ws.terminate();
           this.live.delete(id);
           this.failPendingForDevice(id, 'DEVICE_DISCONNECTED', 'Device heartbeat timed out.');
@@ -386,6 +405,12 @@ export class RunPorterServer {
       this.pending.delete(reqId);
       p.resolve({ ok: false, error: { code, message } });
     }
+    const upd = this.pendingUpdates.get(deviceId);
+    if (upd) {
+      clearTimeout(upd.timer);
+      this.pendingUpdates.delete(deviceId);
+      upd.resolve({ ok: false, error: message });
+    }
   }
 
   private handleDeviceSocket(ws: WebSocket): void {
@@ -437,6 +462,7 @@ export class RunPorterServer {
           (d) => !d.revoked && tokenEquals(d.tokenHash, parsed.token),
         );
         if (!record) {
+          this.emit('Rejected device connection: invalid or revoked device token');
           this.sendFrame(ws, { type: 'auth_err', reason: 'Invalid or revoked device token.' });
           ws.close(1008, 'unauthorized');
           return;
@@ -465,6 +491,10 @@ export class RunPorterServer {
           connectedAt: new Date().toISOString(),
           missedPongs: 0,
         });
+        const localBuild = getLocalBuildInfo();
+        this.emit(
+          `Device "${record.name}" connected (${parsed.info.platform}/${parsed.info.arch}, host=${parsed.info.hostname}, build=${parsed.info.buildId ?? 'unknown'})`,
+        );
         this.sendFrame(ws, {
           type: 'auth_ok',
           protocol: PROTOCOL_VERSION,
@@ -474,7 +504,50 @@ export class RunPorterServer {
             maxApprovalMode: record.maxApprovalMode,
             minSandbox: record.minSandbox,
           },
+          ...(localBuild.isPackaged
+            ? { serverBuildId: localBuild.buildId, serverDepsHash: localBuild.depsHash }
+            : {}),
         });
+        return;
+      }
+
+      if (parsed.type === 'update_pull') {
+        const bundle = loadLocalBundle();
+        const dev = this.live.get(authedDeviceId);
+        if (!bundle || !dev) return;
+        this.emit(`Sending update bundle ${bundle.buildId} to "${dev.record.name}" (pull)`);
+        this.sendFrame(ws, {
+          type: 'update_bundle',
+          buildId: bundle.buildId,
+          depsHash: bundle.depsHash,
+          sha256: bundle.sha256,
+          files: bundle.files,
+        });
+        return;
+      }
+
+      if (parsed.type === 'update_ack') {
+        const dev = this.live.get(authedDeviceId);
+        const name = dev?.record.name ?? authedDeviceId;
+        if (parsed.ok) {
+          this.emit(
+            `Device "${name}" updated ${parsed.previousBuildId ?? '?'} -> ${parsed.newBuildId ?? '?'}`,
+          );
+        } else {
+          this.emit(`Device "${name}" update failed: ${parsed.error ?? 'unknown error'}`);
+        }
+        const waiter = this.pendingUpdates.get(authedDeviceId);
+        if (waiter) {
+          clearTimeout(waiter.timer);
+          this.pendingUpdates.delete(authedDeviceId);
+          waiter.resolve({
+            ok: parsed.ok,
+            applied: parsed.applied,
+            previousBuildId: parsed.previousBuildId,
+            newBuildId: parsed.newBuildId,
+            error: parsed.error,
+          });
+        }
         return;
       }
 
@@ -493,6 +566,7 @@ export class RunPorterServer {
       const cur = this.live.get(authedDeviceId);
       if (cur && cur.ws === ws) {
         this.live.delete(authedDeviceId);
+        this.emit(`Device "${cur.record.name}" disconnected`);
         this.failPendingForDevice(
           authedDeviceId,
           'DEVICE_DISCONNECTED',
@@ -582,6 +656,8 @@ export class RunPorterServer {
                 arch: live.hello.arch,
                 hostname: live.hello.hostname,
                 nodeVersion: live.hello.nodeVersion,
+                buildId: live.hello.buildId,
+                autoUpdate: live.hello.autoUpdate,
                 shells: live.hello.shells,
                 workspaces: live.hello.workspaces,
                 effectivePolicy: {
@@ -595,6 +671,57 @@ export class RunPorterServer {
         };
       });
       sendJson(res, 200, { devices });
+      return;
+    }
+
+    const updateMatch = /^\/devices\/([^/]+)\/update$/.exec(url.pathname);
+    if (req.method === 'POST' && updateMatch) {
+      const selector = decodeURIComponent(updateMatch[1]!);
+      const rec = findDeviceRecord(this.config, selector);
+      if (!rec) {
+        sendJson(res, 404, { ok: false, error: `Unknown or revoked device "${selector}".` });
+        return;
+      }
+      const live = this.live.get(rec.id);
+      if (!live) {
+        sendJson(res, 503, { ok: false, error: `Device "${rec.name}" is currently offline.` });
+        return;
+      }
+      const bundle = loadLocalBundle();
+      if (!bundle) {
+        sendJson(res, 400, {
+          ok: false,
+          error: 'Server is not running from a packaged dist/runporter-v2 bundle.',
+        });
+        return;
+      }
+      if (this.pendingUpdates.has(rec.id)) {
+        sendJson(res, 409, { ok: false, error: `Update already in progress for "${rec.name}".` });
+        return;
+      }
+      this.emit(`Sending update bundle ${bundle.buildId} to "${rec.name}" (push)`);
+      const ack = await new Promise<{
+        ok: boolean;
+        applied?: boolean;
+        previousBuildId?: string;
+        newBuildId?: string;
+        error?: string;
+      }>((resolve) => {
+        const timer = setTimeout(() => {
+          this.pendingUpdates.delete(rec.id);
+          resolve({ ok: false, error: 'Timed out waiting for update acknowledgement.' });
+        }, 20_000);
+        timer.unref();
+        this.pendingUpdates.set(rec.id, { resolve, timer });
+        this.sendFrame(live.ws, {
+          type: 'update_bundle',
+          buildId: bundle.buildId,
+          depsHash: bundle.depsHash,
+          sha256: bundle.sha256,
+          files: bundle.files,
+        });
+      });
+      sendJson(res, ack.ok ? 200 : 500, ack);
       return;
     }
 

@@ -1,6 +1,7 @@
 // Build a portable, zero-install bundle of RunPorter v2 (JS + pure-JS deps)
 // that runs directly on macOS, Linux, and Windows with Node >= 20.
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   cpSync,
@@ -73,6 +74,17 @@ for (const dep of deps) {
   cpSync(candidate, join(depsDir, dep), { recursive: true });
 }
 
+// Compute deterministic build hash over packaged bin/*.js + src/*.js.
+const buildHash = createHash('sha256');
+for (const folder of ['bin', 'src']) {
+  const dir = join(outDir, folder);
+  for (const name of readdirSync(dir).sort()) {
+    if (!name.endsWith('.js')) continue;
+    buildHash.update(`${folder}/${name}\0`).update(readFileSync(join(dir, name)));
+  }
+}
+const runporterBuild = buildHash.digest('hex').slice(0, 16);
+
 // Write minimal manifest & copy docs/license.
 const bundlePkg = {
   name: pkg.name,
@@ -81,6 +93,7 @@ const bundlePkg = {
   type: 'module',
   license: pkg.license,
   engines: pkg.engines,
+  runporterBuild,
   bin: { runporter: 'bin/runporter.js' },
   dependencies: pkg.dependencies,
 };

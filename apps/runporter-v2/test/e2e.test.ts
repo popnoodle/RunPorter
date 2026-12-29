@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -8,8 +8,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { RunPorterClient } from '../src/client.ts';
-import { RunPorterDevice, type DeviceConfig } from '../src/device.ts';
-import { RunPorterServer, addDeviceToConfig, initServerConfig } from '../src/server.ts';
+import { RunPorterDevice, saveDeviceConfig, type DeviceConfig } from '../src/device.ts';
+import {
+  RunPorterServer,
+  addDeviceToConfig,
+  initServerConfig,
+  saveServerConfig,
+} from '../src/server.ts';
 
 const binPath = fileURLToPath(new URL('../bin/runporter.ts', import.meta.url));
 
@@ -83,7 +88,7 @@ test('real TLS+WSS E2E: pinning, auth rejection, concurrent MCPs, reconnect, and
     maxApprovalMode: 'bypass',
   });
 
-  const server = new RunPorterServer(serverHome);
+  const server = new RunPorterServer(serverHome, undefined, () => {});
   const started = await server.start();
   t.after(() => server.stop());
 
@@ -98,6 +103,7 @@ test('real TLS+WSS E2E: pinning, auth rejection, concurrent MCPs, reconnect, and
       fingerprint: 'a'.repeat(64),
       token: added.token,
       deviceName: 'bad-pin',
+      autoUpdate: false,
       policy: {
         sandbox: 'off',
         approvalMode: 'bypass',
@@ -120,6 +126,7 @@ test('real TLS+WSS E2E: pinning, auth rejection, concurrent MCPs, reconnect, and
       fingerprint: srvCfg.fingerprint,
       token: 'wrong-token-value',
       deviceName: 'bad-tok',
+      autoUpdate: false,
       policy: {
         sandbox: 'off',
         approvalMode: 'bypass',
@@ -140,6 +147,7 @@ test('real TLS+WSS E2E: pinning, auth rejection, concurrent MCPs, reconnect, and
     fingerprint: srvCfg.fingerprint,
     token: added.token,
     deviceName: 'win-test',
+    autoUpdate: false,
     policy: {
       sandbox: 'off',
       approvalMode: 'bypass',
@@ -260,7 +268,7 @@ test('manual approval mode pauses RPC until allowed via /approvals/:id/decide', 
     minSandbox: 'workspace',
     maxApprovalMode: 'manual',
   });
-  const server = new RunPorterServer(serverHome);
+  const server = new RunPorterServer(serverHome, undefined, () => {});
   const started = await server.start();
   t.after(() => server.stop());
 
@@ -271,6 +279,7 @@ test('manual approval mode pauses RPC until allowed via /approvals/:id/decide', 
       fingerprint: srvCfg.fingerprint,
       token: added.token,
       deviceName: 'guarded',
+      autoUpdate: false,
       policy: {
         sandbox: 'workspace',
         approvalMode: 'manual',
@@ -312,4 +321,119 @@ test('manual approval mode pauses RPC until allowed via /approvals/:id/decide', 
 
   const res = await writePromise;
   assert.equal(res.ok, true, JSON.stringify(res));
+});
+
+test('online child process survives server restart and auto-reconnects', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'rpv2-reconn-'));
+  const serverHome = join(root, 'server');
+  const deviceHome = join(root, 'device');
+  const workspaceDir = join(root, 'ws');
+  mkdirSync(workspaceDir, { recursive: true });
+  writeFileSync(join(workspaceDir, 'marker.txt'), 'reconnected-ok\n');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const { config: srvCfg } = initServerConfig({
+    home: serverHome,
+    publicHost: '127.0.0.1',
+    listenHost: '127.0.0.1',
+    wssPort: 0,
+    apiPort: 0,
+  });
+  const added = addDeviceToConfig(serverHome, {
+    name: 'reconn-dev',
+    minSandbox: 'off',
+    maxApprovalMode: 'bypass',
+  });
+
+  const server1 = new RunPorterServer(serverHome, undefined, () => {});
+  const started1 = await server1.start();
+
+  // Persist the actual ephemeral ports so server2 binds the exact same address.
+  saveServerConfig(
+    {
+      ...added.config,
+      wssPort: started1.wssPort,
+      apiPort: started1.apiPort,
+    },
+    serverHome,
+  );
+
+  saveDeviceConfig(
+    {
+      serverUrl: `wss://127.0.0.1:${started1.wssPort}/ws`,
+      fingerprint: srvCfg.fingerprint,
+      token: added.token,
+      deviceName: 'reconn-dev',
+      autoUpdate: false,
+      policy: {
+        sandbox: 'off',
+        approvalMode: 'bypass',
+        workspaces: { ws: workspaceDir },
+        readRoots: {},
+        denyPaths: [],
+        denyCommands: [],
+        tasks: {},
+      },
+    },
+    deviceHome,
+  );
+
+  const child = spawn(process.execPath, [binPath, 'online'], {
+    env: { ...process.env, RUNPORTER_V2_HOME: deviceHome },
+    stdio: 'ignore',
+  });
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  });
+
+  const client = new RunPorterClient({
+    apiUrl: `http://127.0.0.1:${started1.apiPort}`,
+    apiToken: srvCfg.apiToken,
+  });
+
+  const waitOnline = async (timeoutMs: number) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        const { devices } = await client.devices();
+        if (devices.some((d) => d.name === 'reconn-dev' && d.online)) return true;
+      } catch {
+        // Server restarting.
+      }
+      await delay(100);
+    }
+    return false;
+  };
+
+  assert.equal(await waitOnline(10_000), true, 'Device should connect to server1');
+
+  // Stop server1 and verify the real online child stays alive across the disconnect window.
+  await server1.stop();
+  await delay(1500);
+  assert.equal(child.exitCode, null, 'online child must NOT exit on disconnect');
+  assert.equal(child.signalCode, null, 'online child must NOT be killed on disconnect');
+
+  // Start server2 on the same ports and verify automatic reconnection + exec.
+  const server2 = new RunPorterServer(serverHome, undefined, () => {});
+  await server2.start();
+  t.after(() => server2.stop());
+
+  assert.equal(await waitOnline(10_000), true, 'Device should auto-reconnect to server2');
+
+  const execRes = await client.rpc({
+    device: 'reconn-dev',
+    action: 'exec',
+    params: { program: process.execPath, args: ['-e', 'console.log("after-reconnect")'] },
+  });
+  assert.equal(execRes.ok, true, JSON.stringify(execRes));
+  assert.match((execRes.result as { stdout: string }).stdout, /after-reconnect/);
+
+  const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+  child.kill('SIGTERM');
+  await Promise.race([
+    exited,
+    delay(3000).then(() => {
+      throw new Error('online child did not exit promptly on SIGTERM');
+    }),
+  ]);
 });

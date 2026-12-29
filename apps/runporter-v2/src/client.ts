@@ -134,4 +134,14 @@ export class RunPorterClient {
       signal,
     );
   }
+
+  updateDevice(device: string, signal?: AbortSignal) {
+    return this.req<{
+      ok: boolean;
+      applied?: boolean;
+      previousBuildId?: string;
+      newBuildId?: string;
+      error?: string;
+    }>('POST', `/devices/${encodeURIComponent(device)}/update`, {}, signal);
+  }
 }
