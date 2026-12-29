@@ -209,15 +209,15 @@ test('JobManager starts, streams logs, completes, and cancels background jobs', 
 
 test('selectGitBashPath prefers Git Bash and ignores WSL/WindowsApps bash shims', () => {
   const picked = selectGitBashPath(
-    ['D:\\programs\\Git\\cmd\\git.exe'],
+    ['C:\\Tools\\Git\\cmd\\git.exe'],
     [
       'C:\\Windows\\System32\\bash.exe',
-      'D:\\programs\\Git\\bin\\bash.exe',
+      'C:\\Tools\\Git\\bin\\bash.exe',
       'C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe',
     ],
-    (p) => p === 'D:\\programs\\Git\\bin\\bash.exe' || p.endsWith('bash.exe'),
+    (p) => p === 'C:\\Tools\\Git\\bin\\bash.exe' || p.endsWith('bash.exe'),
   );
-  assert.equal(picked, 'D:\\programs\\Git\\bin\\bash.exe');
+  assert.equal(picked, 'C:\\Tools\\Git\\bin\\bash.exe');
 
   const none = selectGitBashPath(
     [],
