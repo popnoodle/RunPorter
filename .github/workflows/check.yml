@@ -63,6 +63,25 @@ jobs:
         env:
           DOCKER_BUILDKIT: '0'
       - run: sudo bash deploy/test.sh
+  runporter-windows:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - run: npm ci --ignore-scripts
+      - run: dotnet build apps/runporter/windows -c Release
+      - run: ./apps/runporter/test/windows/ci.ps1
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      - run: node --test apps/runporter/test/unity.test.ts apps/runporter/test/dev-policy.test.ts
+      - run: node --test --test-name-pattern="Windows presenter|Windows bundles|Windows editor|C# and Unity|Unity custom" apps/runporter/test/windows.test.ts apps/runporter/test/workflows.test.ts
   # The parts of the client that only run on Windows. Without the bundled OpenSSH and PowerShell the tests that
   # need them skip themselves; this job is here to learn what a hosted Windows machine can run, and does not
   # hold a change back yet.

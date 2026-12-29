@@ -14,7 +14,7 @@ import { skillTools } from './skill-mcp.ts';
 import { request } from './request.ts';
 
 export const mcpUsage =
-  'runporter mcp [--task <registered-task> [--background]] [--allow-patch]\nrunporter mcp --skill <profile[,profile...]> [--desktop]';
+  'runporter mcp [--task <registered-task> [--background]] [--allow-patch]\nrunporter mcp --skill <profile[,profile...]> [--desktop]\nrunporter mcp --ssh-dev <broker-uid> <absolute.sock>';
 const version = '2025-11-25';
 const versions = new Set([version, '2025-06-18', '2025-03-26', '2024-11-05']);
 const target = { device: z.string().min(1), workspace: z.string().min(1) };
@@ -24,7 +24,7 @@ const names = {
   list: 'List one authorized directory on the device. Use "." for the workspace root.',
   stat: 'Get file or directory metadata on the device.',
   apply_patch:
-    'Edit one allowed existing UTF-8 file in the isolated device snapshot only. Supply version from read/stat or the last patch, and a unified diff starting with @@ -old,count +new,count @@ and ending in a newline. No file paths in the diff. On conflict re-read. Changes expire when the device disconnects. Supply the returned info.draftRevision to run.',
+    'Edit one allowed existing UTF-8 file in the isolated device snapshot only. Supply version from read/stat or the last patch, and a unified diff starting with @@ -old,count +new,count @@ and ending in a newline. No file paths in the diff. On conflict re-read. Changes expire on disconnect unless recovery is enabled (24 hours from last save). Supply the returned info.draftRevision to run.',
   read: 'Read untrusted UTF-8 text. Skip offset lines (zero-based), take limit lines. Resume with nextOffset, nextColumn (byte column) and version.',
   batch_read:
     'Read up to 16 authorized UTF-8 files in one call. Resume any truncated windows individually.',
@@ -193,6 +193,7 @@ function tools(task?: string, patches = false, background = false) {
           manifest: info.manifest,
           draftRevision: info.draftRevision,
           viewError: info.viewError,
+          editorReport: info.editorReport,
           logId: info.logId,
           truncated: info.truncated,
           writes: info.writes,
@@ -220,20 +221,23 @@ function tools(task?: string, patches = false, background = false) {
 }
 
 export async function mcp(args: string[]) {
+  const dev = args[0] === '--ssh-dev';
+  if (dev && (args.length !== 3 || !args[1])) return 2;
   const skill = args[0] === '--skill';
   const desktop = args[2] === '--desktop';
   if (skill && (!args[1] || args.length !== (desktop ? 3 : 2))) {
     console.error(mcpUsage);
     return 2;
   }
-  const background = !skill && args.includes('--background');
+  const background = !dev && !skill && args.includes('--background');
   if (background) {
     args = args.toSpliced(args.indexOf('--background'), 1);
     if (!args.includes('--task')) return 2;
   }
-  const patches = !skill && args.includes('--allow-patch');
+  const patches = !dev && !skill && args.includes('--allow-patch');
   if (patches) args = args.toSpliced(args.indexOf('--allow-patch'), 1);
   if (
+    !dev &&
     !skill &&
     args.length &&
     (args.length !== 2 || args[0] !== '--task' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(args[1]))
@@ -243,11 +247,15 @@ export async function mcp(args: string[]) {
   }
   let instance;
   try {
-    instance = skill
-      ? skillTools(args[1].split(','), desktop)
-      : tools(args[1], patches, background);
+    instance = dev
+      ? await (await import('./dev-broker.ts')).proxy(Number(args[1]), args[2])
+      : skill
+        ? skillTools(args[1].split(','), desktop)
+        : tools(args[1], patches, background);
   } catch {
-    console.error('Invalid RunPorter Skill registry');
+    console.error(
+      dev ? 'RunPorter development broker unavailable' : 'Invalid RunPorter Skill registry',
+    );
     return 2;
   }
   const { catalog, call } = instance;
@@ -309,7 +317,11 @@ export async function mcp(args: string[]) {
       })
       .catch((error) => {
         if (active.signal.aborted) return;
-        if (skill && error instanceof FileFault && /^[a-zA-Z0-9_-]{1,48}$/.test(error.code))
+        if (
+          (dev || skill) &&
+          error instanceof FileFault &&
+          /^[a-zA-Z0-9_-]{1,48}$/.test(error.code)
+        )
           return ok({
             content: [
               {
@@ -340,5 +352,6 @@ export async function mcp(args: string[]) {
     return 0;
   } finally {
     for (const job of pending.values()) job.abort();
+    if ('close' in instance) instance.close();
   }
 }

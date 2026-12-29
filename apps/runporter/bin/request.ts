@@ -258,6 +258,7 @@ export async function submit(
             draftRevision: info.draftRevision,
             manifest: info.manifest,
             viewError: info.viewError,
+            editorReport: info.editorReport,
           }),
         );
       output(process.stdout, info.stdout);

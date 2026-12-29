@@ -25,12 +25,12 @@ export const skillUsage = [
   'runporter skill unbind <profile>',
 ].join('\n');
 
-const label = z
+export const label = z
   .string()
   .min(1)
   .max(64)
   .refine((v) => v === v.trim() && /^[\p{L}\p{N}][\p{L}\p{N}\p{M} ._-]*$/u.test(v));
-const key = (s: string) => s.normalize('NFC').toLowerCase();
+export const key = (s: string) => s.normalize('NFC').toLowerCase();
 const relative = z
   .string()
   .max(256)

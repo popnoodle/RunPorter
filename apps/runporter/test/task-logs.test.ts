@@ -8,7 +8,9 @@ import { FileFault, sha256 } from '../src/file-policy.ts';
 import { taskLogs } from '../src/task-logs.ts';
 import type { executed } from '../src/commands.ts';
 import type { z } from 'zod';
-import { posix } from './file-fixture.ts';
+import { openRecovery } from '../src/recovery.ts';
+import { winArchives, windowsLogTail } from '../src/windows.ts';
+import { directory, posix } from './file-fixture.ts';
 
 const details = {
   executorUid: 3,
@@ -157,4 +159,73 @@ finally:
     ],
     { timeout: 5000 },
   );
+});
+
+test(
+  'Windows sealed log reopens by task after lease change, filtering the older ring within the response budget',
+  posix,
+  async (t) => {
+    const { root } = directory(t);
+    const db = openRecovery(root, 'test', (_, data) => Buffer.from(data));
+    t.after(() => db.close());
+    const logs = taskLogs(
+      {
+        async forgetLogs() {},
+        async filterLog() {
+          throw Error('unexpected');
+        },
+      },
+      () => assert.fail(),
+      db,
+    );
+    t.after(() => logs.close());
+    const id = randomUUID();
+    const result = info();
+    winArchives.set(result, {
+      stdout: Buffer.from('first diagnostic\n' + 'x\n'.repeat(250000)).toString('base64'),
+      stderr: '',
+    });
+    await logs.view(result, request, id, 1, details, active);
+    logs.clear();
+    const query = { ...request, logId: id, filter: 'diagnostic' };
+    assert.throws(() => logs.replay({ ...query, task: 'other' }, 2), /log-unavailable/);
+    const replay = logs.replay(query, 2);
+    const r = await replay.execute(active);
+    await logs.view(r, query, randomUUID(), 2, replay.details, active);
+    assert.equal(Buffer.from(r.stdout, 'base64').toString(), 'first diagnostic\n');
+    assert.equal(r.exitCode, 125);
+    assert.equal(r.logId, id);
+    assert(Buffer.byteLength(JSON.stringify(r)) < 65536);
+  },
+);
+
+test('a noisy dependency cannot hide the final diagnostic after reconnect', posix, async (t) => {
+  const { root } = directory(t);
+  const db = openRecovery(root, 'modules', (_, b) => Buffer.from(b));
+  t.after(() => db.close());
+  const logs = taskLogs(
+    {
+      async forgetLogs() {},
+      async filterLog() {
+        throw Error('unexpected');
+      },
+    },
+    () => assert.fail(),
+    db,
+  );
+  t.after(() => logs.close());
+  const result = info();
+  result.stdout = Buffer.from('Final: error CS0029\n').toString('base64');
+  const archive = windowsLogTail([Buffer.alloc(8388607, 65), Buffer.from('\n')], result.stdout);
+  assert.equal(Buffer.byteLength(archive, 'base64'), 8388608);
+  assert.equal(windowsLogTail([Buffer.from(archive, 'base64')], result.stdout), archive);
+  winArchives.set(result, { stdout: archive, stderr: '' });
+  const id = randomUUID();
+  await logs.view(result, request, id, 1, details, active);
+  logs.clear();
+  const query = { ...request, logId: id, filter: 'CS0029' };
+  const replay = logs.replay(query, 2);
+  const got = await replay.execute(active);
+  await logs.view(got, query, randomUUID(), 2, replay.details, active);
+  assert.equal(Buffer.from(got.stdout, 'base64').toString(), 'Final: error CS0029\n');
 });

@@ -1,3 +1,4 @@
+import { openRecovery } from './recovery.ts';
 import { openWindows, windowsPrivate, type WindowsAccount } from './windows.ts';
 import { thumbnail } from './thumbnail.ts';
 import { inspection, inspectDevice } from './inspection.ts';
@@ -200,40 +201,61 @@ export async function bindFiles(
       ? [windowsPrivate(home).location]
       : stateLocations(home ? [home, state] : [state]);
   const physical = await start();
-  const drafts = policy.isolatedPatches ? draftStore(physical) : undefined;
-  const store = drafts?.store ?? physical;
+  let vault: ReturnType<typeof openRecovery> | undefined;
   let journal: FileJournal;
+  let drafts: ReturnType<typeof draftStore> | undefined;
   try {
     requireFile(
-      !store.locations.some((root) => privateRoots.some((s) => overlaps(root, s))),
+      !physical.locations.some((root) => privateRoots.some((s) => overlaps(root, s))),
       'state-under-root',
     );
     // A read-only mapping may intentionally protect a lexical subtree. An
     // invisible alias would not match that policy when accessed via the workspace.
-    for (const [i, root] of store.locations.entries()) {
+    for (const [i, root] of physical.locations.entries()) {
       const a = policy.roots[0],
         b = policy.roots[i];
-      if (i && overlaps(root, store.locations[0])) {
+      if (i && overlaps(root, physical.locations[0])) {
         requireFile(
           a === b || a.startsWith(b + '/') || b.startsWith(a + '/'),
           'overlapping-workspaces',
         );
       }
     }
+    if (policy.recovery)
+      vault = openRecovery(
+        state,
+        sha256(
+          JSON.stringify([
+            policy.capability,
+            physical.locations,
+            physical.executorSid,
+            physical.builderSid,
+          ]),
+        ),
+      );
+    drafts = policy.isolatedPatches ? draftStore(physical, vault) : undefined;
     journal = fileJournal(state, policy);
   } catch (error) {
-    await store.close();
+    drafts?.clear(true);
+    vault?.close();
+    await physical.close();
     throw error;
   }
+
+  const store = drafts?.store ?? physical;
   const lifetime = new AbortController();
-  const logs = taskLogs(store, (id) => {
-    try {
-      journal.annotate(id, { cleanupError: true });
-    } catch {
-      // The worker TTL still applies when the audit database is unavailable.
-      console.error('RunPorter log cleanup audit unavailable');
-    }
-  });
+  const logs = taskLogs(
+    store,
+    (id) => {
+      try {
+        journal.annotate(id, { cleanupError: true });
+      } catch {
+        // The worker TTL still applies when the audit database is unavailable.
+        console.error('RunPorter log cleanup audit unavailable');
+      }
+    },
+    vault,
+  );
 
   async function inspect(ref: FileRef, mutation: boolean): Promise<Item> {
     const metadata = await store.inspect(ref, mutation);
@@ -1042,10 +1064,11 @@ export async function bindFiles(
       if (lifetime.signal.aborted) return;
       lifetime.abort();
       logs.close();
-      drafts?.clear();
+      drafts?.clear(true);
       await Promise.all(Array.from(running.values(), (item) => item.done));
       await store.close();
       journal.close();
+      vault?.close();
     },
   };
 }

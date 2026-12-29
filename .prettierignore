@@ -12,3 +12,5 @@ package-lock.json
 apps/runporter/windows/bin
 apps/runporter/windows/obj
 apps/runporter/windows/out
+apps/runporter/test/windows/bin
+apps/runporter/test/windows/obj

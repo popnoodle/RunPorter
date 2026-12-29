@@ -22,7 +22,8 @@ import {
   checkWindowsPatch,
   patchBinding,
   readWindowsPatch,
-  prepareWindowsReview,
+  windowsChanges,
+  prepareChangeSet,
 } from '../bin/draft.ts';
 import { servicePlan } from '../bin/service.ts';
 import { fetchFile } from '../bin/workflows.ts';
@@ -670,6 +671,28 @@ test(
   },
 );
 
+// Exercise the real publish protocol and pending marker. Exclusive handle,
+// rollback and ACL checks are exercised by NativeSmoke on Windows.
+function reviewFixture(command: string, args: string[] = [], input?: Buffer) {
+  assert.equal(command, 'review-publish');
+  const root = args[0],
+    gitDir = join(root, '.git'),
+    index = join(gitDir, 'index');
+  const marker = JSON.parse(readFileSync(join(gitDir, 'runporter-review.pending'), 'utf8'));
+  const plan = JSON.parse(input!.toString());
+  assert.equal(sha256(readFileSync(index)), plan.index);
+  assert.equal(sha256(readFileSync(index + '.lock')), plan.candidate);
+  assert.equal(plan.rows.length, marker.rows.length);
+  for (const [i, { path, before, after, data }] of plan.rows.entries()) {
+    assert.deepEqual({ path, before, after }, marker.rows[i]);
+    assert.equal(sha256(readFileSync(join(root, path))), before);
+    assert.equal(sha256(Buffer.from(data, 'base64')), after);
+  }
+  for (const row of plan.rows) writeFileSync(join(root, row.path), Buffer.from(row.data, 'base64'));
+  fs.renameSync(index + '.lock', index);
+  return Buffer.alloc(0);
+}
+
 test('review binds one slot and draft, stages exact bytes despite whitespace settings, and fails closed on drift', (t) => {
   const root = realpathSync.native(directory(t).root);
   const binary =
@@ -726,7 +749,8 @@ test('review binds one slot and draft, stages exact bytes despite whitespace set
   });
   assert.throws(() => readWindowsPatch(other, policy, sha256(patch)), /digest/);
   assert.throws(() => checkWindowsPatch(other, before, meta), /invalid-patch/);
-  const prepare = (reverse = false) => prepareWindowsReview(binary, root, patch, meta, reverse);
+  const prepare = (reverse = false) =>
+    prepareChangeSet(binary, root, [{ diff: patch, meta }], reverse, reviewFixture);
   const first = prepare();
   writeFileSync(lock, 'busy');
   assert.throws(first.publish, /EEXIST/);
@@ -737,16 +761,14 @@ test('review binds one slot and draft, stages exact bytes despite whitespace set
   assert.equal(readFileSync(path, 'utf8'), 'local edit');
   assert.deepEqual(git('show', ':main.go'), before);
   writeFileSync(path, before);
-  const rollback = prepare();
-  const blocked = t.mock.method(fs, 'renameSync', () => {
-    assert.deepEqual(readFileSync(path), after);
-    throw new Error('index publication failed');
+  const marker = join(root, '.git', 'runporter-review.pending');
+  const failed = prepareChangeSet(binary, root, [{ diff: patch, meta }], false, () => {
+    throw Error('native publication refused');
   });
-  try {
-    assert.throws(rollback.publish, /index publication failed/);
-  } finally {
-    blocked.mock.restore();
-  }
+  assert.throws(failed.publish, /check-review-pending/);
+  assert(existsSync(marker));
+  assert.throws(prepare().publish, /EEXIST/);
+  unlinkSync(marker);
   assert.deepEqual(readFileSync(path), before);
   assert.deepEqual(git('show', ':main.go'), before);
   assert(!existsSync(lock));
@@ -773,3 +795,191 @@ test('service descriptors pass literal paths and keep credentials outside their 
   assert.throws(() => generate('linux', '/tmp/foo\nExecStart=/oops'));
   assert.throws(() => generate('linux', '/tmp/%n'));
 });
+
+test('Windows bundles validate the entire revision, refuse changed targets and reverse both files', (t) => {
+  const root = realpathSync.native(directory(t).root);
+  const binary =
+    process.platform === 'win32'
+      ? (process.env.RUNPORTER_TEST_GIT ?? join(process.env.ProgramFiles!, 'Git', 'cmd', 'git.exe'))
+      : '/usr/bin/git';
+  if (!existsSync(binary)) return t.skip('Git required');
+  const git = (...args: string[]) =>
+    execFileSync(binary, args, {
+      cwd: root,
+      stdio: 'pipe',
+      env: {
+        SystemRoot: process.env.SystemRoot,
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+      },
+    });
+  const cfg = project(),
+    names = ['a.cs', 'b.cs'];
+  cfg.commands.patchPaths = names;
+  const policy = compile(cfg),
+    binding = patchBinding(policy, randomUUID());
+  const before = Buffer.from('before\n'),
+    after = Buffer.from('after\n');
+  const parts = names.map((name) => windowsPatch(name, before, after, binding));
+  const parse = (parts: Buffer[]) => {
+    const data = Buffer.concat(parts);
+    return windowsChanges(data, policy, sha256(data));
+  };
+  assert.throws(() => parse([parts[0], parts[0]]));
+  assert.throws(() =>
+    parse([parts[0], windowsPatch(names[1], before, after, patchBinding(policy, randomUUID()))]),
+  );
+  git('init');
+  for (const name of names) writeFileSync(join(root, name), before);
+  git('add', '.');
+  git(
+    '-c',
+    'user.name=test',
+    '-c',
+    'user.email=test@example.invalid',
+    '-c',
+    'commit.gpgsign=false',
+    'commit',
+    '-m',
+    'base',
+  );
+  const prep = (reverse = false) =>
+    prepareChangeSet(binary, root, parse(parts), reverse, reviewFixture);
+  const verify = (bytes: Buffer) => {
+    for (const name of names) {
+      assert.deepEqual(readFileSync(join(root, name)), bytes);
+      assert.deepEqual(git('show', ':' + name), bytes);
+    }
+  };
+  verify(before);
+  const raced = prep();
+  writeFileSync(join(root, names[0]), 'local edit');
+  assert.throws(raced.publish, /target-conflict/);
+  assert(!existsSync(join(root, '.git', 'runporter-review.pending')));
+  assert.equal(readFileSync(join(root, names[0]), 'utf8'), 'local edit');
+  assert.deepEqual(readFileSync(join(root, names[1])), before);
+  writeFileSync(join(root, names[0]), before);
+  verify(before);
+  prep().publish();
+  verify(after);
+  prep(true).publish();
+  verify(before);
+});
+test('Windows editor and module grants reject caller options, unpinned graphs and duplicate or forward dependencies', () => {
+  const cfg = project();
+  const build = (task: object, recovery = true) =>
+    compile({
+      ...cfg,
+      commands: {
+        ...cfg.commands,
+        ...(recovery ? { recovery: true } : {}),
+        tasks: { compile: { ...cfg.commands.tasks.compile, args: [], diskLogs: true, ...task } },
+      },
+    });
+  const editor = {
+    program: '/C/Program Files/Unity/Editor/Unity.exe',
+    snapshot: { inputs: ['Assets/RunPorter'] },
+    editor: { mode: 'editmode', version: '2022.3.12f1', template: 'f'.repeat(64) },
+  };
+  assert(build(editor).recovery);
+  for (const override of [
+    { snapshot: { inputs: ['Assets'] } },
+    { program: '/C/Program Files/other.exe' },
+    { args: ['-executeMethod'] },
+    { editor: { ...editor.editor, mode: 'script' } },
+    { editor: { ...editor.editor, template: undefined } },
+  ])
+    assert.throws(() => build({ ...editor, ...override }));
+  assert.throws(() => build(editor, false));
+  const mod = {
+    name: 'Base',
+    roots: ['Code'],
+    references: [],
+    libraries: [],
+    unsafe: false,
+    noEngine: true,
+  };
+  const graph = (
+    modules: object[],
+    defines: string[] = [],
+    referenceSet: string | undefined = 'a'.repeat(64),
+  ) =>
+    build({
+      program: '/C/Program Files/dotnet/dotnet.exe',
+      snapshot: { inputs: ['Code'] },
+      csharp: {
+        target: 'unity',
+        version: '2022.3.12f1',
+        sdk: '8.0.408',
+        langVersion: '9.0',
+        referenceSet,
+        sha256: 'f'.repeat(64),
+        graph: {
+          modules,
+          defines,
+          definitions: ['Code/Base.asmdef', 'Code/Base.asmdef.meta'].map((path) => ({
+            path,
+            sha256: '0'.repeat(64),
+          })),
+        },
+      },
+    });
+  assert.notEqual(graph([mod]).capability, graph([mod], ['WIN']).capability);
+  for (const bad of [
+    { references: ['Later'] },
+    { roots: ['Different'] },
+    { libraries: ['../bad.dll'] },
+    { name: 'X -out' },
+  ])
+    assert.throws(() => graph([{ ...mod, ...bad }]));
+  assert.throws(() => graph([mod, mod]));
+  assert.throws(() => graph([mod], ['A;B']));
+  assert.throws(() => graph([mod], [], ''));
+});
+
+test(
+  'Recovered job status is scoped by task, caller and policy and cannot cancel or restart work',
+  posix,
+  async (t) => {
+    const cfg = project();
+    const policy = compile({ ...cfg, commands: { ...cfg.commands, recovery: true } });
+    const journal = fileJournal(directory(t).root, policy);
+    t.after(() => journal.close());
+    const key = randomUUID(),
+      id = randomUUID();
+    journal.remember(key, id, 'compile', 201);
+    assert.equal(journal.recall(key, 'compile', 202), undefined);
+    assert.equal(journal.recall(key, 'other', 201), undefined);
+    const backend = {
+      binding: () => ({
+        ...policy.identity,
+        policyDigest: policy.capability,
+        generation: 3,
+        phase: 'verified',
+      }),
+      status: async (value: string) => {
+        assert.equal(value, id);
+        return {
+          state: 'completed',
+          exitCode: 0,
+          reason: null,
+          removed: 0,
+          revision: 1,
+          generation: 2,
+        };
+      },
+      recall: journal.recall,
+      device: () => null,
+      revoke: () => {},
+      file: async () => assert.fail('replay'),
+    };
+    const api = backgroundJobs(backend, approvalDesk(), 201);
+    t.after(api.close);
+    const item = { type: 'job-status' as const, task: 'compile', jobId: key };
+    const answer = await api.handle(item);
+    assert.equal(answer.phase, 'completed');
+    assert.equal(answer.logId, id);
+    await assert.rejects(api.handle({ ...item, type: 'job-cancel' }), /no-job/);
+    await assert.rejects(api.handle({ ...item, type: 'job-log' }), /no-job/);
+  },
+);

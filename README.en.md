@@ -1,6 +1,6 @@
 # RunPorter
 
-[简体中文](README.md) · English · [Quick start](#quick-start) · [Platform support](#platform-support) · [Connect via MCP](#connect-via-mcp) · [Codex Skill](#codex-skill) · [Switch projects](#switch-projects) · [Security](#security)
+[简体中文](README.md) · English · [Quick start](#quick-start) · [Platform support](#platform-support) · [Connect via MCP](#connect-via-mcp) · [Codex Skill](#codex-skill) · [SSH development](#ssh-development) · [Switch projects](#switch-projects) · [Security](#security)
 
 **Give your CLI, CI jobs and AI assistants access to selected projects across devices. Build and test with the tools already installed on each device.**
 
@@ -12,8 +12,9 @@ Use RunPorter to search a workstation’s source tree from your laptop or have C
 | Build and test in a specific environment | Register a task and run it by name. Use [`task-log`](docs/runporter-workspaces.md#构建快照和任务日志) to filter errors or read the last few lines. |
 | Let an AI assistant try a fix | Allow [draft patches](docs/runporter-workspaces.md#隔离补丁) to selected files. Rebuild from the draft, then [review and apply](docs/runporter-workspaces.md#本地审阅与交付) the changes on the device. |
 | Transfer files from a script | Authorize [CLI downloads, uploads or updates](docs/runporter-files.md) separately. Check the original file’s digest before writing. |
+| Use Git and compilers on a development machine | [SSH development](#ssh-development) uses a separate account and tasks for a disposable checkout. |
 
-## How it works
+## How restricted mode works
 
 ```text
 Terminal / CI / MCP host → local socket → RunPorter service ← encrypted connection ← device → workspace
@@ -31,7 +32,7 @@ node apps/runporter/bin/runporter.ts --help
 node --test apps/runporter/test/mcp.test.ts
 ```
 
-To connect a device, follow these steps.
+For SSH only, skip to [SSH development](#ssh-development). For a restricted workspace, follow these steps.
 
 1. Run `npm run package:runporter` on Linux or macOS. Use the archive and checksum in `dist/` to install the same version at both ends.
 2. Choose a guide below, assign accounts, enroll the device and review the policy on both sides. See [installation and enrollment](docs/runporter-headless.md) for the common steps.
@@ -45,11 +46,17 @@ To connect a device, follow these steps.
 | macOS arm64 | Service, CLI / MCP, device | File reads and writes, draft patches, builds and tests | [Build and fix walkthrough](docs/runporter-build-guide.en.md) · [Task isolation](docs/runporter-macos.md) |
 | Windows x64 | Native device, read-only by default | Independent NTFS workspaces, optional drafts, experimental fixed builds and [approved window sharing](docs/runporter-views.en.md) | [Linux service](docs/runporter-windows.md) · [macOS service](docs/runporter-mac-windows.md) |
 
-The Windows file worker stays read-only. A separate standard account runs isolated background builds. Go, MSVC, Node, offline .NET 8 and [Unity C# script compilation](docs/runporter-workflows.en.md#csharp) were tested. Custom editor directories are supported through a local reference import. Unity 2022.3.12f1 and C# 9.0 passed the compile and repair workflow. Full Editor and Player builds remain unverified. Other clients can use a trusted remote session on the service host.
+The Windows file worker stays read-only. A separate standard account runs isolated builds. Go, MSVC, Node, offline .NET 8 and [Unity C# script compilation](docs/runporter-workflows.en.md#csharp) have been tested. With Unity 2022.3.12f1 references and C# 9.0, Codex edited a copy of a real module, diagnosed a compiler error and delivered two reviewed changes. Other platforms can use the CLI or MCP on a service host through a trusted remote session.
+
+### Unity projects on Windows
+
+1. The owner selects assembly definitions, assembly references, platform symbols and approved DLLs in the [module plan](docs/runporter-workflows.en.md#unity-modules). Pinned Roslyn builds dependencies in order and reuses unchanged intermediate assemblies.
+2. Enable [encrypted recovery and change sets](docs/runporter-workflows.en.md#recovery) to retain drafts and logs across connections. Codex can patch only authorized files. Developers review and reverse a group of changes in a separate Git copy.
+3. [EditMode tests and Windows Player builds](docs/runporter-workflows.en.md#unity-editor) are separate experimental tasks. They require a protected Editor, offline template and a license available to the builder. Timeout cleanup after licensing failure has been tested. Passing real tests and producing a Player still need validation.
 
 ## Background jobs and devices
 
-The [operations guide](docs/runporter-workflows.en.md) covers installation, upgrades, rollback, startup, multiple workspaces, direct connections and local handoff. This branch uses file capability version 11. Upgrade the device and service together. Keep existing read-only grants to preserve access.
+The [operations guide](docs/runporter-workflows.en.md) covers installation, upgrades, rollback, startup, multiple workspaces, direct connections and local handoff. This branch uses file capability version 12. Upgrade the device and service together. Keep existing read-only grants to preserve access.
 
 | Goal | Entry point |
 | --- | --- |
@@ -142,6 +149,8 @@ $runporter 工作机 Preview images/icon.png
 | macOS and Linux desktops | `present-screen` requires separate local capture and sharing consent. See [remote assistance](docs/runporter-workflows.en.md#remote-assistance). |
 | Windows desktop | `windows`, `window_capture` and `screenshot` require [additional sharing permissions](docs/runporter-views.en.md). |
 
+For desktop diagnostics, `runporter_info.desktop` reports `caller-disabled` when `--desktop` is absent or `workspace-disabled` when sharing is unavailable. A configured workspace still requires a project check and local preview for each capture.
+
 ### Git baseline
 
 The owner exports explicitly approved HEAD files from a trusted repository root. Supply absolute paths to the installed helper and Git. Write to a private directory outside the project, review the output and transfer it securely to the caller.
@@ -156,6 +165,115 @@ Here the repository root maps to `src` in the workspace. The owner supplies `pol
 
 The baseline contains source text. It accepts up to 16 UTF-8 files, 128 KiB each and 512 KiB total. Live file permissions still apply. Line-ending-only changes are reported separately. Re-export after changing commits. Plain `bind` or `unbind` removes the stored baseline. Revocation cannot erase copies already shared with a caller.
 
+## SSH development
+
+Run approved Git, build and test operations in a **separate development checkout**. Keep production read-only projects on `runporter`. Keep `runporter_dev`, its accounts, maintenance sessions and administrative privileges out of read-only sessions.
+
+```text
+Codex → local Unix socket → dedicated key broker → SSH subsystem runporter-dev-v1 → approved tasks and Git checkout
+```
+
+**Pair again when upgrading.** The old `--ssh-dev lab` syntax, free-form `command`, general stdin and ordinary SSH shell endpoint have been removed. Stop the old processes, revoke the old login key and terminate existing sessions. Use a new private home and key. Keep the new public key out of system SSH authorized_keys. Install the same [standalone package](docs/runporter-headless.md) on both sides. On Windows build the helper using the [native setup guide](docs/runporter-windows.md).
+
+### 1. Separate identities and generate a login key
+
+- On macOS or Linux run Codex (example UID 501) and the broker (example UID 502) under different non-root accounts. Check each UID with `id -u`. Have an administrator create a broker-owned socket directory such as `/var/run/rp-dev` with mode `0711`. Codex must be unable to modify the installation, switch to the broker account or use administrative SSH connections.
+- As the **broker account**, set `export RUNPORTER_HOME="$HOME/.runporter-dev"` and run `runporter dev init lab`. Its private directory uses mode `0700` and the persistent login key uses `0600`. Give only the returned `publicKey` to the device owner. Retrieve it again with `runporter dev public lab`.
+- Use a dedicated standard device account and disposable independent Git repositories. Verify that the account cannot access production projects, other users’ directories or signing credentials. Use separate accounts and environments for different trust levels. Builds and tests can execute project code. Use an isolated VM or equivalent OS controls. SSH tasks do not inherit the restricted tunnel’s sandbox, approvals, logs or snapshots.
+
+### 2. Register device tasks
+
+Have an administrator place a read-only `dev-host.json` outside the checkout. This example assumes two clean repositories with committed HEADs and a trusted ignore list for .NET outputs. Substitute the real SID, canonical absolute paths and login public key. On Windows the policy file and directory must be administrator-controlled. The development account only needs read access. Check its standard account status with `windows-doctor`. Keep executables outside all checkouts.
+
+```json
+{
+  "loginKey": "ssh-ed25519 REPLACE_WITH_BROKER_PUBLIC_KEY",
+  "listen": "127.0.0.1",
+  "port": 40222,
+  "account": "S-1-5-21-111-222-333-1001",
+  "projects": [
+    {
+      "name": "计算器",
+      "root": "D:\\Lab\\Calc",
+      "git": "C:\\Program Files\\Git\\cmd\\git.exe",
+      "instructions": "Read Program.cs, build, fix, rebuild, run tests and review the complete diff.",
+      "tasks": [
+        {"name":"read","action":"read","path":"Program.cs"},
+        {"name":"patch","action":"patch","path":"Program.cs"},
+        {"name":"build","action":"run","program":"C:\\Program Files\\dotnet\\dotnet.exe","args":["build","--nologo"],"timeout":120},
+        {"name":"test","action":"run","program":"C:\\Program Files\\dotnet\\dotnet.exe","args":["run","--no-build"]},
+        {"name":"diff","action":"diff"}
+      ]
+    },
+    {
+      "name": "工具",
+      "root": "D:\\Lab\\Tools",
+      "git": "C:\\Program Files\\Git\\cmd\\git.exe",
+      "tasks": [{"name":"status","action":"diff"}]
+    }
+  ]
+}
+```
+
+Run from the installation directory as the Windows development account.
+
+```powershell
+$env:RUNPORTER_HOME = Join-Path $env:USERPROFILE '.runporter-dev'
+node bin/runporter windows-doctor
+node bin/runporter dev-host 'C:\Program Files\RunPorterDev\dev-host.json'
+```
+
+For Linux and macOS set `account` to the device account’s numeric UID and use absolute physical paths to Git and executables. Set `RUNPORTER_HOME` under the dedicated account and run `runporter dev-host /etc/runporter/dev-host.json`. The policy file and its directory must be root-owned without group or other write access.
+
+The endpoint binds to loopback by default. For remote access specify a LAN or private IPv4 address in `listen` or use an independently managed trusted loopback forward. No system SSH changes are needed. Only the dedicated subsystem is accepted. Ordinary commands, shells, PTYs, other subsystems and SSH forwarding are denied. Verify the host public key printed at startup through a trusted channel. Windows uses current-user DPAPI for the host private key.
+
+### 3. Pair and start the broker
+
+As the broker account, copy the reviewed device manifest to `reviewed.json`. Keep `account` and `projects` identical. Remove `loginKey` and `listen`. Add `"host":"127.0.0.1"`, `"hostKey":"ssh-ed25519 VERIFIED_HOST_KEY_BASE64"` and `"aliases":["测试机","lab-win"]`. Use the actual address and port reachable from the broker. The host key is distinct from the login key.
+
+```sh
+runporter dev pair lab < reviewed.json
+runporter dev list
+runporter dev serve 501 /var/run/rp-dev/broker.sock lab
+```
+
+Pairing requires an online device. The broker verifies the host key, account, tasks and physical checkout identities and pins Git HEAD. For several devices use a list such as `lab,other`. Alias collisions, duplicate or nested roots, links and replaced workspaces are rejected. Selection is scoped to the broker’s configured profiles.
+
+### 4. Verify with the CLI or Codex
+
+Run as the **Codex account**. Set `VERSION` to the `version` returned by read. A patch takes only UTF-8 `@@` hunks with a trailing newline and a 32 KiB limit. Omit paths and file headers. The task pins the target.
+
+```sh
+runporter dev doctor 502 /var/run/rp-dev/broker.sock 测试机 计算器
+runporter dev run 502 /var/run/rp-dev/broker.sock 测试机 计算器 read
+runporter dev run 502 /var/run/rp-dev/broker.sock 测试机 计算器 patch --stdin "$VERSION" < change.hunk
+runporter dev run 502 /var/run/rp-dev/broker.sock 测试机 计算器 build
+runporter dev run 502 /var/run/rp-dev/broker.sock 测试机 计算器 test
+runporter dev run 502 /var/run/rp-dev/broker.sock 测试机 计算器 diff
+runporter dev run 502 /var/run/rp-dev/broker.sock 测试机 工具 status
+```
+
+The broker serves one client at a time. Finish the CLI checks before opening Codex. Install the updated Skill and register this entry in a separate development session.
+
+```toml
+[mcp_servers.runporter_dev]
+command = "/opt/runporter/bin/runporter"
+args = ["mcp", "--ssh-dev", "502", "/var/run/rp-dev/broker.sock"]
+tool_timeout_sec = 160
+```
+
+```text
+$runporter SSH development list devices
+$runporter SSH development lab-win 计算器 build, fix the error, run tests and review all changes
+$runporter SSH development lab-win 工具 check Git status
+```
+
+- Empty `runporter_dev_projects` arguments only list devices. Supply both device and project to select. Switching or five minutes of inactivity invalidates the old selection. Switching during a task is refused. `runporter_dev_doctor` checks the checkout and tools. `runporter_dev_run` takes only registered tasks. Executables use fixed argument arrays and a separate working directory without shell interpolation.
+- Windows tasks inherit only allowlisted environment variables. Verify the .NET SDK and NuGet restore under the dedicated account. For an initial offline build, use a project without external packages and set `<packageSources><clear /></packageSources>` in a protected `NuGet.Config`. Keep personal NuGet credentials out of this account.
+- Every `patch` requires a matching `read` and a project-wide `diff`. Only tracked, regular non-executable text files can be edited. Common build entry points and files named in task arguments are protected. Unexpected changes, staged edits, new non-ignored files or deletions produce `dev-review-required`. The owner must inspect them locally. Never report a clean diff after a refusal. Git-ignored files and paths outside the checkout are outside the report. Task output retains bounded tails. Check `exitCode`, `stderr` and `truncated`.
+- Tasks default to 120 seconds with a maximum of 900. A remote process can survive disconnect, timeout or revocation. Unknown outcomes leave `dev-pending.json` and block further work across restarts. The owner must stop the affected services and verify processes, the entire Git status and artifacts. Only then use `runporter dev resolve` on the broker or `runporter dev-host --resolve` on the device where a marker exists. Restart the services without replaying writes.
+- Investigate changes to policy, tools or HEAD. Restart the endpoint, run `runporter dev update lab < reviewed.json` and restart the broker. A different host or account needs fresh pairing. To revoke, stop the endpoint and broker, remove the device grant, run `runporter dev remove lab` to delete broker settings and the private key, then remove the Codex entry.
+
 ## Switch projects
 
 `runporter profile list` shows local bindings. `runporter profile use app` changes the CLI default. `--profile` selects one invocation. You can also [select by local directory](docs/runporter-workspaces.md#按项目选择入口).
@@ -163,13 +281,13 @@ The baseline contains source text. It accepts up to 16 UTF-8 files, 128 KiB each
 - **One workspace**. Each binding requires an explicit `--root` for the default directory. Each `--project NAME=PATH` starts at the workspace root. Chinese and English names are supported. `bind` replaces the entire mapping. Choose `.` only when the entire workspace is intended.
 - **Multiple workspaces**. For another authorized profile run `runporter skill bind api --root src`, change the arguments to `["mcp", "--skill", "app,api"]` and open a new session. Switch with `$runporter api List files` and `$runporter app Search for timeout` without changing the CLI default.
 - **Selection lifetime**. `devices({})` lists endpoints only. Select a single verified match with `{"target":"工作机","project":"文档"}`. Send its `selection` and workspace-relative paths including `root` on file calls. Reselect after discovery, project changes, five minutes, reconnection or configuration changes. Ambiguity, unavailable endpoints and missing or removed mappings prevent selection. There is no fallback to the workspace root.
-- **Isolation**. Every operation rechecks private settings in the caller’s `RUNPORTER_HOME` (default `~/.runporter`). `runporter skill unbind app` clears the mapping. Also update the startup list when removing an endpoint permanently. A recreated profile needs a fresh binding and MCP restart. Skill mode excludes tasks and patches. Separate accounts and grants on both peers enforce isolation between projects. Aliases cannot revoke other clients’ existing permissions.
+- **Isolation**. Every operation rechecks private settings in the caller’s `RUNPORTER_HOME` (default `~/.runporter`). `runporter skill unbind app` clears the mapping. Also update the startup list when removing an endpoint permanently. A recreated profile needs a fresh binding and MCP restart. The restricted `--skill` entry excludes tasks and patches. Separate accounts and grants on both peers enforce isolation between projects. Aliases cannot revoke other clients’ existing permissions.
 
 ## Security
 
 - **Start with synthetic data.** This version is for controlled environments. The service defaults to loopback. Use trusted forwarding or explicitly opt in to direct, certificate-pinned WSS. Give callers only the request endpoint. Keep approvals, administration and device credentials separate. See [account isolation](docs/runporter-access.md) and the [permission matrix](docs/runporter-permissions.md).
 - **Limit access to sensitive data.** A host may send file contents and task output to a model provider. MCP caps each response at 64 KiB. Repeated requests can still retrieve an entire authorized file.
-- **Save drafts before disconnecting.** Sessions sharing an endpoint share the in-memory draft. Disconnecting, going offline or reloading permissions discards it. The device owner should review or export changes first. If a device is lost, [revoke its enrollment](docs/runporter-headless.md#调用降权与撤销).
+- **Save drafts before disconnecting.** Sessions sharing an endpoint share the in-memory draft. By default, disconnecting, going offline or reloading permissions discards it. The device owner should review or export changes first. Check local retention when using [encrypted recovery](docs/runporter-workflows.en.md#recovery). SSH edits persist directly in the development copy. If a device is lost, [revoke its enrollment](docs/runporter-headless.md#调用降权与撤销).
 
 ## Origins and license
 

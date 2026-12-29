@@ -1,3 +1,4 @@
+import { desktopStatus } from '../bin/skill-mcp.ts';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
@@ -375,3 +376,10 @@ test(
     });
   },
 );
+
+test('desktop preflight distinguishes missing caller and workspace grants and never claims consent', () => {
+  assert.equal(desktopStatus(false, true), 'caller-disabled');
+  assert.equal(desktopStatus(true), 'workspace-disabled');
+  assert.equal(desktopStatus(true, false), 'workspace-disabled');
+  assert.equal(desktopStatus(true, true), 'requires-project-and-owner-approval');
+});

@@ -4,6 +4,7 @@ import { present } from '../src/presenter.ts';
 import { workflowCli, workflowUsage } from './workflows.ts';
 import { windowsCli } from '../src/windows.ts';
 import { profilesCli, profilesUsage, selectProfile } from './profiles.ts';
+import { devCli, devUsage } from './dev.ts';
 import { skillCli, skillUsage, skillRegistry } from './skill.ts';
 import { mcp, mcpUsage } from './mcp.ts';
 import { migrateProfile } from '../src/profile.ts';
@@ -52,6 +53,7 @@ if (
     'draft-diff',
     'draft-export',
     'windows-doctor',
+    'dev-host',
   ].includes(command)
 ) {
   console.error('Windows supports the device and isolated worker roles only.');
@@ -91,7 +93,7 @@ if (named !== undefined && !caller) {
   console.error(profilesUsage);
   process.exit(2);
 }
-const skillMode = command === 'mcp' && uid === '--skill';
+const skillMode = command === 'mcp' && (uid === '--skill' || uid === '--ssh-dev');
 if (skillMode && named !== undefined) {
   console.error(mcpUsage);
   process.exit(2);
@@ -186,6 +188,23 @@ if (command === 'windows-builder' || command === 'windows-worker' || command ===
   } catch {
     console.error('Screen not shared');
     process.exitCode = 1;
+  }
+} else if (command === 'dev-host') {
+  try {
+    await (await import('./dev-host.ts')).devHost(process.argv.slice(3));
+  } catch (error) {
+    console.error(error instanceof FileFault ? error.code : 'dev-host-failed');
+    process.exitCode = 2;
+  }
+} else if (command === 'dev') {
+  try {
+    const result = await devCli(process.argv.slice(3));
+    display(result);
+    if ('error' in result) process.exitCode = 1;
+  } catch (error) {
+    console.error(error instanceof FileFault ? error.code : 'dev-config-error');
+    console.error(devUsage);
+    process.exitCode = 2;
   }
 } else if (command === 'skill') {
   try {
@@ -325,6 +344,7 @@ function displayHelp() {
       draftUsage,
       profilesUsage,
       skillUsage,
+      devUsage,
       fileUsage,
       commandUsage,
       workflowUsage,

@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { compilePolicy, grant, type Effect, type PolicyScope } from './policy.ts';
 
 export const maxBytes = 1024 * 1024;
-export const fileCapabilityVersion = 11;
+export const fileCapabilityVersion = 12;
 export const maxPatchedBytes = 8 * maxBytes;
 export const maxDiffBytes = 65536;
 export const sha256 = (data: Uint8Array | string) =>
@@ -255,6 +255,71 @@ const windowsTool = z
 const fixedProgram = z.union([program.refine((p) => p.startsWith('/')), windowsTool]);
 // Custom editor paths are used only by the Windows owner during import.
 // Grants contain version selectors and hashes, never paths or extra flags.
+const assemblyName = z
+  .string()
+  .regex(/^[A-Za-z_][A-Za-z0-9_.-]{0,95}$/)
+  .refine((s) => !s.endsWith('.'));
+const unityGraph = z
+  .strictObject({
+    defines: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,95}$/)).max(128),
+    definitions: z
+      .array(z.strictObject({ path: relative, sha256: digest }))
+      .min(1)
+      .max(128),
+    modules: z
+      .array(
+        z.strictObject({
+          name: assemblyName,
+          roots: z.array(relative).min(1).max(64),
+          references: z.array(assemblyName).max(64),
+          libraries: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_.-]{0,95}\.dll$/)).max(64),
+          unsafe: z.boolean(),
+          noEngine: z.boolean(),
+        }),
+      )
+      .min(1)
+      .max(64),
+  })
+  .refine((g) => {
+    const seen = new Set<string>(),
+      roots = new Set<string>();
+    for (const m of g.modules) {
+      if (
+        [...seen].some((n) => n.toLowerCase() === m.name.toLowerCase()) ||
+        !m.references.every((r) => seen.has(r))
+      )
+        return false;
+      seen.add(m.name);
+      for (const root of m.roots) {
+        const k = root.toLowerCase();
+        if (roots.has(k) || k === '.') return false;
+        roots.add(k);
+      }
+    }
+    const pins = new Set(g.definitions.map((d) => d.path));
+    if (pins.size !== g.definitions.length || roots.size > 64) return false;
+    for (const path of pins) {
+      const dir = path.slice(0, path.lastIndexOf('/'));
+      if (!path.includes('/') || !roots.has(dir.toLowerCase())) return false;
+      if (path.endsWith('.asmdef.meta')) {
+        if (!pins.has(path.slice(0, -5))) return false;
+        continue;
+      }
+      if (path.endsWith('.asmdef')) {
+        if (!pins.has(path + '.meta')) return false;
+      } else if (!path.endsWith('.asmref')) return false;
+    }
+    return g.modules.every((m) =>
+      m.roots.every(
+        (root, i) =>
+          [...pins].filter((p) => p.slice(0, p.lastIndexOf('/')) === root && !p.endsWith('.meta'))
+            .length === 1 &&
+          [...pins].some(
+            (p) => p.slice(0, p.lastIndexOf('/')) === root && p.endsWith(i ? '.asmref' : '.asmdef'),
+          ),
+      ),
+    );
+  });
 const csharp = z
   .discriminatedUnion('target', [
     z.strictObject({
@@ -269,6 +334,7 @@ const csharp = z
       version: z.string().regex(/^[0-9]{4}\.[0-9]{1,2}\.[0-9]{1,3}f[0-9]{1,2}$/),
       langVersion: z.enum(['7.3', '8.0', '9.0']).optional(),
       referenceSet: digest.optional(),
+      graph: unityGraph.optional(),
       sha256: digest,
     }),
   ])
@@ -276,6 +342,13 @@ const csharp = z
 const buildOptions = {
   programSha256: digest.optional(),
   csharp: csharp.optional(),
+  editor: z
+    .strictObject({
+      mode: z.enum(['editmode', 'player']),
+      version: z.string().regex(/^[0-9]{4}\.[0-9]{1,2}\.[0-9]{1,3}f[0-9]{1,2}$/),
+      template: digest,
+    })
+    .optional(),
   diskLogs: z.literal(true).optional(),
   snapshot: z
     .strictObject({
@@ -289,6 +362,7 @@ const buildOptions = {
 };
 export const commands = z.strictObject({
   platform: z.enum(['linux', 'darwin', 'win32']).optional(),
+  recovery: z.literal(true).optional(),
   darwinWorktree: z.literal(true).optional(),
   protectedPaths: protectedList.optional(),
   patchPaths: protectedList.optional(),
@@ -518,6 +592,29 @@ export function filePolicy(
     'unsafe-windows-policy',
   );
   for (const task of Object.values(enabled?.tasks ?? {})) {
+    if (task.editor)
+      requireFile(
+        commandPlatform === 'win32' &&
+          !task.csharp &&
+          task.program.endsWith('/Unity.exe') &&
+          task.entryPaths === 'inline' &&
+          task.cwd === '.' &&
+          task.args.length === 0 &&
+          task.snapshot?.inputs?.every(
+            (p) => p.startsWith('Assets/RunPorter/') || p === 'Assets/RunPorter',
+          ),
+        'invalid-task',
+      );
+    if (task.csharp?.target === 'unity' && task.csharp.graph) {
+      const g = task.csharp.graph;
+      for (const d of g.definitions) checkWindowsPath(d.path);
+      requireFile(
+        !!task.csharp.referenceSet &&
+          JSON.stringify(g.modules.flatMap((m) => m.roots)) ===
+            JSON.stringify(task.snapshot?.inputs),
+        'invalid-task',
+      );
+    }
     if (task.csharp)
       requireFile(
         commandPlatform === 'win32' &&
@@ -534,7 +631,7 @@ export function filePolicy(
           !!task.programSha256 &&
           !!task.snapshot &&
           !task.toolchain &&
-          !task.diskLogs &&
+          (!task.diskLogs || enabled?.recovery) &&
           !task.outputs.length &&
           !!task.entryPaths,
         'invalid-task',
@@ -577,6 +674,7 @@ export function filePolicy(
   requireFile(Number.isSafeInteger(revision) && revision > 0, 'revision');
   const workspace = absolute.parse(roots.workspace);
   const windows = roots.windows === true;
+  requireFile(!enabled?.recovery || (windows && patches), 'invalid-task');
   const views = inspections.optional().parse(viewConfig);
   if (views?.presenter)
     requireFile(
@@ -809,6 +907,7 @@ export function filePolicy(
       config = {
         program: task.program,
         ...(task.programSha256 ? { programSha256: task.programSha256 } : {}),
+        ...(task.editor ? { editor: task.editor } : {}),
         ...(task.csharp ? { csharp: task.csharp } : {}),
         args: [...task.args],
         cwd: task.cwd,
@@ -880,6 +979,7 @@ export function filePolicy(
     windows,
     worktree,
     isolatedPatches: !!patches,
+    recovery: !!enabled?.recovery,
     operation,
     views,
     identity: Object.freeze(identity),

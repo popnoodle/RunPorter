@@ -290,6 +290,7 @@ test(
           blocks: [{ path: 'a', start: 1, lines: ['test', 'extra'] }],
         },
       ],
+      [run, { ...executed, editorReport: { mode: 'editmode', passed: 1, sha256: digest } }],
       [run, { ...executed, logId: randomUUID() }],
       [run, { ...executed, manifest: sha256('other build') }],
       [run, { ...executed, draftRevision: randomUUID() }],

@@ -15,6 +15,13 @@ internal sealed class Tree : IDisposable
     internal enum StateAccess { Inspect, Read, Database }
     internal SafeFileHandle ToolFile(string name) =>
         Child(pins[^1], name, prefix[2..] + "\\" + name, read: true, directory: false);
+    internal SafeFileHandle ReviewFile(string name) =>
+        Child(pins[^1],name,prefix[2..]+"\\"+name,true,false,share:1,write:true);
+    internal static void SingleFile(SafeFileHandle file) => Check((Describe(file).Attributes&16)==0);
+    internal bool ToolDirectory(string name) {
+        using var handle=Child(pins[^1],name,prefix[2..]+"\\"+name,read:false,directory:false);
+        return (Describe(handle).Attributes & 16)!=0;
+    }
     internal List<string> ToolNames() => List(pins[^1], 2048, true);
     internal SafeFileHandle StateFile(string name, StateAccess mode) =>
         Child(pins[^1], name, prefix[2..] + "\\" + name,
@@ -51,7 +58,7 @@ internal sealed class Tree : IDisposable
     }
 
     static unsafe SafeFileHandle Child(SafeFileHandle parent, string name, string canonical,
-        bool read, bool directory, bool security = false, uint? share = null)
+        bool read, bool directory, bool security = false, uint? share = null, bool write=false)
     {
         Component(name);
         SafeFileHandle file;
@@ -62,7 +69,7 @@ internal sealed class Tree : IDisposable
                 Name = &n, Attributes = 0x1000 }; // OBJ_DONT_REPARSE
             IntPtr* status = stackalloc IntPtr[2];
             // FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT
-            int result = NtCreateFile(out file, (read ? 0x100081u : 0x100080u) | (security ? 0x20000u : 0), ref attr, status,
+            int result = NtCreateFile(out file, (write ? 0x100083u : read ? 0x100081u : 0x100080u) | (security ? 0x20000u : 0), ref attr, status,
                 IntPtr.Zero, 0, share ?? (read && !directory ? 1u : 3u), 1, 0x200020, IntPtr.Zero, 0);
             GC.KeepAlive(parent);
             if (result != 0) throw new InvalidDataException((uint)result switch

@@ -16,9 +16,9 @@ export const profilesUsage = [
   'runporter profile list | use <name> | remove <name>',
   'runporter --profile <name> <request-command> ...',
 ].join('\n');
-const name = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/);
+export const profileName = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/);
 const item = z.strictObject({
-  name,
+  name: profileName,
   instance: z.uuid().optional(),
   uid: z.int().refine(validUid),
   socket: z.string().refine(isAbsolute),
@@ -26,7 +26,10 @@ const item = z.strictObject({
   workspace: z.string().min(1),
   directory: z.string().refine(isAbsolute).optional(),
 });
-const schema = z.strictObject({ current: name.optional(), profiles: z.array(item).max(128) });
+const schema = z.strictObject({
+  current: profileName.optional(),
+  profiles: z.array(item).max(128),
+});
 export type Profile = z.infer<typeof item>;
 export const mappingName = (p: Profile) =>
   'skill-' + sha256(p.instance ? JSON.stringify([p.name, p.instance]) : p.name) + '.json';

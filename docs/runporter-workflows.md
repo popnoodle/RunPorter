@@ -2,7 +2,7 @@
 
 [English](runporter-workflows.en.md) · [首页](../README.md) · [账号隔离](runporter-access.md) · [Windows 只读起步](runporter-windows.md)
 
-这一版的文件能力版本为 11。服务、设备和其他工作区必须使用配套版本。先在独立目录演练，备份旧程序和配置，再同时升级两端。回环直连的只读配置可以原样保留。升级程序不会自动授权补丁、构建、桌面或对外监听。以下示例使用合成项目。 非回环直连、代理或旧版 HTTP 预览配置需按第 4 节迁移并在两端递增同一修订号。
+这一版的文件能力版本为 12。服务、设备和其他工作区必须使用配套版本。先在独立目录演练，备份旧程序和配置，再同时升级两端。回环直连的只读配置可以原样保留。升级程序不会自动授权补丁、构建、桌面或对外监听。以下示例使用合成项目。 非回环直连、代理或旧版 HTTP 预览配置需按第 4 节迁移并在两端递增同一修订号。
 
 ## 1. 安装、登记与自启
 
@@ -69,7 +69,7 @@ Windows 无人登录场景使用包内 `windows\Startup.ps1`，每个账号单�
 3. 设备端 `account` 保留 `mode: "windows-readonly"`、文件 SID 和管道名，增加 `"builder": {"sid":"构建账号完整 SID","pipe":"runporter-build-demo"}`。文件进程始终只读。使用第 1 节的计划任务，先启动文件和构建进程，再启动设备。构建账号需要独立的非交互登录。若窗口站属于交互桌面或其他登录会话，预检会拒绝构建。
 
 4. 同一服务的调用账号使用 `runporter --profile demo mcp --allow-patch --task compile --background`。不要追加到 `mcp --skill`。先读取文件和 `version`，用 `apply_patch` 传入匹配版本与单文件差异，把 `return 1` 改为 `return`。用刚返回的 `draftRevision` 启动 `job_start`，查看 `job_log` 和 `job_status`，失败后用 `task_log` 读取诊断。补丁修回 `return 2`，用新修订号重跑，确认退出码 0 和源文件仍为 `return 1`。篡改参数、错误版本、越界路径和构建入口应拒绝。命名脚本或配置必须放进 `entryPaths`，只有无脚本入口的固定参数才使用 `inline`。
-5. 草稿仅保存在当前设备连接的内存里。切换连接会失效。每轮从授权输入和当前草稿创建新副本。任务不回写输出。Windows 使用独立 SID、双向校验的本机管道、固定程序哈希、无网络能力的 AppContainer 及受限 Job Object。不能给构建账号额外的工作区或密钥访问权。不要把账号权限、工具自身的安全性和沙箱视为等价保障。
+5. 默认草稿只保存在当前设备连接的内存里。需要跨连接恢复时见下文。每轮从授权输入和当前草稿创建新副本。任务不回写输出。Windows 使用独立 SID、双向校验的本机管道、固定程序哈希、无网络能力的 AppContainer 及受限 Job Object。不能给构建账号额外的工作区或密钥访问权。不要把账号权限、工具自身的安全性和沙箱视为等价保障。
 
 构建账号独立加载本地策略。设备、调用主体、工作区、修订号、策略摘要、任务名和完整命令必须一致，管道才会传送快照。构建端再次检查文件清单摘要、输入路径、排除项及配额。更新策略后重启对应构建进程。审批和两端构建审计记录的是构建账号的完整 SID。
 
@@ -109,7 +109,83 @@ if ($LASTEXITCODE -ne 0) { throw 'Unity reference import failed' }
 
 **其他配置。** 默认 Unity Hub 路径可省略 `--unity-root` 和 `--builder-sid` 两项。新生成的 Unity 策略支持显式 `7.3`、`8.0` 或 `9.0`，默认按版本年份从 2022 起选 9.0，之前选 7.3。旧策略缺少该字段时保持 7.3。普通 C# 使用 `& $dotnet $helper csharp-plan 8.0.408 net8.0 8.0.15`，最后一个参数为本机引用包版本。普通模式使用 C# 12，测试时换成不依赖 Unity 的源码。
 
-**构建范围。** 固定 Roslyn 将选中的 C# 源文件编译成单个临时类库。构建器自行生成响应文件，忽略项目提供的响应文件、分析器、MSBuild 脚本和二进制引用。它不解析 asmdef、包依赖或平台宏，不启动 Editor 或打包 Player。完整 Editor 的许可和导出流程需另行验收。独立回归可使用 `verify-build.mjs`，任务名为 `compile`，输入包含 `Unit.cs`，额外加入 `Scripts`、`test.rsp` 和 `test.dll` 可验证特殊文件名和非源码拒绝。管理员可以在一次性安装中用源码仓库的 `apps/runporter/test/windows/unity.ps1` 测试导入，参数为 `-Helper $helper -Editor 'D:\Toolchains\CustomEditor' -BuilderSid $builderSid`。
+**构建范围。** 默认 Roslyn 将选中的 C# 源文件编译成单个临时类库。构建器自行生成响应文件，忽略项目提供的响应文件、分析器、MSBuild 脚本和二进制引用。程序集计划和 Editor 任务需要单独配置。独立回归可使用 `verify-build.mjs`，任务名为 `compile`，输入包含 `Unit.cs`，额外加入 `Scripts`、`test.rsp` 和 `test.dll` 可验证特殊文件名和非源码拒绝。管理员可以在一次性安装中用源码仓库的 `apps/runporter/test/windows/unity.ps1` 测试导入，参数为 `-Helper $helper -Editor 'D:\Toolchains\CustomEditor' -BuilderSid $builderSid`。
+
+<a id="unity-modules"></a>
+
+### 按程序集编译
+
+在独立工作副本准备源码，主仓库保持只读。由所有者在本地列出参与构建的定义文件、引用文件和嵌套的排除边界，保存为 `C:\Policies\modules.json`。例中 `Game` 引用 `Core` 和已审阅的外部程序集 `Support`。`Core.asmref` 将 `Extra` 目录并入 `Core`。按实际情况替换文件，保留每个 `.asmdef` 旁的 `.meta`。用可信的静态副本生成计划。不要在项目可写目录保存授权文件。
+
+```json
+{
+  "target": "Game",
+  "platform": "WindowsStandalone64",
+  "defines": ["UNITY_STANDALONE_WIN", "UNITY_2022_3_OR_NEWER"],
+  "files": ["Core/Core.asmdef", "Extra/Core.asmref", "Game/Game.asmdef"],
+  "external": { "Support": "Support.dll" }
+}
+```
+
+```powershell
+$modules = node windows/unity-plan.mjs 'D:\Demo' 'C:\Policies\modules.json' | ConvertFrom-Json
+if ($LASTEXITCODE) { throw 'Assembly selection failed' }
+$task = & $dotnet $helper csharp-plan 8.0.408 unity 2022.3.12f1 `
+    --unity-root 'D:\Toolchains\CustomEditor' --builder-sid $builderSid `
+    --api unity-4.8 --lang-version 9.0 --libraries 'C:\Policies\ApprovedDlls' | ConvertFrom-Json
+if ($LASTEXITCODE) { throw 'Import failed' }
+$task.csharp | Add-Member -NotePropertyName graph -NotePropertyValue $modules.graph
+$task | Add-Member -NotePropertyName snapshot -NotePropertyValue $modules.snapshot
+$task | ConvertTo-Json -Depth 16
+```
+
+- 将结果合并进 `compile` 任务，替换旧的 `snapshot`，补齐前例中的资源限制、隔离与网络字段。所有者逐一核对 `graph.modules` 的名称、源码根、依赖、`unsafe`、`noEngine`、库和平台符号。单独指定 `patchPaths`。更新三处策略并递增修订号。计划固定参与编译的程序集定义、对应的 `.meta` 和 `.asmref` 的路径与摘要。设备本地校验，构建器仅接收脚本。若新增嵌套定义、定义缺失或摘要变化触发 `assembly-drift`，请重新生成计划并审阅三处授权。旧版程序集计划需重新生成。
+- 按工程实际引用选择 API。`--api unity-4.8` 从 `Data\UnityReferenceAssemblies\unity-4.8-api` 读取框架，默认 `mono-4.7.1`。仅看 `TargetFrameworkVersion` 可能选错。无外部 DLL 时删去 `--libraries` 和 `external`。库目录只能放经过独立审阅的 DLL。摘要覆盖导入内容，只有 `libraries` 列出的额外库传给相应程序集。
+- 解析名称、GUID、`asmref`、平台包含与排除规则、定义约束和预编译引用。不自动解析包管理器、`versionDefines` 或任意 MSBuild 目标。缺少依赖、循环或不匹配的平台会阻止生成。目标与依赖合计最多 64 个程序集、64 个输入根。单次快照仍限 8192 项和 64 MiB。超限时按模块拆任务，或由所有者预编译并单独核准稳定依赖。
+- 固定构建进程按授权、源文件内容和依赖摘要缓存成功的中间 DLL，最多 64 项、总计 64 MiB、每项 16 MiB。末级目标始终编译。进程退出清空缓存。隔离副本实测覆盖首次 `CS0117` 引用错误、切换正确 API、两文件修复 `CS0029`、重启后重编和 Git 反向应用。
+
+**版本 12 验收记录**
+
+- 本机 Codex 通过临时 MCP 对 Windows 真实模块的隔离副本打了两次补丁。固定任务先返回 `CS0029`，用 `task_log` 定位后修复，第二次退出码为 0。重启设备和文件进程后，草稿与历史日志恢复，再次编译成功。另一次包含 4,000 条警告的任务可分别检索首尾诊断。
+- 非交互 Codex 可能因为无法显示审批而取消调用。本次只为临时测试 MCP 的 `runporter_apply_patch` 和 `runporter_job_start` 提供会话级调用授权。正式只读 Skill 保持原样。多人或长期使用时按实际需要配置审批。
+- 原生测试用三个合成程序集和模拟编译输出检查缓存失效。真实模块测试只覆盖一个目标程序集。应用和反向撤回在独立的 Git 测试副本完成，未发布到原项目。
+
+<a id="unity-editor"></a>
+
+### 独立 Editor 任务（实验性）
+
+Editor 会执行工程代码。只在独立测试工作区审批这类任务。使用受保护的 `C:\Program Files` 编辑器和专用的标准构建账号。确认该账号在禁网、非交互环境中可以正常使用许可。不要复制个人许可、用户配置、令牌或签名凭据。引用导入支持的用户可写路径不能用作 Editor 启动路径。
+
+安装管理员在 `windows\out\EditorProject` 放置审阅过的离线小型模板，包含 `Assets`、`Packages\manifest.json`、`ProjectSettings\ProjectVersion.txt` 以及适用的测试程序集、离线包和已启用的构建场景。版本首行需匹配。排除 `Library`、链接、隐藏的点文件和原项目凭据。模板最多 8192 项、64 MiB。预留 `Assets/RunPorter` 给隔离的脚本输入。模板、脚本及设置只读。预先生成资源元数据和包锁文件。写入限于临时目录、输出和工程的 `Library`、`Temp`、`Logs`、`obj`、`UserSettings`。如果 Editor 需要改写受保护输入，请停用该任务。
+
+EditMode 还需要在模板根目录放置 `RunPorterTests.txt`。用 UTF-8 逐行列出预期 XML 的 `test-case` 完整 `fullname`，如 `Demo.Tests.MathTests.Add`。清单参与模板摘要，不复制给工程。更新用例后重新运行 `editor-plan` 并更新授权。
+
+```powershell
+$exe = 'C:\Program Files\Unity\Hub\Editor\2022.3.12f1\Editor\Unity.exe'
+& $dotnet $helper editor-plan $exe 2022.3.12f1 editmode
+& $dotnet $helper editor-plan $exe 2022.3.12f1 player
+```
+
+分别把结果合入两个固定任务，`snapshot.inputs` 设为 `["Assets/RunPorter"]`，沿用 `args: []`、`outputs: []`、`network: "none"` 和强制隔离。只传递 `.cs`。模板和程序摘要在预检、启动时检查。不要让 MCP 传入方法名、参数或输出路径。为临时盘另设系统配额。
+
+- `editmode` 使用 BatchMode 和 EditMode，成功要求进程退出码 0、XML 总数与非空清单相符，全部通过且无重复、遗漏或额外用例。通过独立于日志的 `editorReport` 查看用例数和摘要。报告仍来自工程运行环境。
+- `player` 仅生成 Windows x64。校验 x64 PE 类型、`Game_Data/globalgamemanagers` 和输出范围，等待沙箱回收并再次检查取消与超时。成功时通过 `editorReport` 返回 ZIP 文件名和摘要，保存到构建账号私有的 `%USERPROFILE%\.rp-player-exports`。目录限 1 GiB，每次预留 512 MiB，输入最多 500 MiB。由本地所有者核对任务返回的 ZIP 摘要并手动交付。将产物视作未受信任代码。
+- 缺失或无效结果返回 126，已回收的超时任务返回 124。实测受保护的 Editor 因构建账号没有可用许可而超时。合成测试覆盖报告检查、ZIP 校验和无效结果拒绝。真实 EditMode 通过和 Player 生成尚未验收。
+
+<a id="recovery"></a>
+
+### 加密恢复与多文件审阅
+
+Windows 隔离工作区可在 `commands` 中设 `"recovery": true`，在所需的固定任务中另设 `"diskLogs": true`，更新三方策略。默认关闭。设备使用当前用户 DPAPI 保护密钥，草稿和日志加密存于锁定的 `recovery.sqlite`，绑定策略、物理根和执行身份。草稿内存与落盘期限均为最后保存后 24 小时，重连和重启不会续期。各程序集共享带编译阶段及缓存标记的任务日志。每任务每流最多保留末尾 8 MiB，日志合计最多 16 条、32 MiB，最多 24 小时。超额时淘汰旧日志。恢复失败不能放宽权限或忽略原文件冲突。
+
+重连后用原 `jobId` 调用 `job-status`。服务端保留最近 128 条映射，最长 24 小时。`recovered: true` 表示查到历史记录。使用 `task-log` 和返回的 `logId` 过滤历史日志。旧任务不能重新取消，结果未知时先核对回执，不自动重跑。
+
+```powershell
+node bin/runporter draft-status demo
+node bin/runporter draft-export demo --draft-revision $revision --output "$env:RUNPORTER_HOME\changes.patch"
+```
+
+省略路径导出同一草稿的所有变更，最多 32 个文件、48 MiB 差异，本地审阅原文件合计限 32 MiB。由开发者核验传输摘要，使用下节 `review-patch` 命令。在干净的独立 Git 副本中逐项核对完整差异后一次确认。索引加锁并一次发布，Windows 辅助程序先持有全部文件的独占写句柄。回滚只还原仍与本轮写入一致的文件。若出现 `check-review-pending`，停止重试，按 `.git/runporter-review.pending` 的提交与前后摘要核对工作区和索引，保留其他人的修改，确认恢复后再移除标记。多个物理文件依次更新，无法保证断电时的原子性。避免同时编辑。应用后可用同一补丁加 `--reverse` 撤回整组改动。
 
 **其他原生任务。** 已实测 Go、MSVC 单文件编译、Node 脚本和无外部依赖的离线 `dotnet build`。Node 主脚本可在所有者审阅的固定参数中使用 `--preserve-symlinks-main --preserve-symlinks`，脚本路径必须列入 `entryPaths`。完整项目构建可能执行项目定义的步骤，应作为独立任务审批。不要给构建账号复制登录凭据、开放用户桌面或网络。已确认进程树退出的超时任务返回 124，并保留受限日志。
 
@@ -125,9 +201,9 @@ runporter --profile demo task-log desk demo compile "$LOG_ID" --tail 50
 
 发出 `job-cancel` 后查看 `job-status`。`cancelling` 表示正在等待设备回执。Windows 构建端等待 Job Object 中的进程全部退出、输出流结束和 AppContainer 清理成功后，才确认 `cancelled`。没有可靠回执时显示 `unknown`。用请求 ID 核对审计记录，避免重复运行。
 
-没有草稿时省略修订号。只允许没有回写产物的固定任务。`job-log` 每流最多 4 KiB，适合轮询。`jobId` 用于当前任务，`logId` 用于最终日志。每个调用入口最多两个未结束请求，保留最近 16 个任务，完成十分钟后过期。执行器可能更早返回忙。重连、撤权、服务重启后旧 ID 不可继续使用，任务不自动重放。固定任务配置上限为 3600 秒、8192 MiB，快照最多 8192 项、64 MiB，所有工作区合计预留 64 MiB。Windows 每流保留最后 256 KiB，累计超过 16 MiB 终止，不支持 `diskLogs`。这些限制不包含工具自行写入临时盘的文件，重型工程要另设系统配额。
+没有草稿时省略修订号。只允许没有回写产物的固定任务。`job-log` 每流最多 4 KiB，适合轮询。`jobId` 用于当前任务，`logId` 用于最终日志。每个调用入口最多两个未结束请求，保留最近 16 个任务，完成十分钟后过期。执行器可能更早返回忙。默认重连、撤权、服务重启后旧 ID 不可继续使用，任务不自动重放。固定任务配置上限为 3600 秒、8192 MiB，快照最多 8192 项、64 MiB，所有工作区合计预留 64 MiB。Windows 每流保留最后 256 KiB，累计超过 16 MiB 终止，按上文授权后可用 `diskLogs`。这些限制不包含工具自行写入临时盘的文件，重型工程要另设系统配额。
 
-在设备账号本地执行 `draft-status demo`、`draft-diff demo a.go`、`draft-restore demo a.go --draft-revision UUID` 或 `draft-export demo a.go --draft-revision UUID --output C:\Users\rp-device\.runporter-demo\fix.patch`。Windows 导出只能在受保护的设备状态目录独占创建新文件。通过可信交接把单文件补丁、摘要及不包含凭据的已核对设备配置交给开发者。开发者在独立、干净、可信的 Git 副本执行下列命令，核对分支、提交、文件摘要和完整差异后在终端确认。目标须使用普通 `.git` 目录，没有链接或其他修改。应用会暂存。立即撤回可追加 `--reverse`。跨机工具无权触发本地应用。 每次导出一个文件。核对补丁头的设备、工作区、策略修订号、策略摘要及草稿 UUID。旧格式请重新导出。应用前会在临时 Git 索引中确认文件模式和内容摘要，工作区与原索引必须逐字节一致。若索引发布失败，会尝试恢复文件。遇到断电或磁盘故障应先人工核对工作区和暂存区。Git 不在默认安装目录时可由本地审阅者加 `--git D:\Tools\Git\cmd\git.exe` 指定受信任的绝对路径。
+在设备账号本地执行 `draft-status demo`、`draft-diff demo a.go`、`draft-restore demo a.go --draft-revision UUID` 或 `draft-export demo a.go --draft-revision UUID --output C:\Users\rp-device\.runporter-demo\fix.patch`。Windows 导出只能在受保护的设备状态目录独占创建新文件。通过可信交接把变更集、摘要及不包含凭据的已核对设备配置交给开发者。开发者在独立、干净、可信的 Git 副本执行下列命令，核对分支、提交、文件摘要和完整差异后在终端确认。目标须使用普通 `.git` 目录，没有链接或其他修改。应用会暂存。立即撤回可追加 `--reverse`。跨机工具无权触发本地应用。 指定路径可以只导出一个文件。核对补丁头的设备、工作区、策略修订号、策略摘要及草稿 UUID。旧格式请重新导出。应用前会在临时 Git 索引中确认文件模式和内容摘要，工作区与原索引必须逐字节一致。若索引发布失败，会尝试恢复所有相关文件。遇到断电或磁盘故障应先人工核对工作区和暂存区。Git 不在默认安装目录时可由本地审阅者加 `--git D:\Tools\Git\cmd\git.exe` 指定受信任的绝对路径。
 
 ```powershell
 node bin/runporter review-patch C:\Review\device.json demo D:\ReviewCopy C:\Review\fix.patch $sha

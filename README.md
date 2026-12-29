@@ -1,6 +1,6 @@
 # RunPorter
 
-简体中文 · [English](README.en.md) · [快速开始](#快速开始) · [平台支持](#平台支持) · [接入 MCP](#接入-mcp) · [Codex Skill](#codex-skill) · [多项目切换](#多项目切换) · [权限与安全](#权限与安全)
+简体中文 · [English](README.en.md) · [快速开始](#快速开始) · [平台支持](#平台支持) · [接入 MCP](#接入-mcp) · [Codex Skill](#codex-skill) · [SSH 开发](#ssh-开发模式) · [多项目切换](#多项目切换) · [权限与安全](#权限与安全)
 
 **让终端、CI 和 AI 助手按授权访问不同设备上的项目，使用目标设备已有的工具链构建和测试。**
 
@@ -12,8 +12,9 @@ RunPorter 是一个跨设备开发工具。你可以从笔记本检索工作站�
 | 在指定环境里跑构建和测试 | 提前登记任务，按名称运行。用 [`task-log`](docs/runporter-workspaces.md#构建快照和任务日志) 筛选错误或查看末尾几行。 |
 | 让 AI 尝试修复错误 | 允许它对指定文件提交[隔离补丁](docs/runporter-workspaces.md#隔离补丁)，用草稿重新构建，再由设备所有者[审阅和应用](docs/runporter-workspaces.md#本地审阅与交付)。 |
 | 在脚本中传输文件 | 单独授权 CLI [下载、上传或更新文件](docs/runporter-files.md)，写入时可核对原文件摘要。 |
+| 在独立开发机上直接使用 Git 和编译器 | [SSH 开发模式](#ssh-开发模式)使用独立账号和任务，适合可丢弃的开发副本。 |
 
-## 工作方式
+## 受限模式的工作方式
 
 ```text
 终端 / CI / MCP 宿主 → 本机请求套接字 → RunPorter 服务 ← 加密连接 ← 设备端 → 授权工作区
@@ -31,7 +32,7 @@ node apps/runporter/bin/runporter.ts --help
 node --test apps/runporter/test/mcp.test.ts
 ```
 
-连接真实设备时，按以下顺序配置。
+连接受限工作区时，按以下顺序配置。只用 SSH 时，直接看 [SSH 开发模式](#ssh-开发模式)。
 
 1. 在 Linux 或 macOS 上运行 `npm run package:runporter`，使用 `dist/` 下的归档和校验文件在两端安装同一版本。
 2. 根据下表选择配置指南，分配账号、登记设备并核对两端策略。通用步骤见[安装与登记](docs/runporter-headless.md)。
@@ -45,11 +46,17 @@ node --test apps/runporter/test/mcp.test.ts
 | macOS arm64 | 服务端、CLI / MCP、设备端 | 文件读写、隔离补丁、构建与测试 | [构建与修复全流程](docs/runporter-build-guide.md) · [任务隔离](docs/runporter-macos.md) |
 | Windows x64 | 原生设备端，默认只读 | 独立 NTFS 工作区、可选隔离草稿、实验性固定构建和[经确认的窗口共享](docs/runporter-views.md) | [连接 Linux 服务](docs/runporter-windows.md) · [连接 macOS 服务](docs/runporter-mac-windows.md) |
 
-Windows 文件账号始终只读。另一标准账号通过后台任务运行隔离构建。已实测 Go、MSVC、Node、离线 .NET 8 和 [Unity C# 脚本编译](docs/runporter-workflows.md#csharp)。支持从自定义编辑器目录导入引用，已用 Unity 2022.3.12f1 和 C# 9.0 验证编译修复流程。完整 Editor 和 Player 打包尚未验收。其他平台可通过可信远程会话使用服务主机上的 CLI 或 MCP。
+Windows 文件账号始终只读。另一标准账号通过后台任务运行隔离构建。已实测 Go、MSVC、Node、离线 .NET 8 和 [Unity C# 脚本编译](docs/runporter-workflows.md#csharp)。支持从自定义编辑器目录导入引用。已用 Unity 2022.3.12f1 和 C# 9.0 在真实模块的隔离副本验证修改、编译、查错和多文件交付。其他平台可通过可信远程会话使用服务主机上的 CLI 或 MCP。
+
+### Windows 上的 Unity 项目
+
+1. 所有者按[程序集配置](docs/runporter-workflows.md#unity-modules)选择 `asmdef`、`asmref`、目标平台、宏和受信任的 DLL。构建器使用固定 Roslyn，按依赖顺序编译，复用未变化的中间程序集。
+2. 需要跨连接保留草稿和日志时，单独启用[加密恢复与变更集](docs/runporter-workflows.md#recovery)。Codex 只能给指定文件打补丁，开发者在独立 Git 副本审阅和撤回整组改动。
+3. [EditMode 测试与 Windows Player](docs/runporter-workflows.md#unity-editor)是独立的实验任务。需要受保护的编辑器、离线模板和构建账号可用的许可。已验证许可失败时的超时回收，实际测试通过和 Player 生成仍待验收。
 
 ## 后台任务与设备管理
 
-[跨设备配置与验收](docs/runporter-workflows.md)覆盖安装、升级、回滚、自启、多工作区、设备直连和本地交付。此分支使用文件能力版本 11，服务和设备要配套升级。保留只读策略即可沿用现有权限。
+[跨设备配置与验收](docs/runporter-workflows.md)覆盖安装、升级、回滚、自启、多工作区、设备直连和本地交付。此分支使用文件能力版本 12，服务和设备要配套升级。保留只读策略即可沿用现有权限。
 
 | 需求 | 入口 |
 | --- | --- |
@@ -142,6 +149,8 @@ $runporter 工作机 查看 images/icon.png
 | macOS 与 Linux 桌面 | `present-screen` 需要登录用户在本机确认截取与发送，详见[桌面确认](docs/runporter-workflows.md#5-远程辅助)。 |
 | Windows 桌面 | `windows`、`window_capture` 和 `screenshot` 需要额外授权，详见[窗口共享](docs/runporter-views.md)。 |
 
+桌面排查时，`runporter_info.desktop` 返回 `caller-disabled` 表示未启用 `--desktop`，`workspace-disabled` 表示工作区未声明共享。即使已配置，截图仍要校验项目并在设备上预览确认。
+
 ### Git 基线
 
 由项目所有者在受信仓库根目录中导出明确批准的 HEAD 文件。用真实的安装路径和 Git 绝对路径。将输出放在项目外的私有目录，审阅后通过可信渠道交给调用账号。
@@ -156,6 +165,115 @@ runporter skill bind-base app --alias 工作机 --root src --project 文档=docs
 
 基线包含源码，限 16 个 UTF-8 文件、每个 128 KiB、总计 512 KiB。每次查询仍要通过当前文件的授权。仅换行符不同会单列。更换提交后需重新导出。普通 `bind` 或 `unbind` 会移除基线。设备撤权不会删除已交给调用账号的资料。
 
+## SSH 开发模式
+
+在**独立开发副本**上运行选定的 Git、编译和测试操作。正式只读项目继续用 `runporter`。只读会话不要注册 `runporter_dev`，也不要共享开发账号、维护连接或管理权限。
+
+```text
+Codex → 本机 Unix 套接字 → 独立持钥代理 → SSH 子系统 runporter-dev-v1 → 固定任务和 Git 副本
+```
+
+**升级须重新配对。** 旧版 `--ssh-dev lab`、原始 `command`、通用标准输入和普通 SSH Shell 入口已移除。先停止旧进程，撤下旧登录公钥并终止旧会话。使用新的私有目录和密钥，别把新公钥追加进系统 SSH 的 authorized_keys。两端安装同一版[独立包](docs/runporter-headless.md)，Windows 按[原生安装指南](docs/runporter-windows.md)编译辅助程序。
+
+### 1. 分离账号并生成登录密钥
+
+- macOS 或 Linux 上分别使用 Codex 账号（示例 UID 501）和独立代理账号（示例 UID 502）。两个 UID 都须非 root 且互不相同。用 `id -u` 核实各自的 UID。由管理员创建代理拥有的套接字目录，例如 `/var/run/rp-dev`，权限 `0711`。不要让 Codex 写入安装目录、切换到代理身份或使用管理员 SSH 连接。
+- 在**代理账号**的终端设置 `export RUNPORTER_HOME="$HOME/.runporter-dev"`，执行 `runporter dev init lab`。代理私有目录权限为 `0700`，持久化登录私钥为 `0600`。只把 `publicKey` 交给设备所有者，之后可用 `runporter dev public lab` 查看。
+- 设备端用专用标准账号和可丢弃的独立 Git 仓库。先检查它不能访问正式项目、其他用户目录或签名凭据。不同信任等级必须分账号和运行环境。构建和测试仍能运行项目代码，须使用隔离虚拟机或等效系统限制。SSH 任务不继承受限隧道的沙箱、审批、日志和快照。
+
+### 2. 在设备上登记固定任务
+
+由管理员在工程外创建只读的 `dev-host.json`。以下例子假定两个已有 HEAD 的干净 Git 仓库，.NET 的生成目录已在可信基线中忽略。用实际 SID、规范绝对路径和登录公钥替换示例值。Windows 文件及目录应由管理员控制，开发账号仅需读取配置。使用 `windows-doctor` 验证标准账号。程序路径不能位于项目中。
+
+```json
+{
+  "loginKey": "ssh-ed25519 REPLACE_WITH_BROKER_PUBLIC_KEY",
+  "listen": "127.0.0.1",
+  "port": 40222,
+  "account": "S-1-5-21-111-222-333-1001",
+  "projects": [
+    {
+      "name": "计算器",
+      "root": "D:\\Lab\\Calc",
+      "git": "C:\\Program Files\\Git\\cmd\\git.exe",
+      "instructions": "Read Program.cs, build, fix, rebuild, run tests and review the complete diff.",
+      "tasks": [
+        {"name":"read","action":"read","path":"Program.cs"},
+        {"name":"patch","action":"patch","path":"Program.cs"},
+        {"name":"build","action":"run","program":"C:\\Program Files\\dotnet\\dotnet.exe","args":["build","--nologo"],"timeout":120},
+        {"name":"test","action":"run","program":"C:\\Program Files\\dotnet\\dotnet.exe","args":["run","--no-build"]},
+        {"name":"diff","action":"diff"}
+      ]
+    },
+    {
+      "name": "工具",
+      "root": "D:\\Lab\\Tools",
+      "git": "C:\\Program Files\\Git\\cmd\\git.exe",
+      "tasks": [{"name":"status","action":"diff"}]
+    }
+  ]
+}
+```
+
+在 Windows 开发账号终端从安装目录启动。
+
+```powershell
+$env:RUNPORTER_HOME = Join-Path $env:USERPROFILE '.runporter-dev'
+node bin/runporter windows-doctor
+node bin/runporter dev-host 'C:\Program Files\RunPorterDev\dev-host.json'
+```
+
+Linux 和 macOS 把 `account` 改成设备账号的数字 UID，改用当地 Git 和程序的绝对物理路径。在专用账号下设置 `RUNPORTER_HOME`，执行 `runporter dev-host /etc/runporter/dev-host.json`。策略文件及父目录应由 root 管理且不可由组或其他用户写入。
+
+默认只监听回环。跨设备可将 `listen` 设为明确的局域网或私网 IPv4，或通过单独管理的可信回环转发接入。无需修改系统 SSH 服务。端点仅接收专用子系统，拒绝普通命令、Shell、PTY、其他子系统和 SSH 转发。记录启动输出的主机公钥并独立核实。Windows 主机私钥使用当前用户 DPAPI 保护。
+
+### 3. 配对并启动代理
+
+在代理账号下复制审阅后的设备配置作为 `reviewed.json`，保持 `account` 和 `projects` 一致。删除 `loginKey` 和 `listen`，添加 `"host":"127.0.0.1"`、`"hostKey":"ssh-ed25519 已核实的设备主机公钥内容"`、`"aliases":["测试机","lab-win"]`。填入代理实际可达的地址和端口。主机公钥和登录公钥不能混用。
+
+```sh
+runporter dev pair lab < reviewed.json
+runporter dev list
+runporter dev serve 501 /var/run/rp-dev/broker.sock lab
+```
+
+配对需要设备在线。代理核对主机密钥、账号、任务清单和实际工作区身份，固定 Git HEAD。多设备可使用 `lab,other` 名单。拒绝别名冲突、重复或嵌套根、链接和工作区替换。项目选择只在代理已登记的范围内生效。
+
+### 4. 用 CLI 或 Codex 验收
+
+在 **Codex 账号**下执行。先将 `VERSION` 设为读取结果中的 `version`。补丁只接受 UTF-8 的 `@@` 区块，末尾换行，最多 32 KiB，不带文件头或路径。目标文件由任务指定。
+
+```sh
+runporter dev doctor 502 /var/run/rp-dev/broker.sock 测试机 计算器
+runporter dev run 502 /var/run/rp-dev/broker.sock 测试机 计算器 read
+runporter dev run 502 /var/run/rp-dev/broker.sock 测试机 计算器 patch --stdin "$VERSION" < change.hunk
+runporter dev run 502 /var/run/rp-dev/broker.sock 测试机 计算器 build
+runporter dev run 502 /var/run/rp-dev/broker.sock 测试机 计算器 test
+runporter dev run 502 /var/run/rp-dev/broker.sock 测试机 计算器 diff
+runporter dev run 502 /var/run/rp-dev/broker.sock 测试机 工具 status
+```
+
+代理一次只接收一个调用端。完成 CLI 验收后再打开 Codex。安装新版 Skill，在独立开发会话使用以下入口。
+
+```toml
+[mcp_servers.runporter_dev]
+command = "/opt/runporter/bin/runporter"
+args = ["mcp", "--ssh-dev", "502", "/var/run/rp-dev/broker.sock"]
+tool_timeout_sec = 160
+```
+
+```text
+$runporter SSH 开发 列出设备
+$runporter SSH 开发 测试机 计算器 编译，修复报错，运行测试并展示全部差异
+$runporter SSH 开发 测试机 工具 查看 Git 状态
+```
+
+- `runporter_dev_projects` 空参数只列举。选择须同时给出设备和项目，切换或空闲五分钟后旧选择失效。任务执行中禁止切换。`runporter_dev_doctor` 检查项目和工具，`runporter_dev_run` 只接受登记任务。没有命令文本参数，固定程序以参数数组启动，工作目录独立传递。
+- Windows 任务仅继承白名单内的环境变量。使用 .NET 时，在专用账号下验证 SDK 和 NuGet 还原。首次验收可用不依赖外部包的项目，在受保护的 `NuGet.Config` 中设置 `<packageSources><clear /></packageSources>`，确认能离线编译。不要向该账号复制个人 NuGet 凭据。
+- 每个 `patch` 必须配套相同文件的 `read` 和全项目 `diff`。只编辑已跟踪的普通非可执行文本。保护常见构建入口和任务参数中的文件。出现范围外修改、已暂存变更、新增非忽略文件或删除时返回 `dev-review-required`，由所有者在本机检查，不能视为无差异。Git 忽略项和仓库外文件不在差异报告中。任务输出仅返回有界尾部，检查 `exitCode`、`stderr` 和 `truncated`。
+- 执行超时默认 120 秒，最多 900 秒。断线、超时或撤权后远端进程可能仍在运行。若结果未知，保留 `dev-pending.json` 并暂停后续操作，重启也不自动重试。所有者停止相关进程，核对远端进程、完整 Git 状态和产物，确认安全后在有标记的一端执行 `runporter dev resolve`（代理）或 `runporter dev-host --resolve`（设备），再启动服务。
+- 配置、工具或 HEAD 变化后核实原因，重启设备端，用 `runporter dev update lab < reviewed.json` 重新核对，再重启代理。更换主机或账号须重新配对。撤销时先停止设备端和代理，移除设备策略中的授权，再用 `runporter dev remove lab` 删除代理本地配置和密钥，最后移除 Codex 入口。
+
 ## 多项目切换
 
 `runporter profile list` 查看本机绑定，`runporter profile use app` 设置 CLI 默认值。`--profile` 只影响一次调用，也可以[按本地目录选择](docs/runporter-workspaces.md#按项目选择入口)。
@@ -163,13 +281,13 @@ runporter skill bind-base app --alias 工作机 --root src --project 文档=docs
 - **同一工作区**　每次绑定都要用 `--root` 指定默认目录，`--project 名称=路径` 均从工作区根起算。支持中文和英文别名。`bind` 整体替换该 profile 的映射。只有明确希望访问整个工作区时才配置 `.`。
 - **跨工作区**　为另一个已授权 profile 执行 `runporter skill bind api --root src`，将启动参数改为 `["mcp", "--skill", "app,api"]` 并重开会话。随后用 `$runporter api 列出文件` 和 `$runporter app 搜索 timeout` 切换。无需修改 CLI 默认值。
 - **选择有效期**　`devices({})` 只列出入口。用 `{"target":"工作机","project":"文档"}` 选择唯一已验证的入口。文件调用必须同时提交返回的 `selection` 和带 `root` 前缀的工作区相对路径。重新发现、切换、超过五分钟、重连或变更配置后需重新选择。出现歧义、入口不可用、映射丢失或解绑时停止选择，不回退到工作区根。
-- **隔离**　配置保存在调用账号私有的 `RUNPORTER_HOME`（默认 `~/.runporter`），每次操作复核。`runporter skill unbind app` 撤下映射，长期移除须同步更新启动名单。删除再创建 profile 需要重新绑定并重启 MCP。Skill 模式禁用任务和补丁。独立账号和服务端、设备端授权仍是跨项目隔离的基础，项目别名不能撤销其他客户端已有的权限。
+- **隔离**　配置保存在调用账号私有的 `RUNPORTER_HOME`（默认 `~/.runporter`），每次操作复核。`runporter skill unbind app` 撤下映射，长期移除须同步更新启动名单。删除再创建 profile 需要重新绑定并重启 MCP。受限的 `--skill` 入口禁用任务和补丁。独立账号和服务端、设备端授权仍是跨项目隔离的基础，项目别名不能撤销其他客户端已有的权限。
 
 ## 权限与安全
 
 - **先用合成数据验证。** 当前版本用于受控环境。服务默认只监听回环地址。跨机可使用可信转发或显式配置固定证书指纹的 WSS 直连。调用账号只使用请求入口，审批、管理与设备凭据分开保管。详见[身份隔离](docs/runporter-access.md)与[权限矩阵](docs/runporter-permissions.md)。
 - **按数据敏感度授权。** 宿主可能把读取的文件和任务输出发送给模型服务。MCP 单次响应上限为 64 KiB，允许读取的内容可以分次取回。
-- **断开前保留草稿。** 同一入口的会话共享内存草稿。断线、下线或重载授权会丢弃草稿，设备所有者应提前审阅或导出。设备丢失时可[撤销登记](docs/runporter-headless.md#调用降权与撤销)。
+- **断开前保留草稿。** 同一入口的会话共享内存草稿。默认情况下，断线、下线或重载授权会丢弃草稿，设备所有者应提前审阅或导出。启用[加密恢复](docs/runporter-workflows.md#recovery)后还需检查本地保留期限。SSH 开发副本中的改动会直接留在磁盘上。设备丢失时可[撤销登记](docs/runporter-headless.md#调用降权与撤销)。
 
 ## 项目来源与许可
 

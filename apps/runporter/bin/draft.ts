@@ -1,18 +1,15 @@
 // Local device owner only. A reviewed change is never an operation that a
 // tunnel, an approval client or the daemon can ask a worker to publish.
 import { applyPatch, createTwoFilesPatch, parsePatch, reversePatch } from 'diff';
-import fs, {
+import {
   closeSync,
-  fstatSync,
   fsyncSync,
-  ftruncateSync,
   lstatSync,
   openSync,
   realpathSync,
   readFileSync,
   rmSync,
   writeFileSync,
-  writeSync,
 } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -22,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
 import { truncateBgCommandPreview } from '../../../packages/protocol/src/views.ts';
+import { native } from '../src/windows.ts';
 import { draftClient } from '../src/draft-control.ts';
 import {
   FileFault,
@@ -196,7 +194,7 @@ function localOwner<T>(
 async function review(
   diff: Buffer,
   target: string,
-  file: Entry,
+  file: Entry | PatchMeta[],
   revision: string,
   head: z.infer<typeof checkout>,
   reverse = false,
@@ -225,11 +223,13 @@ async function review(
           target,
           branch: head.branch,
           commit: head.commit,
-          path: file.path,
+          files: (Array.isArray(file) ? file : [file]).map(({ path, before, after }) => ({
+            path,
+            before,
+            after,
+          })),
           draftRevision: revision,
           reverse,
-          before: file.before,
-          after: file.after,
           diffSha256: sha256(diff),
         }) + '\n',
       ).toString('base64'),
@@ -315,28 +315,57 @@ export async function reviewPatch([config, workspace, target, file, hash, ...ext
       );
   requireFile(lstatSync(file).isFile() && lstatSync(file).size <= 48 * maxBytes, 'limit');
   const diff = readFileSync(file);
-  const meta = readWindowsPatch(diff, policy, hash);
-  const { head, publish } = prepareWindowsReview(git, target, diff, meta, reverse);
+  const entries = windowsChanges(diff, policy, hash);
+  const meta = entries[0].meta;
+  const { head, publish } = prepareChangeSet(git, target, entries, reverse);
   await review(
     diff,
     target,
-    { ...meta, version: hash, length: diff.length },
+    entries.map((e) => e.meta),
     meta.draftRevision,
     head,
     reverse,
   );
   publish();
-  display({ workspace, draftRevision: meta.draftRevision, path: meta.path, reverse, staged: true });
+  display({
+    workspace,
+    draftRevision: meta.draftRevision,
+    paths: entries.map((e) => e.meta.path),
+    reverse,
+    staged: true,
+  });
 }
 
 // Git only touches an isolated index. The verified bytes and the candidate
 // index are published under Git's exclusive lock after a second validation.
-export function prepareWindowsReview(
+export function windowsChanges(data: Buffer, policy: FilePolicy, hash: string) {
+  requireFile(data.length <= 48 * maxBytes && sha256(data) === hash, 'digest');
+  const entries: { diff: Buffer; meta: PatchMeta }[] = [];
+  const paths = new Set<string>();
+  for (let start = 0; start < data.length;) {
+    const boundary = data.indexOf('\nRunPorter ', start);
+    const diff = data.subarray(start, boundary < 0 ? data.length : boundary + 1);
+    const meta = readWindowsPatch(diff, policy, sha256(diff));
+    const key = meta.path.normalize('NFC').toLowerCase();
+    requireFile(
+      entries.length < 32 &&
+        !paths.has(key) &&
+        (!entries.length || meta.draftRevision === entries[0].meta.draftRevision),
+      'patch-binding',
+    );
+    paths.add(key);
+    entries.push({ diff, meta });
+    start += diff.length;
+  }
+  requireFile(entries.length, 'no-change');
+  return entries;
+}
+export function prepareChangeSet(
   git: string,
   target: string,
-  diff: Buffer,
-  meta: PatchMeta,
+  entries: { diff: Buffer; meta: PatchMeta }[],
   reverse = false,
+  invoke = native,
 ) {
   const gitDir = join(target, '.git');
   const index = join(gitDir, 'index');
@@ -374,8 +403,7 @@ export function prepareWindowsReview(
         },
       },
     );
-  const path = join(target, meta.path);
-  function verifyIndex(candidate: string, bytes: Buffer) {
+  function verifyIndex(meta: PatchMeta, candidate: string, bytes: Buffer) {
     const hash = run(['hash-object', '--no-filters', '--stdin'], bytes).trim();
     const row = run(['ls-files', '--stage', '-z', '--', meta.path], undefined, candidate);
     requireFile(
@@ -387,22 +415,31 @@ export function prepareWindowsReview(
     return row.slice(0, 6);
   }
   function validate() {
-    for (const p of [target, gitDir, index, path])
-      requireFile(realpathSync.native(p) === p && !lstatSync(p).isSymbolicLink(), 'target');
-    const stat = lstatSync(path);
-    requireFile(
-      lstatSync(join(target, '.git')).isDirectory() &&
-        lstatSync(index).isFile() &&
-        lstatSync(index).nlink === 1 &&
-        lstatSync(index).size <= 64 * maxBytes &&
-        stat.isFile() &&
-        stat.nlink === 1 &&
-        stat.size <= 8 * maxBytes,
-      'target',
-    );
-    const original = readFileSync(path);
-    const updated = checkWindowsPatch(diff, original, meta, reverse);
-    const mode = verifyIndex(index, original);
+    let total = 0;
+    const rows = entries.map(({ meta, diff }) => {
+      const path = join(target, meta.path);
+      for (const p of [target, gitDir, index, path])
+        requireFile(realpathSync.native(p) === p && !lstatSync(p).isSymbolicLink(), 'target');
+      const stat = lstatSync(path);
+      requireFile(
+        lstatSync(join(target, '.git')).isDirectory() &&
+          lstatSync(index).isFile() &&
+          lstatSync(index).nlink === 1 &&
+          lstatSync(index).size <= 64 * maxBytes &&
+          stat.isFile() &&
+          stat.nlink === 1 &&
+          stat.size <= 8 * maxBytes,
+        'target',
+      );
+      requireFile((total += stat.size) <= 32 * maxBytes, 'limit');
+      const original = readFileSync(path);
+      const updated = checkWindowsPatch(diff, original, meta, reverse);
+      const mode = verifyIndex(meta, index, original);
+      const row = run(['apply', '--numstat', '-z', '-'], diff);
+      requireFile(row.replace(/^\d+\t\d+\t/, '') === meta.path + '\0', 'one-file-only');
+      run([...args, '--check', '-'], diff);
+      return { original, updated, stat, mode, meta, diff };
+    });
     const head = run(['rev-parse', '--verify', 'HEAD^{commit}']).trim();
     const branch = run(['branch', '--show-current']).trim() || null;
     const status = run([
@@ -416,24 +453,26 @@ export function prepareWindowsReview(
     requireFile(
       !run(['rev-parse', '--show-prefix']).trim() &&
         realpathSync.native(run(['rev-parse', '--absolute-git-dir']).trim()) === gitDir &&
-        (!status || (reverse && status === 'M  ' + meta.path + '\0')),
+        (reverse
+          ? JSON.stringify(status.split('\0').filter(Boolean).sort()) ===
+            JSON.stringify(rows.map((r) => 'M  ' + r.meta.path).sort())
+          : !status),
       'target-conflict',
     );
-    const row = run(['apply', '--numstat', '-z', '-'], diff);
-    requireFile(row.replace(/^\d+\t\d+\t/, '') === meta.path + '\0', 'one-file-only');
-    run([...args, '--check', '-'], diff);
     const indexData = readFileSync(index);
     return {
-      original,
-      updated,
-      mode,
+      rows,
       indexData,
-      stat,
       head: checkout.parse({
         commit: head,
         branch,
         stamp: sha256(
-          JSON.stringify([branch, head, stat.ino, stat.mtimeMs, stat.size, sha256(indexData)]),
+          JSON.stringify([
+            branch,
+            head,
+            rows.map(({ stat }) => [stat.ino, stat.mtimeMs, stat.size]),
+            sha256(indexData),
+          ]),
         ),
       }),
     };
@@ -448,51 +487,45 @@ export function prepareWindowsReview(
       const checked = validate();
       requireFile(checked.head.stamp === head.stamp, 'target-conflict');
       writeFileSync(temp, checked.indexData, { flag: 'wx', mode: 0o600 });
-      run([...args, '-'], diff, temp);
-      requireFile(verifyIndex(temp, checked.updated) === checked.mode, 'index-conflict');
+      for (const row of checked.rows) run([...args, '-'], row.diff, temp);
+      for (const row of checked.rows)
+        requireFile(verifyIndex(row.meta, temp, row.updated) === row.mode, 'index-conflict');
       writeFileSync(held, readFileSync(temp));
       fsyncSync(held);
       closeSync(held);
       held = undefined;
       requireFile(validate().head.stamp === head.stamp, 'target-conflict');
-      const fd = openSync(path, 'r+');
-      const replace = (bytes: Buffer) => {
-        let offset = 0;
-        while (offset < bytes.length) {
-          const n = writeSync(fd, bytes, offset, bytes.length - offset, offset);
-          requireFile(n > 0, 'verify-checkout');
-          offset += n;
-        }
-        ftruncateSync(fd, bytes.length);
-        fsyncSync(fd);
-      };
+      const marker = join(gitDir, 'runporter-review.pending');
+      const rows = checked.rows.map((row) => ({
+        path: row.meta.path,
+        before: sha256(row.original),
+        after: sha256(row.updated),
+      }));
+      writeFileSync(marker, JSON.stringify({ head, rows }), {
+        flag: 'wx',
+        mode: 0o600,
+        flush: true,
+      });
       try {
-        const now = fstatSync(fd);
-        requireFile(
-          now.nlink === 1 &&
-            now.ino === checked.stat.ino &&
-            now.dev === checked.stat.dev &&
-            readFileSync(fd).equals(checked.original),
-          'target-conflict',
+        invoke(
+          'review-publish',
+          [target],
+          Buffer.from(
+            JSON.stringify({
+              index: sha256(checked.indexData),
+              candidate: sha256(readFileSync(temp)),
+              rows: rows.map((row, i) => ({
+                ...row,
+                data: checked.rows[i].updated.toString('base64'),
+              })),
+            }),
+          ),
         );
-        try {
-          replace(checked.updated);
-          requireFile(
-            lstatSync(path).ino === now.ino &&
-              fstatSync(fd).nlink === 1 &&
-              readFileSync(path).equals(checked.updated) &&
-              readFileSync(index).equals(checked.indexData),
-            'verify-checkout',
-          );
-          fs.renameSync(lock, index);
-          published = true;
-        } catch (error) {
-          replace(checked.original);
-          throw error;
-        }
-      } finally {
-        closeSync(fd);
+        published = true;
+      } catch {
+        throw new FileFault('check-review-pending');
       }
+      rmSync(marker);
     } finally {
       if (held !== undefined) closeSync(held);
       if (!published) rmSync(lock, { force: true });
@@ -582,7 +615,7 @@ async function draftIn(home: string, args: string[]) {
   requireFile(changes.length || (command === 'draft-diff' && path === undefined), 'no-change');
   const slot = all.find((p) => p.identity.workspace === workspace);
   requireFile(slot, 'workspace-binding');
-  if (win && destination) requireFile(changes.length === 1, 'one-file-only');
+  if (win && destination) requireFile(changes.length <= 32, 'diff-limit');
   const parts: Buffer[] = [];
   let total = 0;
   for (const file of changes) {
@@ -591,7 +624,7 @@ async function draftIn(home: string, args: string[]) {
       ? windowsPatch(file.path, original, updated, patchBinding(slot, draftRevision))
       : gitDiff(home, file.path, original, updated);
     total += patch.length;
-    requireFile(total <= 64 * maxBytes, 'diff-limit');
+    requireFile(total <= (win ? 48 : 64) * maxBytes, 'diff-limit');
     if (target) {
       const request = { target, location, ...file };
       const head = localOwner('--local-review', checkout, request);

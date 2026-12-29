@@ -2,7 +2,7 @@
 
 [中文](runporter-workflows.md) · [Overview](../README.en.md) · [Windows setup](runporter-windows.md) · [Build walkthrough](runporter-build-guide.en.md)
 
-This branch uses file capability version 11. Upgrade the service and device together, including all slots. Rehearse on a disposable project, keep a backup of each installation and preserve existing read-only grants. Installing the package does not grant patches, tasks, desktop access or public ingress. For a non-loopback connection, proxy or legacy HTTP preview, update both configurations as described below and increment the shared revision.
+This branch uses file capability version 12. Upgrade the service and device together, including all slots. Rehearse on a disposable project, keep a backup of each installation and preserve existing read-only grants. Installing the package does not grant patches, tasks, desktop access or public ingress. For a non-loopback connection, proxy or legacy HTTP preview, update both configurations as described below and increment the shared revision.
 
 ## Install and operate
 
@@ -69,7 +69,7 @@ Use `Get-ScheduledTask` to inspect the exact returned names. Stop and unregister
 3. Keep `account.mode` set to `windows-readonly` with the file worker SID and pipe. Add `"builder":{"sid":"FULL_BUILDER_SID","pipe":"runporter-build-demo"}` under `account` on the device. Use the scheduled tasks in section 1. Start the file and build workers before the device. The builder needs its own noninteractive logon. Preflight rejects an interactive station or one that belongs to a different logon session.
 
 4. Launch `runporter --profile demo mcp --allow-patch --task compile --background` separately from the read-only Skill. Read the file and version, then use `apply_patch` to replace `return 1` with `return`. Start `job_start` using the latest `draftRevision`. Poll `job_log` and `job_status`, use `task_log` for the compiler diagnostic, patch to `return 2` and rerun. Expect exit 0 and an unchanged original. Test stale versions, wrong task arguments, protected build inputs and paths outside the grant. Declare script and configuration paths in `entryPaths`. Use `inline` only for fixed arguments without an entry script.
-5. Drafts live in memory for a single connection. Every run builds a fresh snapshot from approved files and accumulated edits. No build outputs are written back. The Windows worker verifies the pipe peer, local manifest and executable hash. The build runs in an AppContainer with no network capabilities and a bounded Job Object. Restrict builder account permissions separately.
+5. By default drafts live in memory for a single connection. Every run builds a fresh snapshot from approved files and accumulated edits. No build outputs are written back. The Windows worker verifies the pipe peer, local manifest and executable hash. The build runs in an AppContainer with no network capabilities and a bounded Job Object. Restrict builder account permissions separately.
 
 The builder loads its own policy. The device, subject, workspace, revision, policy digest, task name and command must match before the pipe carries a snapshot. The builder checks the manifest digest, input paths, exclusions and quotas. Restart that builder when the policy changes. Approval and both build journals identify the builder by its full SID.
 
@@ -109,7 +109,83 @@ if ($LASTEXITCODE -ne 0) { throw 'Unity reference import failed' }
 
 **Other configurations.** For the default Unity Hub path omit both `--unity-root` and `--builder-sid`. New Unity plans accept `7.3`, `8.0` or `9.0`. The default is 9.0 for version years starting in 2022 and 7.3 for earlier versions. Legacy grants without the field retain 7.3. For plain C# run `& $dotnet $helper csharp-plan 8.0.408 net8.0 8.0.15` with the installed reference pack version as the final argument. This mode uses C# 12. Test it with a file that has no Unity dependency.
 
-**Scope.** A pinned Roslyn compiler builds selected C# sources as one temporary library. The builder generates the response file and ignores project-provided response files, analyzers, MSBuild scripts and binary references. It does not resolve assembly definitions, package dependencies or platform symbols, start the Editor or build Players. Editor licensing and packaging require separate acceptance. Use `verify-build.mjs` with a task named `compile` and inputs including `Unit.cs`. Add `Scripts`, `test.rsp` and `test.dll` to test unusual filenames and rejection of non-source data. In a disposable installation, administrators can run the repository test `apps/runporter/test/windows/unity.ps1` with `-Helper $helper -Editor 'D:\Toolchains\CustomEditor' -BuilderSid $builderSid` to check import.
+**Scope.** By default pinned Roslyn builds selected C# sources as one temporary library. The builder generates the response file and ignores project-provided response files, analyzers, MSBuild scripts and binary references. Assembly planning and Editor tasks require separate configuration. Use `verify-build.mjs` with a task named `compile` and inputs including `Unit.cs`. Add `Scripts`, `test.rsp` and `test.dll` to test unusual filenames and rejection of non-source data. In a disposable installation, administrators can run the repository test `apps/runporter/test/windows/unity.ps1` with `-Helper $helper -Editor 'D:\Toolchains\CustomEditor' -BuilderSid $builderSid` to check import.
+
+<a id="unity-modules"></a>
+
+### Build an assembly graph
+
+Prepare an isolated source copy and keep the main repository read-only. Save an owner-reviewed list of assembly definitions, references and nested exclusion boundaries in `C:\Policies\modules.json`. Here `Game` depends on `Core` and an approved external assembly called `Support`. The `Core.asmref` file adds `Extra` to `Core`. Substitute the actual files and keep each definition's adjacent `.meta`. Generate the plan from a trusted, stationary copy. Store grants outside project-writable directories.
+
+```json
+{
+  "target": "Game",
+  "platform": "WindowsStandalone64",
+  "defines": ["UNITY_STANDALONE_WIN", "UNITY_2022_3_OR_NEWER"],
+  "files": ["Core/Core.asmdef", "Extra/Core.asmref", "Game/Game.asmdef"],
+  "external": { "Support": "Support.dll" }
+}
+```
+
+```powershell
+$modules = node windows/unity-plan.mjs 'D:\Demo' 'C:\Policies\modules.json' | ConvertFrom-Json
+if ($LASTEXITCODE) { throw 'Assembly selection failed' }
+$task = & $dotnet $helper csharp-plan 8.0.408 unity 2022.3.12f1 `
+    --unity-root 'D:\Toolchains\CustomEditor' --builder-sid $builderSid `
+    --api unity-4.8 --lang-version 9.0 --libraries 'C:\Policies\ApprovedDlls' | ConvertFrom-Json
+if ($LASTEXITCODE) { throw 'Import failed' }
+$task.csharp | Add-Member -NotePropertyName graph -NotePropertyValue $modules.graph
+$task | Add-Member -NotePropertyName snapshot -NotePropertyValue $modules.snapshot
+$task | ConvertTo-Json -Depth 16
+```
+
+- Merge the result into `compile`, replacing the old `snapshot`. Include the isolation, resource and network settings from the earlier example. Review assembly names, roots, dependencies, `unsafe`, `noEngine`, libraries and symbols in `graph.modules`. Set `patchPaths` separately. Increment the revision and update the three grants. The plan pins paths and hashes of included assembly definitions, adjacent `.meta` files and `.asmref` files. The device verifies them locally. Only scripts reach the builder. Missing, changed or newly nested definitions trigger `assembly-drift`. Regenerate and review all three grants, including when migrating older graphs.
+- Choose the API by inspecting the references actually used by the project. `--api unity-4.8` selects `Data\UnityReferenceAssemblies\unity-4.8-api`. The default is `mono-4.7.1`. The `TargetFrameworkVersion` alone can be misleading. Omit `--libraries` and `external` when unused. Put only independently reviewed DLLs in that directory. The digest covers their contents. Only libraries explicitly listed per module are passed to the compiler.
+- The planner resolves names, GUIDs, assembly references, platform inclusion and exclusion, define constraints and precompiled references. Package resolution, `versionDefines` and arbitrary MSBuild targets are outside its scope. Missing dependencies, cycles and incompatible platforms stop planning. Use up to 64 assemblies and 64 input roots, including dependencies. Snapshots remain limited to 8192 entries and 64 MiB. Split oversized builds or have the owner precompile and approve stable dependencies.
+- The builder caches successful intermediate DLLs by grant, source content and dependency hashes. Limits are 64 entries, 64 MiB total and 16 MiB each. The final target always recompiles. Process exit clears the cache. A real module copy exercised a `CS0117` reference failure, API correction, two-file changes with `CS0029` repair, rebuilding after restart and reversing the Git changes.
+
+**Version 12 verification**
+
+- Local Codex applied two patches to an isolated copy of a real Windows module over a temporary MCP connection. The first fixed task reported `CS0029`. Codex inspected `task_log`, repaired the draft and obtained exit code 0. Restarting the device and file processes preserved the draft and historical logs, and the next build passed. A separate job with 4,000 warnings retained searchable diagnostics at both ends.
+- Noninteractive Codex may cancel calls that require an approval dialog. The test granted session-only approval to `runporter_apply_patch` and `runporter_job_start` on the temporary MCP server. The production read-only Skill was unchanged. Configure approvals separately for ongoing use.
+- Native tests used three synthetic assemblies and simulated compiler outputs to check cache invalidation. The real module test covered one target assembly. Application and reversal used an independent Git checkout. No changes were published to the source project.
+
+<a id="unity-editor"></a>
+
+### Separate Editor tasks (experimental)
+
+The Editor can execute project code. Approve these tasks only for a separate test workspace. Use an administrator-protected installation under `C:\Program Files` and a dedicated standard builder. Verify that licensing works offline during noninteractive batch logon. Never copy personal licenses, profiles, tokens or signing credentials. User-writable import locations cannot serve as Editor executables.
+
+The installer prepares a small reviewed offline template in `windows\out\EditorProject` with `Assets`, `Packages\manifest.json`, `ProjectSettings\ProjectVersion.txt`, test assemblies, offline packages and enabled build scenes as applicable. The first version line must match. Exclude `Library`, links, dotfiles and credentials. The template limit is 8192 entries and 64 MiB. Reserve `Assets/RunPorter` for isolated script input.
+
+```powershell
+$exe = 'C:\Program Files\Unity\Hub\Editor\2022.3.12f1\Editor\Unity.exe'
+& $dotnet $helper editor-plan $exe 2022.3.12f1 editmode
+& $dotnet $helper editor-plan $exe 2022.3.12f1 player
+```
+
+For EditMode, add `RunPorterTests.txt` in the template root. List one expected XML `test-case` full name (`fullname`, e.g. `Demo.Tests.MathTests.Add`) per UTF-8 line. The template digest includes this list. The generated project omits it. Regenerate the plan after changing the list. Pre-generate required asset metadata and package locks. Source, template and settings are read-only. Writes are limited to temporary storage, output and the project's `Library`, `Temp`, `Logs`, `obj` and `UserSettings`. Disable the task if the Editor requires modifying protected inputs.
+
+Merge each result into its own fixed task with `snapshot.inputs` set to `["Assets/RunPorter"]`. Keep `args: []`, `outputs: []`, `network: "none"` and mandatory isolation. Only `.cs` inputs are transferred. Preflight and execution check the template and executable hashes. MCP cannot supply methods, flags or output paths. Apply a separate OS quota for temporary storage.
+
+- `editmode` uses BatchMode and EditMode. Success requires exit code 0, an exact match to the nonempty case list, consistent totals and all cases passing. Inspect the count and XML digest in `editorReport`. This field is separate from stdout. The XML remains project-generated.
+- `player` targets Windows x64. The builder verifies x64 PE types, output scope and `Game_Data/globalgamemanagers`. It checks cancellation and timeout again after sandbox cleanup before publishing. Read the ZIP name and digest from `editorReport`. The ZIP is stored under its private `%USERPROFILE%\.rp-player-exports`. The spool limit is 1 GiB, with 512 MiB reserved per job and a 500 MiB input cap. The local owner checks the reported ZIP hash before manual handoff. Treat outputs as untrusted code.
+- Missing or invalid results return 126. Confirmed timeout cleanup returns 124. The protected Editor timed out because the isolated builder lacked a usable license. Synthetic tests cover reports, ZIP validation and rejection of malformed results. A real passing EditMode run and Player build remain unverified.
+
+<a id="recovery"></a>
+
+### Encrypted recovery and multi-file review
+
+For an isolated Windows workspace, set `"recovery": true` in `commands` and separately enable `"diskLogs": true` in each applicable fixed task. Update all three grants. Both options default off. User-scoped DPAPI protects the key. The device encrypts drafts and logs in a pinned `recovery.sqlite` bound to the policy, physical root and worker identities. In-memory drafts and checkpoints expire 24 hours after the latest save. Reconnecting or restarting preserves that deadline. All assemblies share the task log rings, including cache and build markers. Logs retain the last 8 MiB per stream per task, up to 16 records and 32 MiB total for up to 24 hours. Older records are evicted first. Recovery must respect authorization and base-file conflicts.
+
+After reconnection use the original `jobId` with `job-status`. The server keeps up to 128 mappings for 24 hours. `recovered: true` indicates historical status. Use the returned `logId` with `task-log` to filter archived logs. Historical jobs cannot be cancelled. Check receipts when results are unknown. Jobs never replay automatically.
+
+```powershell
+node bin/runporter draft-status demo
+node bin/runporter draft-export demo --draft-revision $revision --output "$env:RUNPORTER_HOME\changes.patch"
+```
+
+Omit the path to export the full revision. Limits are 32 files, 48 MiB of diffs and 32 MiB of original files during review. The developer verifies the transfer digest and runs `review-patch` as shown below. Inspect the entire diff in a clean, independent Git copy before a single confirmation. The index is locked and published once. The Windows helper holds exclusive write access to all target files. Rollback only restores files still matching this operation’s writes. On `check-review-pending`, stop and compare the checkout and index against the commit and hashes in `.git/runporter-review.pending`. Preserve unrelated edits and remove the marker only after verifying recovery. Physical files change sequentially, so a power failure can interrupt the operation. Avoid concurrent editing. Use `--reverse` with the same patch to undo the group.
 
 **Other native tasks.** Go, single-file MSVC compilation, Node scripts and offline `dotnet build` without external dependencies have passed. For Node scripts use owner-reviewed fixed arguments `--preserve-symlinks-main --preserve-symlinks` and list the script in `entryPaths`. Full project builds can execute project-defined steps and require a separate reviewed task. Keep user credentials, interactive desktops and networking out of the builder. Timeouts return 124 with bounded logs after the process tree has stopped.
 
@@ -125,11 +201,11 @@ runporter --profile demo task-log desk demo compile "$LOG_ID" --tail 50
 
 After `job-cancel`, poll `job-status`. The state `cancelling` means the request is pending. Windows confirms `cancelled` after the job has no active processes, its streams have drained and AppContainer cleanup has succeeded. Missing confirmation leaves the state `unknown`. Check the request ID against the journal before retrying.
 
-Omit the revision for an unedited workspace. Background execution accepts only fixed tasks without writeback. Poll `job-log` for up to 4 KiB per stream. Use `jobId` during execution and `logId` for final logs. Each caller endpoint admits at most two outstanding requests and retains up to 16 jobs for ten minutes after completion. Individual workers can report busy earlier. IDs expire on reconnect, revocation or service restart. Jobs are never automatically replayed.
+Omit the revision for an unedited workspace. Background execution accepts only fixed tasks without writeback. Poll `job-log` for up to 4 KiB per stream. Use `jobId` during execution and `logId` for final logs. Each caller endpoint admits at most two outstanding requests and retains up to 16 jobs for ten minutes after completion. Individual workers can report busy earlier. By default IDs expire on reconnect, revocation or service restart. Jobs are never automatically replayed.
 
-Fixed task ceilings are 3600 seconds, 8192 MiB of memory and snapshots of up to 8192 entries or 64 MiB. Aggregate snapshot reservations remain 64 MiB. Windows retains a 256 KiB tail per stream and stops at 16 MiB per stream. Windows does not accept `diskLogs`. Provide an OS-level quota for temporary output created by tools.
+Fixed task ceilings are 3600 seconds, 8192 MiB of memory and snapshots of up to 8192 entries or 64 MiB. Aggregate snapshot reservations remain 64 MiB. Windows retains a 256 KiB tail per stream and stops at 16 MiB per stream. Windows accepts `diskLogs` with the recovery grant above. Provide an OS-level quota for temporary output created by tools.
 
-As the device owner use `draft-status demo`, `draft-diff demo a.go`, `draft-restore demo a.go --draft-revision UUID` or `draft-export demo a.go --draft-revision UUID --output C:\Users\rp-device\.runporter-demo\fix.patch`. Export creates a new file only in the protected device home. Hand the single-file patch, independently checked digest and reviewed credential-free device configuration to the developer through a trusted channel. In a separate, clean, trusted Git clone with a regular `.git` directory, review the branch, commit, hashes and complete diff before confirming. Application stages the change. Append `--reverse` to undo it immediately. Remote callers cannot trigger publication. Export one file at a time. Check the device, workspace, policy revision, policy digest and draft UUID in the header. Re-export older patches. The current file must match the indexed bytes. A temporary Git index verifies the mode and candidate bytes. If publishing the index fails, the tool attempts to restore the original file. After power loss or disk failure, check both the working tree and index manually. For Git outside the default directory the local reviewer can supply a trusted absolute path with `--git D:\Tools\Git\cmd\git.exe`.
+As the device owner use `draft-status demo`, `draft-diff demo a.go`, `draft-restore demo a.go --draft-revision UUID` or `draft-export demo a.go --draft-revision UUID --output C:\Users\rp-device\.runporter-demo\fix.patch`. Export creates a new file only in the protected device home. Hand the change set, independently checked digest and reviewed credential-free device configuration to the developer through a trusted channel. In a separate, clean, trusted Git clone with a regular `.git` directory, review the branch, commit, hashes and complete diff before confirming. Application stages the change. Append `--reverse` to undo it immediately. Remote callers cannot trigger publication. Specify a path to export a single file. Check the device, workspace, policy revision, policy digest and draft UUID in the header. Re-export older patches. The current file must match the indexed bytes. A temporary Git index verifies the mode and candidate bytes. If publishing the index fails, the tool attempts to restore all affected files. After power loss or disk failure, check both the working tree and index manually. For Git outside the default directory the local reviewer can supply a trusted absolute path with `--git D:\Tools\Git\cmd\git.exe`.
 
 ```powershell
 node bin/runporter review-patch C:\Review\device.json demo D:\ReviewCopy C:\Review\fix.patch $sha

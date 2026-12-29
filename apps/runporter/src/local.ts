@@ -1,3 +1,4 @@
+import { receipt } from './file-journal.ts';
 import { truncateBgLogTail } from '../../../packages/protocol/src/views.ts';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -56,6 +57,12 @@ export function checkLocalRoles(entries: LocalAccess[], live = false) {
   if (live) for (const directory of directories) checkDirectory(directory, own!);
 }
 type Backend = {
+  remember?: (job: string, request: string, task: string, uid: number) => void;
+  recall?: (
+    job: string,
+    task: string,
+    uid: number,
+  ) => { requestId: string; started: number } | undefined;
   background?: (task: string) => void;
   progress?: (id: string) => Promise<{ stdout: string; stderr: string } | null>;
   binding: () => unknown;
@@ -203,6 +210,7 @@ export function backgroundJobs(
       };
       jobs.set(j.jobId, j);
       const caller = desk.caller(uid, j.stop.signal, (id, running) => {
+        if (!j.requestId) backend.remember?.(j.jobId, id, j.task, uid);
         j.requestId = id;
         j.phase = running ? 'running' : 'approval';
       });
@@ -238,6 +246,28 @@ export function backgroundJobs(
       void work.finally(() => active.delete(work));
     } else {
       const found = jobs.get(item.jobId);
+      if (!found && item.type === 'job-status' && backend.recall) {
+        const saved = backend.recall(item.jobId, task, uid);
+        requireFile(saved, 'no-job');
+        backend.background?.(task);
+        const current = dispatchBinding
+          .extend({ phase: z.literal('verified') })
+          .loose()
+          .parse(backend.binding());
+        const state = receipt.parse(await backend.status(saved.requestId));
+        checkDispatch(dispatchBinding.strip().parse(current), backend.binding());
+        requireFile(state.revision === current.revision, 'no-job');
+        return {
+          ...saved,
+          jobId: item.jobId,
+          task,
+          phase: state.state === 'pending' || state.state === 'running' ? 'unknown' : state.state,
+          exitCode: state.exitCode ?? undefined,
+          logId: state.exitCode != null ? saved.requestId : undefined,
+          log: undefined,
+          recovered: true,
+        };
+      }
       requireFile(found?.task === task, 'no-job');
       j = found;
       if (item.type === 'job-cancel' && !j.ended) {

@@ -142,8 +142,14 @@ export function checkReceipt(
       r.action === 'run'
         ? !!info.manifest &&
             !!info.draftRevision === policy.isolatedPatches &&
-            (!info.viewError || (!!r.filter && !!plan.command.diskLogs && !!info.truncated))
+            (!info.viewError ||
+              (!!plan.command.diskLogs && (!!r.filter || policy.windows) && !!info.truncated))
         : !info.manifest && !info.draftRevision && !info.viewError,
+    );
+    valid(
+      info.editorReport
+        ? info.exitCode === 0 && plan.command.editor?.mode === info.editorReport.mode
+        : info.exitCode !== 0 || !plan.command.editor,
     );
     const logId = r.action === 'run' ? r.logId : undefined;
     valid(info.logId === (r.action === 'run' ? (logId ?? id) : undefined));

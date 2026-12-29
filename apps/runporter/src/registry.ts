@@ -26,15 +26,17 @@ const fields = 'deviceId, alias, credentialVersion, generation';
 // store instead of changing the permissions of a directory supplied by the owner.
 export function privateDatabase(
   directory: string,
-  name: 'devices.sqlite' | 'files.sqlite' | 'runtime.sqlite',
+  name: 'devices.sqlite' | 'files.sqlite' | 'runtime.sqlite' | 'recovery.sqlite',
 ) {
   if (process.platform === 'win32') {
     // The guard created and pinned both databases before returning the home.
-    const home = name === 'files.sqlite' ? dirname(directory) : directory;
+    const home =
+      name === 'files.sqlite' || name === 'recovery.sqlite' ? dirname(directory) : directory;
     const { histories } = windowsPrivate(home);
     if (
       name === 'devices.sqlite' ||
-      (name === 'files.sqlite' && !histories.some((name) => directory === join(home, name)))
+      ((name === 'files.sqlite' || name === 'recovery.sqlite') &&
+        !histories.some((name) => directory === join(home, name)))
     )
       throw new Error('Unpinned Windows database');
     return join(directory, name);

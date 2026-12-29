@@ -150,7 +150,7 @@ internal static class Program
                 using var doc = JsonDocument.Parse(Line(input, Build.MaxRequest)!,new JsonDocumentOptions{MaxDepth=9});
                 void Reply(object value) => pipe.Write(Utf8.GetBytes(JsonSerializer.Serialize(value) + "\n"));
                 bool Connected() => PeekNamedPipe(pipe.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, out var bytes, IntPtr.Zero) && bytes == 0;
-                try { Reply(Build.Run(doc.RootElement, grant.RootElement.GetProperty("spec"), self, Connected, Reply)); }
+                try { Reply(Build.Run(doc.RootElement, grant.RootElement.GetProperty("spec"),binding!, self, Connected, Reply)); }
                 // Build.Run only signals cancellation after job and profile cleanup.
                 catch (OperationCanceledException) { Reply(new { cancelled = true }); }
             }
@@ -304,6 +304,15 @@ internal static class Program
             var self = identity.User!;
             bool elevated = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
             bool standard = !elevated && Standard(identity);
+            if(args is ["review-publish", var checkout]){
+                using var changes=JsonDocument.Parse(Console.OpenStandardInput(),new JsonDocumentOptions{MaxDepth=5});
+                ReviewPublish.Apply(checkout,changes.RootElement);
+                return 0;
+            }
+            if(args is ["editor-plan",var exe,var release,var action]){
+                Console.WriteLine(JsonSerializer.Serialize(EditorBuild.Plan(exe,release,action)));
+                return 0;
+            }
             if (args is ["csharp-plan", var sdk, var target, var version, .. var options])
             {
                 Console.WriteLine(JsonSerializer.Serialize(CSharpBuild.Plan(sdk, target, version, options, elevated)));
@@ -342,6 +351,7 @@ internal static class Program
                 case ["build-bridge", var pipe, var worker]: Bridge(pipe, Peer(worker), self, false, true); break;
                 case ["worker", var pipe, var broker, var root]: Worker(pipe, Peer(broker), self, root); break;
                 case ["bridge", var pipe, var worker]: Bridge(pipe, Peer(worker), self); break;
+                case ["dev-policy", var path]: Owner.DevPolicy(path); break;
                 case ["home", var home]: Owner.Guard(home, self); break;
                 case ["read", var home, var name, var expected]: Owner.Read(home, name, expected, self); break;
                 case ["protect"]: Owner.Crypt(true); break;

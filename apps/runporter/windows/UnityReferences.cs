@@ -14,13 +14,14 @@ internal sealed class UnityReferences
 {
     static readonly string[] Framework = ["mscorlib.dll", "System.dll", "System.Core.dll", "netstandard.dll"];
     static readonly Regex Engine = new(@"\AUnityEngine(?:\.[A-Za-z0-9_]+)*\.dll\z");
+    static readonly Regex Extra = new(@"\Aextra\.[A-Za-z_][A-Za-z0-9_.-]{0,95}\.dll\z");
     readonly SortedDictionary<string, byte[]> files = new(StringComparer.Ordinal);
     long remaining = 128L << 20;
 
-    void Read(Tree folder, string name, string suffix = "")
+    void Read(Tree folder, string name, string suffix = "", string? source = null)
     {
-        Check(files.Count < 512 && (Framework.Contains(name) || Engine.IsMatch(name)), "unity-reference");
-        using var handle = folder.ToolFile(name + suffix);
+        Check(files.Count < 512 && (Framework.Contains(name) || Engine.IsMatch(name) || Extra.IsMatch(name)), "unity-reference");
+        using var handle = folder.ToolFile(source ?? name + suffix);
         using var stream = new FileStream(handle, FileAccess.Read);
         long length = stream.Length;
         Check(length > 0 && (remaining -= length) >= 0, "unity-size");
@@ -48,22 +49,22 @@ internal sealed class UnityReferences
     static string Location(SecurityIdentifier builder, string digest)
     {
         Check(Regex.IsMatch(digest, @"\A[0-9a-f]{64}\z") &&
-            Installation.StartsWith(@"C:\Program Files\", StringComparison.Ordinal), "unity-installation");
+                Installation.StartsWith(@"C:\Program Files\", StringComparison.Ordinal), "unity-installation");
         var key = SHA256.HashData(Encoding.ASCII.GetBytes(builder.Value + ":" + digest));
         return Path.Combine(Installation, "unity-" + Convert.ToHexString(key).ToLowerInvariant());
     }
 
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
     static extern bool LookupAccountSidW(string? system, byte[] sid, StringBuilder account, ref uint size,
-        StringBuilder domain, ref uint domainSize, out uint use);
+            StringBuilder domain, ref uint domainSize, out uint use);
 
-    public static UnityReferences Import(string editor, string version, SecurityIdentifier builder)
+    public static UnityReferences Import(string editor, string version, SecurityIdentifier builder, string? libraries, string apiProfile)
     {
         var sid = new byte[builder.BinaryLength];
         builder.GetBinaryForm(sid, 0);
         uint a = 256, b = 256;
         Check(builder.IsAccountSid() && LookupAccountSidW(null, sid, new StringBuilder(256), ref a,
-            new StringBuilder(256), ref b, out var use) && use == 1, "unity-builder-user");
+                new StringBuilder(256), ref b, out var use) && use == 1, "unity-builder-user");
         using var install = new Tree(Installation, false);
         Owner.CheckInstallation(install);
         // Tree pins canonical components on one local NTFS volume and rejects
@@ -72,9 +73,9 @@ internal sealed class UnityReferences
         using var exe = root.ToolFile("Unity.exe");
         string? product = FileVersionInfo.GetVersionInfo(Path.Combine(editor, "Unity.exe")).ProductVersion;
         Check(product != null && Regex.IsMatch(product, @"\A" + Regex.Escape(version) + @"(?:_[0-9a-fA-F]+)?\z"),
-            "unity-editor-version");
+                "unity-editor-version");
         var result = new UnityReferences();
-        var mono = Path.Combine(editor, @"Data\MonoBleedingEdge\lib\mono\4.7.1-api");
+        var mono = Path.Combine(editor, apiProfile == "unity-4.8" ? @"Data\UnityReferenceAssemblies\unity-4.8-api" : @"Data\MonoBleedingEdge\lib\mono\4.7.1-api");
         using var api = new Tree(mono, true);
         using var facades = new Tree(Path.Combine(mono, "Facades"), true);
         foreach (string name in Framework) result.Read(name == "netstandard.dll" ? facades : api, name);
@@ -83,6 +84,17 @@ internal sealed class UnityReferences
         foreach (var name in modules.ToolNames())
             if (Engine.IsMatch(name)) result.Read(modules, name);
 
+        // Only a local admin can select this curated directory. Do not
+        // automatically resolve libraries from project or package files.
+        if (libraries != null)
+        {
+            using var libs = new Tree(libraries, true);
+            foreach (var name in libs.ToolNames())
+            {
+                Check(Extra.IsMatch("extra." + name) && !result.files.ContainsKey(name), "unity-library");
+                result.Read(libs, "extra." + name, source: name);
+            }
+        }
         string digest = result.Digest(version);
         string destination = Location(builder, digest);
         if (!Directory.Exists(destination))
@@ -90,11 +102,11 @@ internal sealed class UnityReferences
             var acl = new DirectorySecurity();
             acl.SetAccessRuleProtection(true, false);
             foreach (var user in new[] { new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
-                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), builder })
+                                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), builder })
                 acl.AddAccessRule(new FileSystemAccessRule(user,
-                    user == builder ? FileSystemRights.Read : FileSystemRights.FullControl,
-                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
-                    PropagationFlags.None, AccessControlType.Allow));
+                        user == builder ? FileSystemRights.Read : FileSystemRights.FullControl,
+                        InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                        PropagationFlags.None, AccessControlType.Allow));
             var staging = new DirectoryInfo(Path.Combine(Installation, "import-" + Guid.NewGuid().ToString("N")));
             staging.Create(acl);
             try
@@ -138,5 +150,5 @@ internal sealed class UnityReferences
     public string Id(string version) => Digest(version);
 
     public string[] Stage(string temp) =>
-        Save(Directory.CreateDirectory(Path.Combine(temp, "references")).FullName, "");
+            Save(Directory.CreateDirectory(Path.Combine(temp, "references")).FullName, "");
 }

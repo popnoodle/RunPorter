@@ -45,6 +45,7 @@ export function resultAudit(request: Operation, info: FileInfo, inputDigest: str
       manifest: info.manifest,
       draftRevision: info.draftRevision,
       viewError: info.viewError,
+      editorReport: info.editorReport,
     };
   if (info.kind === 'patched' && request.action === 'apply_patch')
     return {
@@ -79,6 +80,10 @@ export function fileJournal(directory: string, policy: FilePolicy) {
         .some((column) => column.name === 'audit')
     )
       db.exec('ALTER TABLE requests ADD COLUMN audit TEXT');
+    if (policy.recovery)
+      db.exec(
+        'CREATE TABLE IF NOT EXISTS background (job TEXT PRIMARY KEY,request TEXT,task TEXT,uid INTEGER,scope TEXT,stamp INTEGER) STRICT',
+      );
     db.exec('COMMIT');
   } catch (error) {
     db.close();
@@ -245,6 +250,29 @@ export function fileJournal(directory: string, policy: FilePolicy) {
       } catch {
         throw new FileFault('unknown', removed, id);
       }
+    },
+    remember(job: string, request: string, task: string, uid: number) {
+      if (!policy.recovery) return;
+      db.prepare('INSERT OR IGNORE INTO background VALUES(?,?,?,?,?,?)').run(
+        job,
+        request,
+        task,
+        uid,
+        policy.capability,
+        Date.now(),
+      );
+      db.exec(
+        'DELETE FROM background WHERE rowid NOT IN (SELECT rowid FROM background ORDER BY rowid DESC LIMIT 128)',
+      );
+    },
+    recall(job: string, task: string, uid: number) {
+      if (!policy.recovery) return;
+      const saved = db
+        .prepare(
+          'SELECT request,stamp FROM background WHERE job=? AND task=? AND uid=? AND scope=? AND stamp>?',
+        )
+        .get(job, task, uid, policy.capability, Date.now() - 86400000);
+      if (saved) return { requestId: String(saved.request), started: Number(saved.stamp) };
     },
     status(id: string) {
       const row = db

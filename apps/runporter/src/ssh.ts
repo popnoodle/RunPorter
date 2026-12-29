@@ -132,6 +132,46 @@ function serveChannel(
   });
 }
 
+// Install the same signed key and no-compression policy before either
+// endpoint registers its own (disjoint) session handler.
+export function keyServer(
+  privateKey: Buffer,
+  loginPublicKey: string,
+  expectedUser: string,
+  signal: AbortSignal,
+  rejectClient: (client: ssh2.Connection) => void,
+  handle: (client: ssh2.Connection) => void,
+) {
+  const login = decode(loginPublicKey);
+  const expected = login.getPublicSSH();
+  return new ssh2.Server(
+    {
+      hostKeys: [privateKey],
+      algorithms: serverAlgorithms,
+      ident: 'RunPorter',
+    },
+    (client) => {
+      client.on('error', () => rejectClient(client));
+      let attempts = 0;
+      client.on('authentication', (ctx) => {
+        if (signal.aborted || ++attempts > 4) return rejectClient(client);
+        if (
+          ctx.username !== expectedUser ||
+          ctx.method !== 'publickey' ||
+          ctx.key.algo !== login.type ||
+          !ctx.key.data.equals(expected) ||
+          (ctx.signature &&
+            (!ctx.blob || login.verify(ctx.blob, ctx.signature, ctx.hashAlgo) !== true))
+        )
+          return ctx.reject(['publickey']);
+        // Accepting an unsigned public-key query only acknowledges the key to ssh2.
+        ctx.accept();
+      });
+      handle(client);
+    },
+  );
+}
+
 // The device receives an already paired HTTP/2 stream, never a listening socket.
 // ssh2 rejects requests with no handler, including shell, subsystem, PTY, forwarding
 // and environment requests. Only a signed login from this generation can open exec.
@@ -144,31 +184,13 @@ export function serveSsh(
   files?: ReadonlyMap<string, FileExecutor>,
 ) {
   signal.throwIfAborted();
-  const login = decode(loginPublicKey);
-  const expected = login.getPublicSSH();
-  const server = new ssh2.Server(
-    {
-      hostKeys: [host.private],
-      algorithms: serverAlgorithms,
-      ident: 'RunPorter',
-    },
+  const server = keyServer(
+    host.private,
+    loginPublicKey,
+    username,
+    signal,
+    () => stream.destroy(),
     (client) => {
-      client.on('error', () => stream.destroy());
-      let attempts = 0;
-      client.on('authentication', (ctx) => {
-        if (signal.aborted || ++attempts > 4) return stream.destroy();
-        if (
-          ctx.username !== username ||
-          ctx.method !== 'publickey' ||
-          ctx.key.algo !== login.type ||
-          !ctx.key.data.equals(expected) ||
-          (ctx.signature &&
-            (!ctx.blob || login.verify(ctx.blob, ctx.signature, ctx.hashAlgo) !== true))
-        )
-          return ctx.reject(['publickey']);
-        // Accepting an unsigned public-key query only acknowledges the key to ssh2.
-        ctx.accept();
-      });
       let channels = 0;
       let probed = false;
       client.on('session', (accept, reject) => {
@@ -201,6 +223,27 @@ export function serveSsh(
   server.injectSocket(stream as Socket);
 }
 
+// Both transports pin a complete host key before offering a single dedicated
+// login key. No password, keyboard-interactive, agent or ambient SSH config.
+export function pinnedLogin(
+  username: string,
+  privateKey: Buffer,
+  hostPublicKey: string,
+  signal: AbortSignal,
+) {
+  const expected = decode(hostPublicKey).getPublicSSH();
+  return {
+    username,
+    privateKey,
+    readyTimeout: timeoutMs,
+    hostVerifier: (raw: Buffer) =>
+      !signal.aborted && raw.length === expected.length && timingSafeEqual(raw, expected),
+    algorithms: serverAlgorithms,
+    authHandler: ['publickey'] as 'publickey'[],
+    agentForward: false,
+  };
+}
+
 // Keep the SSH client private. Expose only typed operations, never a
 // generic SSH handle. Closing the underlying stream invalidates every channel.
 export async function connectSsh(
@@ -211,23 +254,13 @@ export async function connectSsh(
   signal: AbortSignal,
 ) {
   signal.throwIfAborted();
-  const expected = decode(hostPublicKey).getPublicSSH();
+  const auth = pinnedLogin(username, login.private, hostPublicKey, signal);
   const client = new ssh2.Client();
   const close = () => stream.destroy();
   client.on('error', close);
   client.once('close', close);
   signal.addEventListener('abort', () => client.destroy(), { once: true });
-  client.connect({
-    sock: stream,
-    username,
-    privateKey: login.private,
-    readyTimeout: timeoutMs,
-    hostVerifier: (raw: Buffer) =>
-      !signal.aborted && raw.length === expected.length && timingSafeEqual(raw, expected),
-    algorithms: serverAlgorithms,
-    authHandler: ['publickey'],
-    agentForward: false,
-  });
+  client.connect({ sock: stream, ...auth });
   await once(client, 'ready', {
     signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
   });

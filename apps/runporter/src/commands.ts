@@ -1,3 +1,4 @@
+import { winArchives } from './windows.ts';
 import { posix } from 'node:path';
 import { BG_LOG_FILE_LIMIT } from '../../../packages/protocol/src/views.ts';
 import { z } from 'zod';
@@ -22,6 +23,16 @@ const base64 = z
   .refine((s) => Buffer.from(s, 'base64').toString('base64') === s);
 const change = z.strictObject({ path: z.string().min(1).max(4096), data: base64.nullable() });
 const streams = {
+  editorReport: z
+    .discriminatedUnion('mode', [
+      z.strictObject({ mode: z.literal('editmode'), passed: z.int().positive(), sha256: digest }),
+      z.strictObject({
+        mode: z.literal('player'),
+        file: z.string().regex(/^[0-9a-f]{32}\.zip$/),
+        sha256: digest,
+      }),
+    ])
+    .optional(),
   failure: z.literal('output-limit').optional(),
   exitCode: z.int().min(-127).max(255),
   stdout: base64,
@@ -55,13 +66,15 @@ type Copy = { path: string; data: string | null; executable: boolean };
 
 // Always walk with the existing descriptor store. No path in the device's live
 // workspace is ever mounted into an isolated process.
-async function capture(
+export async function capture(
   policy: FilePolicy,
   store: Store,
   signal: AbortSignal,
   spec: CommandPlan['command'],
 ) {
   const opts = spec.snapshot;
+  const definitions = spec.csharp?.target === 'unity' ? spec.csharp.graph?.definitions : undefined;
+  const pending = new Map(definitions?.map((d) => [d.path, d.sha256]));
   const inside = (base: string, path: string) =>
     base === '.' || path === base || path.startsWith(base + '/');
   const selected = (path: string) =>
@@ -76,11 +89,14 @@ async function capture(
     visited = 0;
   async function walk(path: string) {
     requireFile(!signal.aborted, 'cancelled');
+    const boundary = definitions && /\.(?:asmdef(?:\.meta)?|asmref)$/i.test(path);
+    if (boundary) requireFile(pending.has(path), 'assembly-drift');
     let source;
     try {
       source = policy.plan({ action: 'read', path }).source;
     } catch (error) {
       if (
+        !boundary &&
         path !== '.' &&
         error instanceof FileFault &&
         ['explicit-deny', 'no-approver', 'on-ask-deny', 'ungranted-read-root'].includes(error.code)
@@ -102,9 +118,17 @@ async function capture(
       }
     } else {
       requireFile(metadata.kind === 'file' && metadata.links === 1, 'unsafe-snapshot');
+      if (boundary) {
+        requireFile(
+          metadata.size <= 262144 && sha256(await store.read(ref)) === pending.get(path),
+          'assembly-drift',
+        );
+        pending.delete(path);
+        return;
+      }
       // Unity source directories commonly mix scripts, assets and metadata.
       // Never transfer any project-provided compiler configuration or binaries.
-      if (spec.csharp && !/\.cs$/i.test(path)) return;
+      if ((spec.csharp || spec.editor) && !/\.cs$/i.test(path)) return;
       bytes += metadata.size;
       requireFile(bytes <= (opts?.maxMiB ?? 4) * maxBytes, 'snapshot-limit');
       const chunks: Buffer[] = [];
@@ -122,6 +146,7 @@ async function capture(
     }
   }
   await walk('.');
+  requireFile(!pending.size, 'assembly-drift');
   return { entries, files };
 }
 
@@ -151,7 +176,7 @@ export async function commandPreflight(
     ...(policy.windows && plan.request.action === 'run'
       ? { grant: builderGrant(policy, plan.request.task), manifest }
       : {}),
-    ...(spec.diskLogs ? { logBytes: BG_LOG_FILE_LIMIT } : {}),
+    ...(spec.diskLogs && !policy.windows ? { logBytes: BG_LOG_FILE_LIMIT } : {}),
     cwd: ref.path,
     files,
     input: frozen.toString('base64'),
@@ -205,7 +230,7 @@ export async function commandPreflight(
       active,
       progress,
     );
-    if (spec.diskLogs) onArchive?.(token);
+    if (spec.diskLogs && !policy.windows) onArchive?.(token);
     const { changes: raw, ...output } = execution.parse(result);
     if (output.failure)
       requireFile(
@@ -238,7 +263,10 @@ export async function commandPreflight(
       );
       changes.push({ action, path, data, version: checked.version });
     }
-    return { kind: 'executed', ...output, changes, writes: [] };
+    const info = { kind: 'executed' as const, ...output, changes, writes: [] };
+    const archive = result && typeof result === 'object' ? winArchives.get(result) : undefined;
+    if (archive) winArchives.set(info, archive);
+    return info;
   }
   return { details, execute };
 }

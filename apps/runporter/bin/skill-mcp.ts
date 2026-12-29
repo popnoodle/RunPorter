@@ -77,7 +77,10 @@ const definitions = {
     'Read last matching lines of a UTF-8 log. Default 50, bounded scan from EOF.',
   ],
   image: [z.strictObject(at), 'Preview a PNG or JPEG file as a bounded thumbnail.'],
-  info: [z.strictObject(selected), 'Read connection facts and any authorized remote system facts.'],
+  info: [
+    z.strictObject(selected),
+    'Check desktop sharing prerequisites without capturing anything, and read any authorized system facts.',
+  ],
   git_branch: [
     z.strictObject(selected),
     'Branch and commit at owner export time, possibly detached.',
@@ -109,6 +112,14 @@ const definitions = {
   ],
 } as const;
 type Name = keyof typeof definitions;
+
+// Report only the two gates known to the caller. The device still checks
+// the project, exact window label and fresh consent on every request.
+export function desktopStatus(enabled: boolean, shared?: boolean) {
+  if (!enabled) return 'caller-disabled';
+  if (!shared) return 'workspace-disabled';
+  return 'requires-project-and-owner-approval';
+}
 
 export function skillTools(profiles: string[], desktop: boolean) {
   const router = selectionManager(skillRegistry(profiles), async (profile) => {
@@ -248,6 +259,7 @@ export function skillTools(profiles: string[], desktop: boolean) {
               phase: client.bound.phase,
               workspace: profile.workspace,
               system: 'not-shared',
+              desktop: desktopStatus(desktop, capabilities?.desktop),
             };
           requireFile(name === 'info' || capabilities?.desktop, 'view-disabled');
           const { info } = await send({
@@ -261,6 +273,8 @@ export function skillTools(profiles: string[], desktop: boolean) {
           });
           requireFile(info.kind === 'inspection' && info.result.type === name, 'invalid-view');
           if ('jpeg' in info.result) return picture(info.result.jpeg);
+          if (name === 'info')
+            return { ...info.result, desktop: desktopStatus(desktop, capabilities?.desktop) };
           return info.result;
         }
         const batch = name === 'batch_read' ? definitions.batch_read[0].parse(args) : undefined;

@@ -1,3 +1,4 @@
+import type { Recovery } from './recovery.ts';
 import { randomUUID } from 'node:crypto';
 import { FileFault, requireFile, maxBytes, sha256, type FileRef } from './file-policy.ts';
 import type { CheckedRef, Metadata, openStore } from './posix-store.ts';
@@ -7,28 +8,84 @@ type Store = Awaited<ReturnType<typeof openStore>>;
 type Draft = { base: string; before: string; after: string; version: string; bytes: Buffer };
 let retained = 0;
 
-// A lease-local, copy-on-write view. There is no filesystem publish operation.
+// Copy-on-write view. Only the explicit recovery grant spans leases. There is no filesystem publish operation.
 // Reads (including batch, search and task capture) share this exact store. A
 // changed backing file invalidates a draft instead of shadowing a local edit.
-export function draftStore(physical: Store) {
+export function draftStore(physical: Store, vault?: Recovery) {
   const drafts = new Map<string, Draft>();
   let size = 0;
   let generation: number | undefined;
   let epoch = 0;
   let resets = 0;
   function guardPatch() {
+    expire();
     const before = resets;
-    return () => requireFile(before === resets, 'conflict');
+    return () => {
+      expire();
+      requireFile(before === resets, 'conflict');
+    };
   }
   function bind(current: number) {
+    expire();
     generation ??= current;
     requireFile(generation === current, 'stale-connection');
     const lease = epoch;
     return () => requireFile(epoch === lease, 'cancelled');
   }
   let revision = randomUUID();
-  function discard(expected: string) {
+  type Saved = { revision: string; rows: [string, Omit<Draft, 'bytes'> & { bytes: string }][] };
+  const loaded = vault?.load<Saved>('draft');
+  const saved = loaded?.value;
+  let expires = loaded?.expires ?? Infinity;
+  let timer: NodeJS.Timeout | undefined;
+  function expire() {
+    if (Date.now() >= expires) discard(revision, false);
+  }
+  function schedule(deadline: number) {
+    clearTimeout(timer);
+    expires = deadline;
+    if (Number.isFinite(deadline))
+      timer = setTimeout(
+        () => {
+          expire();
+          if (Number.isFinite(expires)) schedule(expires);
+        },
+        Math.max(1, deadline - Date.now()),
+      ).unref();
+  }
+  if (saved) {
+    for (const [path, item] of saved.rows) {
+      const bytes = Buffer.from(item.bytes, 'base64');
+      requireFile(sha256(bytes) === item.after && !drafts.has(path), 'conflict');
+      drafts.set(path, { ...item, bytes });
+      size += bytes.length;
+    }
+    requireFile(size <= 16 * maxBytes && retained + size <= 64 * maxBytes, 'snapshot-limit');
+    retained += size;
+    revision = saved.revision as typeof revision;
+    schedule(expires);
+  }
+  function checkpoint(next: string, items: Map<string, Draft>) {
+    if (!vault) return;
+    if (!items.size) {
+      vault.remove('draft');
+      schedule(Infinity);
+      return;
+    }
+    schedule(
+      vault.save('draft', {
+        revision: next,
+        rows: [...items].map(([path, item]) => [
+          path,
+          { ...item, bytes: item.bytes.toString('base64') },
+        ]),
+      }),
+    );
+  }
+  function discard(expected: string, forget = true) {
     requireFile(expected === revision, 'conflict');
+    if (forget) vault?.remove('draft');
+    schedule(Infinity);
     revision = randomUUID();
     resets++;
     retained -= size;
@@ -36,25 +93,30 @@ export function draftStore(physical: Store) {
     drafts.clear();
     return revision;
   }
-  function clear() {
+  function clear(closing = false) {
     epoch++;
     generation = undefined;
-    discard(revision);
+    if (!vault || closing) discard(revision, false);
+    else resets++;
   }
   function pin(expected?: string) {
+    expire();
     if (drafts.size && !expected) throw new FileFault('draft-revision-required');
     requireFile(!expected || expected === revision, 'conflict');
-    const pinned = revision;
+    const pinned = revision,
+      lease = epoch;
     return {
       revision: pinned,
       check() {
-        requireFile(pinned === revision, 'conflict');
+        expire();
+        requireFile(pinned === revision && lease === epoch, 'conflict');
       },
     };
   }
   async function inspect(ref: FileRef, mutation: boolean): Promise<Metadata> {
     requireFile(!mutation && !ref.root, 'read-only');
     const raw = await physical.inspect({ root: ref.root, path: ref.path }, false);
+    expire();
     const draft = drafts.get(ref.path);
     if (draft) requireFile(raw.version === draft.base && raw.links === 1, 'conflict');
     const version = draft?.version ?? raw.version;
@@ -62,9 +124,11 @@ export function draftStore(physical: Store) {
     return draft ? { ...raw, size: draft.bytes.length, version } : raw;
   }
   async function bytes(ref: CheckedRef) {
+    expire();
     const draft = drafts.get(ref.path);
     if (!draft) return;
     await inspect(ref, false);
+    expire();
     requireFile(draft === drafts.get(ref.path), 'conflict');
     return draft.bytes;
   }
@@ -98,8 +162,10 @@ export function draftStore(physical: Store) {
     id: string,
     active: () => void,
   ) {
+    expire();
     const old = drafts.get(ref.path);
     await inspect(ref, false);
+    expire();
     active();
     // Compare and publish synchronously, also when two approvals raced.
     requireFile(drafts.get(ref.path) === old, 'conflict');
@@ -110,21 +176,25 @@ export function draftStore(physical: Store) {
     );
     const after = sha256(payload);
     const version = sha256(ref.version + id + after);
-    size += delta;
-    retained += delta;
-    drafts.set(ref.path, {
+    const item = {
       base: old?.base ?? ref.version,
       before: old?.before ?? sha256(original),
       after,
       version,
       bytes: payload,
-    });
-    revision = randomUUID();
+    };
+    const next = randomUUID();
+    if (vault) checkpoint(next, new Map(drafts).set(ref.path, item));
+    size += delta;
+    retained += delta;
+    drafts.set(ref.path, item);
+    revision = next;
     return { version, draftRevision: revision };
   }
   // These selectors stay on the owner control socket. Only an already
   // edited entry can supply a name or a base version for a physical read.
   function status() {
+    expire();
     return {
       draftRevision: revision,
       files: [...drafts].map(([path, item]) => ({
@@ -140,11 +210,15 @@ export function draftStore(physical: Store) {
     pin(expected);
     const item = drafts.get(path);
     requireFile(item, 'no-draft');
+    const next = randomUUID();
+    const reduced = new Map(drafts);
+    reduced.delete(path);
+    checkpoint(next, reduced);
     retained -= item.bytes.length;
     size -= item.bytes.length;
     drafts.delete(path);
     resets++;
-    revision = randomUUID();
+    revision = next;
     return status();
   }
   async function change(path: string, expected: string) {
@@ -167,8 +241,14 @@ export function draftStore(physical: Store) {
     clear,
     guardPatch,
     pin,
-    discard,
-    revision: () => revision,
+    discard: (expected: string) => {
+      expire();
+      return discard(expected);
+    },
+    revision: () => {
+      expire();
+      return revision;
+    },
     owner: { status, restore, change },
   };
 }

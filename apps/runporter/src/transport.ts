@@ -313,6 +313,8 @@ export async function listenTransport(
     try {
       locals.push(
         await listenLocal(access, {
+          remember: files.remember,
+          recall: files.recall,
           background: (task) => {
             const plan = files.policy.commandPlan({ action: 'run', task }, true);
             requireFile(

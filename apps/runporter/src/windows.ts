@@ -1,3 +1,4 @@
+import { BG_LOG_FILE_LIMIT } from '../../../packages/protocol/src/views.ts';
 import { execFileSync, spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { Duplex } from 'node:stream';
@@ -53,7 +54,8 @@ export function native(command: string, args: string[] = [], input?: Buffer) {
     return execFileSync(executable, [helper, command, ...args], {
       ...options,
       input,
-      timeout: 15000,
+      // Do not kill an offline publication during a flush or rollback.
+      timeout: command === 'review-publish' ? 0 : 15000,
       maxBuffer: command === 'read' ? 1024 * 1024 : 65536,
       stdio: 'pipe',
     });
@@ -124,6 +126,17 @@ export function workerRid(account: WindowsAccount) {
   requireFile(validUid(rid), 'execution-account-required');
   return rid;
 }
+export const winArchives = new WeakMap<object, { stdout: string; stderr: string }>();
+// A final diagnostic can be shorter than the stream archive threshold.
+// Keep the receipt tail even when a producer supplied only earlier chunks.
+export function windowsLogTail(chunks: Buffer[], final: string) {
+  if (!chunks.length) return final;
+  const bytes = Buffer.concat(chunks),
+    tail = Buffer.from(final, 'base64');
+  requireFile(tail.length <= 262144 && bytes.length <= BG_LOG_FILE_LIMIT, 'invalid-reply');
+  if (!tail.length || bytes.subarray(-tail.length).equals(tail)) return bytes.toString('base64');
+  return Buffer.concat([bytes, tail]).subarray(-BG_LOG_FILE_LIMIT).toString('base64');
+}
 export async function launchWindowsBuild(
   approved: z.infer<typeof builder>,
   raw: object,
@@ -171,14 +184,34 @@ export async function launchWindowsBuild(
         JSON.stringify({ manifest, probe, version, files: probe ? [] : files }) +
         '\n',
     );
+    const streams = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
+    const sizes = { stdout: 0, stderr: 0 };
     for await (const line of lines) {
       const value = JSON.parse(line);
       if (value?.cancelled === true)
         throw new FileFault(signal.aborted ? 'cancelled' : 'executor-unavailable');
+      if (value?.progress?.archive) {
+        const name: string = value.progress.archive;
+        requireFile(spec.diskLogs && (name === 'stdout' || name === 'stderr'), 'invalid-reply');
+        const chunk = Buffer.from(value.progress.data, 'base64');
+        requireFile(
+          chunk.length > 0 &&
+            chunk.length <= 32768 &&
+            (sizes[name] += chunk.length) <= BG_LOG_FILE_LIMIT,
+          'invalid-reply',
+        );
+        streams[name].push(chunk);
+        continue;
+      }
       if ('progress' in Object(value)) {
         if (!signal.aborted) progress?.(value.progress);
         continue;
       }
+      if (sizes.stdout || sizes.stderr)
+        winArchives.set(value, {
+          stdout: windowsLogTail(streams.stdout, value.stdout),
+          stderr: windowsLogTail(streams.stderr, value.stderr),
+        });
       return { result: value, version: spec.programSha256, token: '' };
     }
     throw new FileFault('executor-unavailable');

@@ -1,4 +1,4 @@
 interface:
   display_name: "RunPorter"
-  short_description: "Select RunPorter devices and projects by alias"
+  short_description: "Select restricted projects or explicit SSH development by alias"
   default_prompt: "Use $runporter to list my authorized devices and workspaces."

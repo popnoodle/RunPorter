@@ -53,6 +53,30 @@ internal static class Owner
         }
     }
 
+    // Deployment policy must be managed independently from the SSH account.
+    internal static void DevPolicy(string path)
+    {
+        Check(Path.IsPathFullyQualified(path) && Path.GetFileName(path) == "dev-host.json");
+        using var folder = new Tree(Path.GetDirectoryName(path)!, false);
+        CheckInstallation(folder);
+        using var file = folder.StateFile("dev-host.json", StateAccess.Read);
+        SingleFile(file);
+        var acl = Security(file);
+        var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+        Check(Trusted(acl.Owner, admins) && acl.DiscretionaryAcl != null, "policy-owner");
+        const int mask = (int)(FileSystemRights.Write | FileSystemRights.Delete |
+            FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership) | 0x50000000;
+        foreach (GenericAce entry in acl.DiscretionaryAcl!)
+            Check(entry is CommonAce ace && (ace.AceQualifier == AceQualifier.AccessDenied ||
+                (ace.AceQualifier == AceQualifier.AccessAllowed &&
+                ((ace.AccessMask & mask) == 0 || Trusted(ace.SecurityIdentifier, admins)))), "policy-access");
+        var length = RandomAccess.GetLength(file);
+        Check(length is > 0 and <= 65536);
+        var bytes = new byte[length];
+        Check(RandomAccess.Read(file, bytes, 0) == length);
+        Console.OpenStandardOutput().Write(bytes);
+    }
+
     static void Private(SafeFileHandle handle, SecurityIdentifier sid, bool directory, bool root = false)
     {
         Check(GetFileInformationByHandle(handle, out var info) &&
@@ -67,11 +91,11 @@ internal static class Owner
                 == (AceFlags.ObjectInherit | AceFlags.ContainerInherit)), "private-home");
     }
 
-    static Tree Open(string home, SecurityIdentifier sid, bool create)
+    static Tree Open(string home, SecurityIdentifier sid, bool create, bool spool=false)
     {
         string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         Check(Path.GetDirectoryName(home) == profile && Path.Combine(profile, Path.GetFileName(home)) == home &&
-            System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(home), @"\A\.runporter(-[a-zA-Z0-9_-]{1,48})?\z"),
+            (spool ? Path.GetFileName(home)==".rp-player-exports" : System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(home), @"\A\.runporter(-[a-zA-Z0-9_-]{1,48})?\z")),
             "private-home");
         using var parent = new Tree(profile, false);
         Ancestors(parent, sid);
@@ -88,6 +112,13 @@ internal static class Owner
         var tree = new Tree(home, false);
         try { Private(tree.Handles[^1], sid, true, true); return tree; }
         catch { tree.Dispose(); throw; }
+    }
+
+    internal static Tree PlayerSpool(out string path)
+    {
+        using var identity=WindowsIdentity.GetCurrent();
+        path=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".rp-player-exports");
+        return Open(path,identity.User!,true,true);
     }
 
     static bool History(string? name) => name is not null && System.Text.RegularExpressions.Regex.IsMatch(name, @"\Ahistory(?:-[a-f0-9]{64})?\z");
@@ -159,6 +190,7 @@ internal static class Owner
                 Private(history.Handles[^1], sid, true);
                 Contents(history, path, sid, true);
                 pins.Push(Database(history, path, "files.sqlite", sid));
+                pins.Push(Database(history, path, "recovery.sqlite", sid));
             }
             Console.WriteLine(JsonSerializer.Serialize(new { sid = sid.Value, location = tree.Location, histories }));
             Console.OpenStandardInput().ReadByte();
@@ -168,7 +200,7 @@ internal static class Owner
 
     public static void Read(string home, string name, string expected, SecurityIdentifier sid)
     {
-        Check(name is "credential.dpapi" or "device.json", "private-config");
+        Check(name is "credential.dpapi" or "device.json" or "dev-host.key", "private-config");
         using var tree = Open(home, sid, false);
         Check(tree.Identity == expected, "private-home");
         using var file = tree.StateFile(name, StateAccess.Read);

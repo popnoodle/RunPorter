@@ -1,3 +1,5 @@
+import { winArchives } from './windows.ts';
+import type { Recovery } from './recovery.ts';
 import { budget, cost } from './text.ts';
 import { logTail, truncateBgLogTail } from '../../../packages/protocol/src/views.ts';
 import { FileFault, requireFile, type CommandRequest } from './file-policy.ts';
@@ -8,6 +10,7 @@ type Preflight = Awaited<ReturnType<typeof commandPreflight>>;
 type Info = Awaited<ReturnType<Preflight['execute']>>;
 type Run = Extract<CommandRequest, { action: 'run' }>;
 type Log = {
+  editorReport?: Info['editorReport'];
   token?: string;
   failure?: Info['failure'];
   generation: number;
@@ -20,11 +23,35 @@ type Log = {
   truncated?: boolean;
 };
 
+// Filter the larger local archive backwards before splitting lines. This
+// avoids allocating millions of strings for a stream of empty lines.
+function archiveTail(text: string, filter?: string) {
+  const cap = 262144;
+  if (text.length <= cap) return text;
+  if (!filter) return text.slice(-cap);
+  let end = text.length,
+    bytes = 0;
+  const kept: string[] = [];
+  while (end > 0 && bytes < cap) {
+    const last = text[end - 1] === '\n' ? end - 2 : end - 1;
+    const first = last < 0 ? 0 : text.lastIndexOf('\n', last) + 1;
+    const row = text.slice(first, end);
+    if (row.includes(filter)) {
+      const take = row.slice(-(cap - bytes));
+      kept.push(take);
+      bytes += take.length;
+    }
+    end = first;
+  }
+  return kept.reverse().join('');
+}
+
 // Only registered tasks have logs. Bind them to this exact executor and
-// connection generation. Never cache artifacts or a runnable closure.
+// connection generation. Only scoped, encrypted disk logs can be reopened.
 export function taskLogs(
   store: Pick<Awaited<ReturnType<typeof openStore>>, 'filterLog' | 'forgetLogs'>,
   failedCleanup: (id: string) => void,
+  vault?: Recovery,
 ) {
   const records = new Map<string, Log>();
   let timer: NodeJS.Timeout | undefined;
@@ -69,7 +96,12 @@ export function taskLogs(
     timer = next ? setTimeout(prune, Math.max(1, next.expires - now)).unref() : undefined;
   }
   function get(request: Run, generation: number) {
-    const record = records.get(request.logId!);
+    let record = records.get(request.logId!);
+    if (vault && (!record || (record.details.command.diskLogs && request.filter))) {
+      const saved = vault.get<Log>('log:' + request.logId);
+      if (saved && saved.task === request.task && saved.details.command.diskLogs)
+        record = { ...saved, generation };
+    }
     requireFile(
       record &&
         record.expires > Date.now() &&
@@ -85,7 +117,10 @@ export function taskLogs(
       details,
       async execute(signal) {
         requireFile(!signal.aborted, 'cancelled');
-        const { stdout, stderr, exitCode, truncated, failure } = get(request, generation);
+        const { stdout, stderr, exitCode, truncated, failure, editorReport } = get(
+          request,
+          generation,
+        );
         return {
           kind: 'executed',
           stdout,
@@ -93,6 +128,7 @@ export function taskLogs(
           exitCode,
           truncated,
           failure,
+          ...(editorReport ? { editorReport } : {}),
           changes: [],
           writes: [],
         };
@@ -117,6 +153,7 @@ export function taskLogs(
       records.set(id, {
         token,
         failure: info.failure,
+        editorReport: info.editorReport,
         task: request.task,
         expires: Date.now() + 600000,
         generation,
@@ -126,11 +163,29 @@ export function taskLogs(
         exitCode,
         truncated,
       });
+      if (vault && details.command.diskLogs) {
+        const saved = records.get(id)!;
+        try {
+          vault.save('log:' + id, {
+            ...saved,
+            ...winArchives.get(info),
+            token: undefined,
+            expires: Date.now() + 86400000,
+          });
+        } catch {
+          info.truncated = true;
+          info.viewError = 'archive-unavailable';
+        }
+      }
       if (!timer) prune();
     }
     info.logId = request.logId ?? id;
     info.manifest = details.manifest;
     if (details.draftRevision) info.draftRevision = details.draftRevision;
+    if (request.filter && !request.logId) {
+      const extra = winArchives.get(info);
+      if (extra) Object.assign(info, extra);
+    }
     let older: ReturnType<typeof filteredLog.parse> = null;
     if (request.filter && token) {
       try {
@@ -157,10 +212,17 @@ export function taskLogs(
     // and charge both levels of MCP escaping before crossing the tunnel.
     const streams = (['stdout', 'stderr'] as const)
       .map((name) => {
-        const raw = Buffer.from((older ?? info)[name], 'base64').toString();
+        const decoded = Buffer.from((older ?? info)[name], 'base64').toString();
+        const raw = vault ? archiveTail(decoded, request.filter) : decoded;
+        if (raw !== decoded) info.truncated = true;
         const selected =
           request.filter || request.tail
-            ? logTail(raw, request.tail ?? Infinity, Infinity, older ? undefined : request.filter)
+            ? logTail(
+                raw,
+                request.tail ?? Infinity,
+                Infinity,
+                older || raw !== decoded ? undefined : request.filter,
+              )
             : { text: raw, omittedLines: 0 };
         if (selected.omittedLines) info.truncated = true;
         return { name, text: selected.text, bytes: cost(selected.text) };
@@ -175,7 +237,7 @@ export function taskLogs(
       );
       remaining -= cost(tail.text);
       if (tail.truncated) info.truncated = true;
-      if (tail.truncated || request.filter || request.tail)
+      if (tail.truncated || request.filter || request.tail || vault)
         info[stream.name] = Buffer.from(tail.text).toString('base64');
     }
   }
