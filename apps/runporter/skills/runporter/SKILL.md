@@ -1,6 +1,6 @@
 ---
 name: runporter
-description: Select a RunPorter device and project by profile or Chinese nickname. Read remote code, search logs, preview images, compare approved Git files, or request a locally approved screenshot. Use for 查看设备、切换项目、远程检索、查看日志、窗口截图、远程开发、修改草稿、编译和测试 on paired devices. Reserve SSH 开发 for explicit requests on separate accounts.
+description: Select a RunPorter device and project by profile or Chinese nickname. Read remote code, search logs, preview images, compare approved Git files, or request a locally approved screenshot. Use for 配对诊断、授权自检、查看设备、切换项目、远程检索、查看日志、窗口截图、远程开发、修改草稿、编译和测试 on paired devices. Reserve SSH 开发 for explicit requests on separate accounts.
 ---
 
 # RunPorter
@@ -23,7 +23,11 @@ Default to restricted mode on the trusted MCP server named `runporter`. Use the 
 
 ## Remote development on a paired device
 
-- For 远程开发, fixes, builds or tests, use the same restricted selection above. Do not ask for an SSH account, UID or socket. Use only the operations the user requested. If the selection lacks `development`, explain that the existing `mcp --skill` entry needs `--paired-dev` and a new session. Never switch to SSH on failure.
+- For 远程开发, setup, diagnostics or build failures, check existing deployment first. Use the same verified selection and read-only `runporter_doctor`. Pass `visibleTools` as the subset of `runporter_apply_patch`, `runporter_run`, `runporter_task_log`, `runporter_self_test` actually available in this session, even if empty. If unavailable, read `issues`, `runtime` and `development` from discovery. An old session can still show only the old tools. Never infer a missing installation from limited visibility.
+- Distinguish pairing, the loaded `--paired-dev` flag, host filtering, active builds, the workspace grant, builder availability and self-test. If the startup entry was changed, open a fresh session. A read-only grant needs local owner review with `enable-dev`. Do not install software, run admin steps, ask for an account, UID, socket or credential, re-pair or switch to SSH. Report only the relevant next step.
+- For `workspace-root-required`, explain that tasks and logs can cover the entire workspace. Offer only the returned `rootProjects` and wait for explicit selection. Never silently select “全部”.
+- Run `runporter_self_test` only for an explicit development self-test on an authorized workspace root. It compiles a reserved file, changes an isolated draft twice and checks the physical source. Report the failing side and stage. A passing probe says nothing about a business build or Unity. Never replay after uncertainty.
+- For daily work use only requested operations on this selection. Respect `taskApprovals`. Automatic tasks already have owner authorization. Prompted tasks require their usual reviewer. Never change approval rules or widen the selection.
 - For edits require `development.isolatedPatches`. Read the exact file first, then use `runporter_apply_patch` with selection, path, version and UTF-8 diff starting with @@ hunks, no file headers, ending in a newline. Check the result by reading the edited file. Report that edits are isolated drafts pending owner review. Drafts may expire on disconnect.
 - For builds or tests use `runporter_run` with the same selection and an exact name from `development.tasks`. Supply the latest `info.draftRevision` from the patch or stat for edited drafts. Inspect exit code, stderr, truncation and output writes. Use `runporter_task_log` with task and logId for archived output. Tasks and logs require a selected workspace root `.`. Never widen a selection automatically.
 - Explain missing device grants or taskBlock. Stop on denial, stale selection, disconnect, timeout or uncertain result. Never replay a write or a task automatically.

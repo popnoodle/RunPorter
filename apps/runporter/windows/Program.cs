@@ -8,7 +8,7 @@ using System.Text.RegularExpressions;
 using static Native;
 using static Tree;
 
-internal static class Program
+internal static partial class Program
 {
     // Individual file rights only. Generic write would also grant CREATE_PIPE_INSTANCE.
     const uint ClientRights = 0x120083;
@@ -172,7 +172,7 @@ internal static class Program
             pipe.Write(Utf8.GetBytes(line+"\n"));
     }
 
-    static void Worker(string id, SecurityIdentifier broker, SecurityIdentifier worker, string root)
+    static bool Worker(string id, SecurityIdentifier broker, SecurityIdentifier worker, string root, string? release)
     {
         using var tree = new Tree(root, true);
         using var pipe = Listen(id, broker, worker);
@@ -194,10 +194,25 @@ internal static class Program
                 Reply(new { ok = new { protocol = 6, uid, locations = new[] { tree.Location } } });
                 continue;
             }
+            // Only the bound device on this authenticated local pipe can
+            // request another one-shot connection for a policy reload.
+            if (release != null && req.ValueKind == JsonValueKind.Object &&
+                req.TryGetProperty("op", out var op) && op.ValueKind == JsonValueKind.String)
+            {
+                if (op.GetString() == "paired-version") { Reply(new { ok = release }); continue; }
+                if (op.GetString() == "paired-reload")
+                {
+                    Reply(new { ok = true });
+                    // Wait for the old bridge to release the sole instance.
+                    while (NextRequest(input, pipe) != null) { }
+                    return true;
+                }
+            }
             try { Reply(new { ok = tree.Request(req) }); }
             catch (InvalidDataException e) { Reply(new { error = e.Message }); }
             catch (Exception) { Reply(new { error = "unavailable" }); }
         }
+        return false;
     }
 
     [DllImport("kernel32.dll", SetLastError=true)]
@@ -336,6 +351,29 @@ internal static class Program
                 Present(viewId, Peer(device), self);
                 return 0;
             }
+            if (elevated && args is ["pair-admin", var pairId, var ownerSid]) {
+                AdminRequest(pairId, Peer(ownerSid));
+                return 0;
+            }
+            if (elevated && args is ["batch-logon", var batchSid]) {
+                GrantBatch(Peer(batchSid));
+                return 0;
+            }
+            if (elevated && args is ["probe-source", var work]) {
+                ProbeSource(work);
+                return 0;
+            }
+            if (elevated && args is ["check-installation", var folder]) {
+                using var installed = new Tree(folder, false);
+                Owner.CheckInstallation(installed);
+                return 0;
+            }
+            // Both the owner wizard and the standard online account may
+            // query availability. This does not open a worker connection.
+            if ((standard || elevated) && args is ["pair-health", .. var names]) {
+                PipeHealth(names);
+                return 0;
+            }
             Check(standard, "standard-account-required");
             if (args is ["view-bridge", var id, var presenter])
             {
@@ -343,13 +381,25 @@ internal static class Program
                 Bridge(id, Peer(presenter), self, true);
                 return 0;
             }
+            // Inventory reads this marker from the child of the active Node
+            // process. Never infer the loaded build from a file on disk.
+            string? loaded = null;
+            if (args.Length > 1 && args[0].StartsWith("--loaded-version=", StringComparison.Ordinal)
+                && args[1] is "worker" or "builder" or "pair-server")
+            {
+                loaded = args[0]["--loaded-version=".Length..];
+                args = args[1..];
+            }
             switch (args)
             {
+                case ["pair-server", var channel]: AdminServer(channel,self); break;
                 case ["draft-server", var pipe]: OwnerChannel(pipe,self); break;
                 case ["draft-client", var pipe]: Bridge(pipe,self,self); break;
                 case ["builder", var pipe, var broker]: BuildWorker(pipe, Peer(broker), self); break;
                 case ["build-bridge", var pipe, var worker]: Bridge(pipe, Peer(worker), self, false, true); break;
-                case ["worker", var pipe, var broker, var root]: Worker(pipe, Peer(broker), self, root); break;
+                case ["worker", var pipe, var broker, var root]:
+                    while (Worker(pipe, Peer(broker), self, root, loaded)) { }
+                    break;
                 case ["bridge", var pipe, var worker]: Bridge(pipe, Peer(worker), self); break;
                 case ["dev-policy", var path]: Owner.DevPolicy(path); break;
                 case ["home", var home]: Owner.Guard(home, self); break;

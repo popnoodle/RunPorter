@@ -1,6 +1,7 @@
 import { BG_LOG_FILE_LIMIT } from '../../../packages/protocol/src/views.ts';
 import { execFileSync, spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { releaseId } from './release.ts';
+import { readFileSync, opendirSync, openSync, closeSync } from 'node:fs';
 import { Duplex } from 'node:stream';
 import { once } from 'node:events';
 import { randomBytes } from 'node:crypto';
@@ -24,8 +25,10 @@ export const windowsAccount = z.strictObject({
 export type WindowsAccount = z.infer<typeof windowsAccount>;
 
 // Never resolve dotnet from the project, inherited PATH, or the working directory.
-const helper = fileURLToPath(new URL('../windows/out/RunPorter.Windows.dll', import.meta.url));
-function host() {
+export const helper = fileURLToPath(
+  new URL('../windows/out/RunPorter.Windows.dll', import.meta.url),
+);
+export function host() {
   const { SystemRoot, ProgramFiles, USERPROFILE, LOCALAPPDATA, TEMP, TMP } = process.env;
   requireFile(
     process.platform === 'win32' && process.arch === 'x64' && ProgramFiles && SystemRoot,
@@ -55,8 +58,8 @@ export function native(command: string, args: string[] = [], input?: Buffer) {
       ...options,
       input,
       // Do not kill an offline publication during a flush or rollback.
-      timeout: command === 'review-publish' ? 0 : 15000,
-      maxBuffer: command === 'read' ? 1024 * 1024 : 65536,
+      timeout: command === 'review-publish' ? 0 : command === 'pair-admin' ? 120000 : 15000,
+      maxBuffer: command === 'read' || command === 'pair-admin' ? 1024 * 1024 : 65536,
       stdio: 'pipe',
     });
   } catch {
@@ -255,8 +258,15 @@ export function openWindows(
     },
     once(child, 'close').catch(() => {}),
   );
-  store = store.then((opened) => {
+  store = store.then(async (opened) => {
     opened.executorSid = account.sid;
+    // Older one-shot helpers reject the new local query as read-only.
+    const active = await opened.workerControl('paired-version').catch(() => undefined);
+    if (
+      typeof active === 'string' &&
+      /^[0-9]+\.[0-9]+\.[0-9]+\+pair1\.[a-z0-9]{1,20}$/.test(active)
+    )
+      opened.workerVersion = active;
     return opened;
   });
   if (account.builder) {
@@ -311,6 +321,27 @@ export function draftPipe(binding: string, serve: boolean) {
   const closed = once(child, 'close').catch(() => {});
   return { stream, closed, kill };
 }
+export function windowsRoot(path: string) {
+  requireFile(/^\/[A-Z]\//i.test(path), 'windows-workspace-required');
+  return path[1] + ':' + path.slice(2).replaceAll('/', '\\');
+}
+
+// The managed builder receives snapshots through its authenticated pipe.
+// Require access denied on both the project directory and the known input.
+function checkBuilderAccess(path: string) {
+  for (const open of [
+    () => opendirSync(path).closeSync(),
+    () => closeSync(openSync(join(path, 'Probe.cs'), 'r')),
+  ]) {
+    try {
+      open();
+    } catch (error) {
+      if (['EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) continue;
+      throw new FileFault('builder-access-unknown');
+    }
+    throw new FileFault('builder-workspace-access');
+  }
+}
 export async function windowsCli(args: string[]) {
   if (args.length === 1 && args[0] === 'windows-doctor') {
     const report = JSON.parse(native('doctor').toString());
@@ -334,8 +365,11 @@ export async function windowsCli(args: string[]) {
     const { permission, compileProfile } = await import('./profile.ts');
     const data = readFileSync(args[3]);
     requireFile(data.length <= 1048576, 'limit');
-    const p = compileProfile(permission.parse(JSON.parse(data.toString())));
+    const policy = permission.parse(JSON.parse(data.toString()));
+    const p = compileProfile(policy);
     requireFile(p.windows && p.taskNames.length > 0 && p.taskNames.length <= 64, 'invalid-task');
+    if (p.taskNames.includes('runporter-probe'))
+      checkBuilderAccess(windowsRoot(policy.roots.workspace));
     specs = JSON.stringify(p.taskNames.map((task) => builderGrant(p, task)));
     requireFile(Buffer.byteLength(specs) < 1048576, 'limit');
   }
@@ -344,6 +378,7 @@ export async function windowsCli(args: string[]) {
     executable,
     [
       helper,
+      '--loaded-version=' + releaseId,
       build ? 'builder' : 'worker',
       pipe.parse(args[1]),
       sid.parse(args[2]),

@@ -340,7 +340,12 @@ test(
     skillCli(['bind', 'app', '--alias', '工作机', '--root', '.', '--project', '客户端=src']);
     const { skillTools } = await import('../bin/skill-mcp.ts');
     const { dispatchBinding } = await import('../src/local.ts');
-    const runtime = { isolatedPatches: true, tasks: ['build', 'test'], pinnedTasks: true };
+    const runtime = {
+      isolatedPatches: true,
+      tasks: ['build', 'test'],
+      pinnedTasks: true,
+      probe: true,
+    };
     const live = { ...bound, revision: 1, generation: 2, policyDigest: 'a'.repeat(64), runtime };
     const pin = dispatchBinding.strip().parse(live);
     const draftRevision = randomUUID();
@@ -378,13 +383,26 @@ test(
       server.call({ name: 'runporter_' + name, arguments: args }, new AbortController().signal);
     async function select(project?: string) {
       const result = await invoke('devices', { target: '工作机', project });
-      assert(result && 'development' in result && result.selection);
+      assert(
+        result &&
+          'selection' in result &&
+          'development' in result &&
+          result.selection &&
+          result.development,
+      );
       return result;
     }
     const sub = await select('客户端');
     assert.equal(sub.development.taskBlock, 'workspace-root-required');
     assert.deepEqual(sub.development.tasks, []);
     const child = { selection: sub.selection };
+    const diagnostics = await invoke('doctor', { ...child, visibleTools: [] });
+    assert(
+      diagnostics &&
+        'issues' in diagnostics &&
+        diagnostics.issues.some((i) => i.code === 'tool-filtered'),
+    );
+    await assert.rejects(invoke('self_test', child), /workspace-root-required/);
     await assert.rejects(invoke('run', { ...child, task: 'test' }), /workspace-root-required/);
     await assert.rejects(
       invoke('task_log', { ...child, task: 'test', logId }),
@@ -413,6 +431,13 @@ test(
     const workspace = await select();
     assert.deepEqual(workspace.development.tasks, runtime.tasks);
     await assert.rejects(invoke('apply_patch', { ...child, ...patch }), /select-project/);
+    await assert.rejects(invoke('self_test', child), /select-project/);
+    assert.equal(
+      await invoke('self_test', { selection: workspace.selection, task: 'build' }),
+      undefined,
+    );
+    await invoke('self_test', { selection: workspace.selection });
+    assert.deepEqual(sent.pop(), { type: 'self-test', ifBound: pin });
     const args = { selection: workspace.selection, task: 'build' };
     await assert.rejects(invoke('run', { ...args, task: 'unknown' }), /invalid-task/);
     for (const change of [
@@ -425,7 +450,13 @@ test(
       assert.equal(await invoke('run', { ...args, ...change }), undefined);
     assert.equal(sent.length, 0);
     const run = await invoke('run', { ...args, draftRevision });
-    assert(run && 'error' in run && run.error === 'task-failed' && run.stderr === 'error');
+    assert(
+      run &&
+        'error' in run &&
+        run.error === 'task-failed' &&
+        'stderr' in run &&
+        run.stderr === 'error',
+    );
     assert.deepEqual(sent.pop(), {
       type: 'command',
       ifBound: pin,

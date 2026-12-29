@@ -555,7 +555,10 @@ export async function sendFile(
     if (info.kind === 'patched')
       requireFile(
         plan.request.action === 'apply_patch' &&
-          info.version === sha256(plan.request.version + requestId + info.sha256),
+          info.version ===
+            (plan.request.probeBase && plan.request.probeBase !== plan.request.version
+              ? plan.request.probeBase
+              : sha256(plan.request.version + requestId + info.sha256)),
         'write-receipt',
       );
     if (reviewedPatch)

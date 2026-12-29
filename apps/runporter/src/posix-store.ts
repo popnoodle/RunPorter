@@ -178,6 +178,9 @@ export async function attachStore(
   return {
     uid,
     locations,
+    // Private device control, never forwarded from a file operation.
+    workerVersion: undefined as string | undefined,
+    workerControl: (op: 'paired-version' | 'paired-reload') => send<unknown>({ op }),
     builderUid: undefined as number | undefined,
     executorSid: undefined as string | undefined,
     builderSid: undefined as string | undefined,

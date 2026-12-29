@@ -103,6 +103,15 @@ try {
     if (/\.(cs|csproj|ps1|mjs)$/.test(name))
       copyFileSync(join(source, 'windows', name), join(stage, 'windows', name));
   }
+  // Identify the shipped code, including the native helper sources and the Skill.
+  const hash = createHash('sha256');
+  for (const entry of readdirSync(stage, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => join(entry.parentPath, entry.name).slice(stage.length + 1))
+    .sort()) {
+    hash.update(entry + '\0').update(readFileSync(join(stage, entry)));
+  }
+  write('package.json', { ...manifest, runporterBuild: hash.digest('hex').slice(0, 16) });
   chmodSync(join(stage, 'bin/runporter'), 0o755);
   mkdirSync(dist, { recursive: true });
   // Ship the narrow lock and sources. Installation never needs a build step.

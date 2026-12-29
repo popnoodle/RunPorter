@@ -255,7 +255,7 @@ export const scopePath = (root: string, path: string) => {
 export type LiveDevice = {
   deviceId: string;
   workspace: string;
-  runtime?: { isolatedPatches?: boolean; tasks?: string[]; pinnedTasks?: boolean };
+  runtime?: import('./doctor.ts').Runtime;
   alias?: string;
   phase: string;
   policyDigest?: string;
@@ -272,6 +272,7 @@ export function selectionManager(
     profile: Profile;
     bound: LiveDevice;
     root: string;
+    roots: string[];
     expires: number;
     controller: AbortController;
   };
@@ -322,7 +323,15 @@ export function selectionManager(
         const match = discover(bound, filter, p, data).devices[0];
         if (match) {
           devices.push(match);
-          matches.push({ profile: p, root: match.root, bound });
+          matches.push({
+            profile: p,
+            root: match.root,
+            bound,
+            roots: [
+              ...(data.root === '.' ? [p.workspace] : []),
+              ...data.projects.filter((item) => item.path === '.').map((item) => item.name),
+            ],
+          });
         }
       } catch {
         unavailable.push(p.name);

@@ -143,7 +143,9 @@ $runporter 工作机 查看 images/icon.png
 args = ["mcp", "--skill", "app", "--paired-dev"]
 ```
 
-开关作用于名单中的所有 profile。若使用 `enabled_tools`，按需加入 `runporter_apply_patch`、`runporter_run`、`runporter_task_log`。先试 `$runporter 工作机 查看远程开发权限和可用任务`。选择设备后，`development` 显示补丁开关、可用任务和任务不可用的原因。
+先用 `runporter --profile app doctor --codex` 检查现有部署。`verified` 表示设备已连接，`--paired-dev` 只显示已有授权。若仍为 `read-only` 且没有任务，按[已配对设备首次授权](docs/runporter-paired-dev.md)在 Windows 本机和 Mac 管理端各确认一次。默认只准备隔离编译自检，业务任务需在首次授权时明确列出。确认过的自动任务可直接复用，逐次审批任务仍会请求审批。
+
+开关作用于名单中的所有 profile。若使用 `enabled_tools`，按需加入 `runporter_doctor`、`runporter_apply_patch`、`runporter_run`、`runporter_task_log`、`runporter_self_test`。先试 `$runporter 工作机 查看远程开发权限和可用任务`。选择设备后，`development` 显示补丁开关、可用任务和任务不可用的原因。
 
 - **改代码**。服务端和设备端须已配置[隔离补丁](docs/runporter-workspaces.md#隔离补丁)。只能编辑当前项目下列入 `patchPaths` 的文件。改动留在共享草稿中，由所有者审阅后应用。
 - **编译与测试**。任务和日志可能涉及整个工作区，仅在已授权并选中根目录 `.` 时开放。上例的 `src` 子目录仍可编辑获准的文件。若提示 `upgrade-service`，请升级并重启服务。任务名以两端登记的清单为准，仍需通过原有审批。

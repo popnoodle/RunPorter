@@ -1,3 +1,5 @@
+import { pairedCoordinator, type Coordinator } from './paired-sync.ts';
+import { deviceMaintenance } from './paired-runtime.ts';
 import { windowsStatus, windowsControl } from './windows-control.ts';
 import { once } from 'node:events';
 import { chmodSync, existsSync, lstatSync, unlinkSync } from 'node:fs';
@@ -32,7 +34,13 @@ type Phase = {
 type Ready = (event: object) => void;
 type Owner = ReturnType<typeof runtimeLock>;
 
-async function serve(home: string, owner: Owner, signal: AbortSignal, report: Ready) {
+async function serve(
+  home: string,
+  owner: Owner,
+  signal: AbortSignal,
+  report: Ready,
+  changes: Coordinator,
+) {
   const config = load(home, 'server.json', serverConfig);
   const all = profiles(config);
   const policy = all[0];
@@ -63,6 +71,7 @@ async function serve(home: string, owner: Owner, signal: AbortSignal, report: Re
         config.port,
         slots,
         config.publicListen,
+        changes,
       );
       try {
         report({ phase: 'listening', url: service.url, deviceId, revision, fingerprint });
@@ -189,6 +198,7 @@ async function online(
   signal: AbortSignal,
   stop: () => void,
   report: Ready,
+  changes: Coordinator,
 ) {
   const { enrollment, config, policy, all } = deviceProfile(home);
   owner.accept('device', config);
@@ -196,6 +206,17 @@ async function online(
   let state: Phase = { deviceId, revision, phase: 'connecting' };
   const slots: FileExecutor[] = [];
   const closeControl = await control(home, () => state, stop, slots);
+  const lifetime = new AbortController();
+  const registration = policy.windows
+    ? deviceMaintenance(
+        home,
+        config,
+        enrollment,
+        changes,
+        AbortSignal.any([signal, lifetime.signal]),
+        slots,
+      )
+    : undefined;
   try {
     const files = await openFiles(policy, join(home, 'history'), config.account, home, stop);
     let draftClose: (() => Promise<void>) | undefined;
@@ -229,11 +250,19 @@ async function online(
           );
           retry = 250;
           state = { deviceId, revision, phase: 'verified', generation: link.generation };
+          changes.verified(revision);
+          registration?.(link);
           report(state);
           if (!link.signal.aborted) await once(link.signal, 'abort');
         } catch (error) {
           if (signal.aborted) break;
-          if (error instanceof DeviceRefusal) throw error;
+          if (error instanceof DeviceRefusal) {
+            if (error.message !== 'Incompatible file policy' || !changes.phase()) throw error;
+            // The peer can reach its next revision before our sync response.
+            // Allow the authenticated side exchange to catch up without
+            // continuously exhausting the gateway's retry budget.
+            retry = 15000;
+          }
         }
         if (signal.aborted) break;
         state = { deviceId, revision, phase: policy.windows ? 'connecting' : 'offline' };
@@ -243,9 +272,10 @@ async function online(
       }
     } finally {
       await draftClose?.();
-      await Promise.all([files, ...extra].map((f) => f.close()));
+      await Promise.all([files, ...extra].map((f) => f.close(signal.reason === 'paired-reload')));
     }
   } finally {
+    lifetime.abort();
     await closeControl();
   }
 }
@@ -263,16 +293,50 @@ export async function runDaemon(role: 'serve' | 'online', home: string, report: 
   function reload() {
     active.abort();
   }
+  const changes = pairedCoordinator(home, role === 'serve' ? 'server' : 'device', owner, () => {
+    const prior = active;
+    setTimeout(() => prior.abort('paired-reload'), 200);
+  });
+  const timer = setInterval(() => {
+    try {
+      changes.tick();
+    } catch {
+      console.error('paired-recovery-required');
+      stop();
+    }
+  }, 1000);
+  let retrySince = 0;
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
   process.on('SIGHUP', reload);
   try {
     do {
       active = new AbortController();
-      if (role === 'serve') await serve(home, owner, active.signal, report);
-      else await online(home, owner, active.signal, stop, report);
+      changes.recover();
+      changes.tick();
+      try {
+        if (role === 'serve') await serve(home, owner, active.signal, report, changes);
+        else await online(home, owner, active.signal, stop, report, changes);
+        retrySince = 0;
+      } catch (error) {
+        // Scheduled Windows file workers can take up to a minute to restart
+        // their one-shot pipe after a policy reload.
+        const phase = changes.phase();
+        retrySince ||= Date.now();
+        if (
+          !(error instanceof DeviceRefusal) &&
+          !stopped &&
+          role === 'online' &&
+          (phase === 'switching' || phase === 'restored') &&
+          Date.now() - retrySince < 80000
+        ) {
+          await delay(1500);
+        } else if (!changes.failed()) throw error;
+        active.abort();
+      }
     } while (!stopped && active.signal.aborted);
   } finally {
+    clearInterval(timer);
     process.off('SIGTERM', stop);
     process.off('SIGINT', stop);
     process.off('SIGHUP', reload);

@@ -35,11 +35,15 @@ function relative(path: string) {
 const pattern = z
   .string()
   .refine((value) => relative(value.endsWith('/**') ? value.slice(0, -3) : value));
-const rule = z.strictObject({
-  action: z.enum(['*', ...actions]),
-  paths: z.array(pattern).nonempty().optional(),
-  decision: z.enum(['deny', 'ask', 'allow']),
-});
+export const taskId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/);
+const rule = z
+  .strictObject({
+    task: taskId.optional(),
+    action: z.enum(['*', ...actions]),
+    paths: z.array(pattern).nonempty().optional(),
+    decision: z.enum(['deny', 'ask', 'allow']),
+  })
+  .refine((rule) => rule.task === undefined || rule.action === 'run');
 export const grant = z.strictObject({
   ...binding,
   approvalMode: z.enum(modes),
@@ -70,6 +74,7 @@ const effect = z.discriminatedUnion('action', [
   z.strictObject({
     ...target,
     action: z.literal('run'),
+    task: taskId.optional(),
     isolated: z.boolean(),
     registeredAndMatched: z.boolean(),
     outbound: z.boolean(),
@@ -116,6 +121,7 @@ function evaluate(policy: Grant, item: Effect): Decision {
     if (command && !item.isolated) return deny('missing-isolation');
   }
   if (item.action === 'run') {
+    if (!item.task && policy.rules.some((rule) => rule.task)) return deny('missing-task');
     if (!item.registeredAndMatched) return deny('invalid-task');
     if (!item.isolated) return deny('missing-isolation');
     if (item.outbound && sandbox !== 'off') return deny('sandbox-network');
@@ -130,6 +136,7 @@ function evaluate(policy: Grant, item: Effect): Decision {
   const applicable = policy.rules.filter(
     (rule) =>
       (rule.action === '*' || rule.action === item.action) &&
+      (!rule.task || (item.action === 'run' && rule.task === item.task)) &&
       (!rule.paths || rule.paths.some((path) => matches(path, item.path))),
   );
   if (applicable.some((rule) => rule.decision === 'deny')) return deny('explicit-deny');

@@ -4,6 +4,8 @@
 
 这一版的文件能力版本为 12。服务、设备和其他工作区必须使用配套版本。先在独立目录演练，备份旧程序和配置，再同时升级两端。回环直连的只读配置可以原样保留。升级程序不会自动授权补丁、构建、桌面或对外监听。以下示例使用合成项目。 非回环直连、代理或旧版 HTTP 预览配置需按第 4 节迁移并在两端递增同一修订号。
 
+已配对 Windows 设备先运行 [doctor 和首次授权向导](runporter-paired-dev.md)，可复用现有登记并自动同步固定任务。以下手工流程适合独立部署或定制策略。
+
 ## 1. 安装、登记与自启
 
 使用 Node.js 24。在源码根目录运行 `npm ci --ignore-scripts` 和 `npm run package:runporter`。从可信构建渠道独立核对 SHA-256，禁止只相信与归档一起下载的摘要。由安装管理员把程序与各账号的状态目录分开保存。Windows x64 安装系统 Node、npm 和 .NET 8 SDK，使用 `C:\Program Files` 下的直接子目录。安装脚本沿用 [Windows 安装流程](../apps/runporter/windows/Install.ps1)。

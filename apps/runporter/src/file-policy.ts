@@ -2,7 +2,7 @@ import { MAX_BG_LOG_LINES } from '../../../packages/protocol/src/views.ts';
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import { z } from 'zod';
-import { compilePolicy, grant, type Effect, type PolicyScope } from './policy.ts';
+import { compilePolicy, grant, taskId, type Effect, type PolicyScope } from './policy.ts';
 
 export const maxBytes = 1024 * 1024;
 export const fileCapabilityVersion = 12;
@@ -125,7 +125,12 @@ export const fileRequest = z.discriminatedUnion('action', [
       .optional(),
   }),
   z.strictObject({ action: z.literal('digest'), path }),
-  z.strictObject({ action: z.literal('apply_patch'), path, version: digest }),
+  z.strictObject({
+    action: z.literal('apply_patch'),
+    path,
+    version: digest,
+    probeBase: digest.optional(),
+  }),
   z.strictObject({
     action: z.literal('discard_draft'),
     path: z.literal('.'),
@@ -199,7 +204,7 @@ const args = z
   )
   .max(64)
   .refine((values) => Buffer.byteLength(JSON.stringify(values)) <= 16384);
-export const taskId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/);
+export { taskId };
 export const logView = {
   tail: z.int().min(1).max(MAX_BG_LOG_LINES).optional(),
   filter: z
@@ -800,6 +805,13 @@ export function filePolicy(
     const mutation = !readActions.has(action);
     if (windows && !patches) requireFile(!mutation, 'read-only');
     if (action === 'apply_patch') {
+      if (request.probeBase)
+        requireFile(
+          windows &&
+            request.path === 'Probe.cs' &&
+            enabled?.tasks?.['runporter-probe']?.workspace === identity.workspace,
+          'invalid-probe',
+        );
       requireFile(!protectedInput?.(request.path), 'protected-build-input');
       requireFile(patches?.includes(request.path), 'patch-disabled');
     } else if (action === 'discard_draft') {
@@ -945,7 +957,14 @@ export function filePolicy(
     requireFile(!config.isolated || source.ref.root === 0, 'outside-workspace');
     const effects: Effect[] = source.targets.map((facts) =>
       request.action === 'run'
-        ? { ...facts, action: 'run', registeredAndMatched: true, isolated: true, outbound: false }
+        ? {
+            ...facts,
+            action: 'run',
+            task: request.task,
+            registeredAndMatched: true,
+            isolated: true,
+            outbound: false,
+          }
         : { ...facts, action: 'exec', input: request.input ?? 'none', isolated: config.isolated },
     );
     const result = decide(effects, approverAvailable);

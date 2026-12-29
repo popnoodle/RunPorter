@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { pairedCli, pairedUsage, pairedFailure } from './paired.ts';
 import { serviceCli, serviceUsage } from './service.ts';
 import { present } from '../src/presenter.ts';
 import { workflowCli, workflowUsage } from './workflows.ts';
@@ -53,6 +54,8 @@ if (
     'draft-diff',
     'draft-export',
     'windows-doctor',
+    'doctor',
+    'enable-dev',
     'dev-host',
   ].includes(command)
 ) {
@@ -89,7 +92,7 @@ const caller =
     'move',
   ].includes(command) ||
   (command === 'status' && !!uid);
-if (named !== undefined && !caller) {
+if (named !== undefined && !caller && !['doctor', 'self-test'].includes(command)) {
   console.error(profilesUsage);
   process.exit(2);
 }
@@ -157,7 +160,20 @@ async function approvals() {
     socket.destroy();
   }
 }
-if (command === 'windows-builder' || command === 'windows-worker' || command === 'windows-doctor') {
+if (['doctor', 'self-test', 'enable-dev'].includes(command)) {
+  try {
+    await pairedCli(command, process.argv.slice(3), named);
+  } catch (e) {
+    const failure = pairedFailure(command, e);
+    console.error(JSON.stringify(failure));
+    if (!failure.next) console.error(pairedUsage);
+    process.exitCode = 1;
+  }
+} else if (
+  command === 'windows-builder' ||
+  command === 'windows-worker' ||
+  command === 'windows-doctor'
+) {
   try {
     process.exitCode = await windowsCli(process.argv.slice(2));
     // End of a one-shot worker pipe must trigger the scheduler's restart policy.
@@ -333,6 +349,7 @@ function displayHelp() {
   if (process.platform === 'win32') {
     console.log(
       serviceUsage,
+      pairedUsage,
       draftUsage,
       'runporter windows-doctor | windows-worker <pipe> <broker-sid> <NTFS-directory> | windows-builder <pipe> <broker-sid> <policy.json>\nrunporter register | online | status | offline | logout | self-revoke',
     );
@@ -341,6 +358,7 @@ function displayHelp() {
   console.log(
     [
       ownerUsage,
+      pairedUsage,
       draftUsage,
       profilesUsage,
       skillUsage,

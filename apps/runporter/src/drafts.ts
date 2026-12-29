@@ -161,6 +161,7 @@ export function draftStore(physical: Store, vault?: Recovery) {
     payload: Buffer,
     id: string,
     active: () => void,
+    probeBase?: string,
   ) {
     expire();
     const old = drafts.get(ref.path);
@@ -169,6 +170,15 @@ export function draftStore(physical: Store, vault?: Recovery) {
     active();
     // Compare and publish synchronously, also when two approvals raced.
     requireFile(drafts.get(ref.path) === old, 'conflict');
+    if (probeBase) {
+      if (probeBase === ref.version) requireFile(!old, 'probe-draft-present');
+      else {
+        requireFile(old?.base === probeBase && old.before === sha256(payload), 'probe-conflict');
+        // Only the exact probe bytes and version can remove this one overlay.
+        const result = restore(ref.path, revision);
+        return { version: probeBase, draftRevision: result.draftRevision };
+      }
+    }
     const delta = payload.length - (old?.bytes.length ?? 0);
     requireFile(
       size + delta <= 16 * maxBytes && retained + delta <= 64 * maxBytes,

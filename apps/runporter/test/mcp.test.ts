@@ -44,6 +44,7 @@ test(
     const desktop = await connect(t, [...args, '--desktop'], root);
     const expected = [
       'devices',
+      'doctor',
       'list',
       'stat',
       'read',
@@ -106,7 +107,7 @@ test(
         .filter((t) => t.annotations?.destructiveHint)
         .map((t) => t.name)
         .sort(),
-      ['runporter_apply_patch', 'runporter_run'],
+      ['runporter_apply_patch', 'runporter_run', 'runporter_self_test'],
     );
     assert(tools.some((t) => t.name === 'runporter_task_log' && t.annotations?.readOnlyHint));
     assert(tools.some((t) => t.name === 'runporter_screenshot'));

@@ -143,7 +143,9 @@ Keep your existing pairing, profiles, aliases and project mappings. After updati
 args = ["mcp", "--skill", "app", "--paired-dev"]
 ```
 
-This applies to all listed profiles. If using `enabled_tools`, include the tools you need from `runporter_apply_patch`, `runporter_run` and `runporter_task_log`. Try `$runporter 工作机 Show available development permissions and tasks`. After selection, `development` reports patch support, available tasks and any reason tasks are unavailable.
+Check the existing deployment with `runporter --profile app doctor --codex`. A verified connection proves pairing. The flag exposes existing grants only. For a read-only Windows workspace follow the [owner setup guide](docs/runporter-paired-dev.md) to confirm the same plan once on Windows and once on the Mac management account. The default plan grants a compiler probe only. Include business tasks at setup to reuse automatic grants. Prompted tasks still need review each time.
+
+This applies to all listed profiles. If using `enabled_tools`, include the tools you need from `runporter_doctor`, `runporter_apply_patch`, `runporter_run`, `runporter_task_log` and `runporter_self_test`. Try `$runporter 工作机 Show available development permissions and tasks`. After selection, `development` reports patch support, available tasks and any reason tasks are unavailable.
 
 - Both peers must grant [isolated patches](docs/runporter-workspaces.md#隔离补丁). Edits are limited to files in `patchPaths` inside the selected project. The owner reviews and applies the shared draft.
 - Tasks and logs can span the workspace, so they require an authorized selection at root `.`. The `src` example above still permits approved draft edits. For `upgrade-service`, update and restart the service. Only tasks registered on both peers can run, subject to existing approvals.

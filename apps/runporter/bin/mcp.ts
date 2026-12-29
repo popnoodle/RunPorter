@@ -1,3 +1,4 @@
+import { releaseId } from '../src/release.ts';
 // A narrow stdio client of the authenticated request socket. It has no access
 // to the administration channel, approvals, device credentials or arbitrary local files.
 import { z } from 'zod';
@@ -269,7 +270,7 @@ export async function mcp(args: string[]) {
       return ok({
         protocolVersion: versions.has(params.protocolVersion) ? params.protocolVersion : version,
         capabilities: { tools: {} },
-        serverInfo: { name: 'runporter', version: '0.0.0' },
+        serverInfo: { name: 'runporter', version: releaseId },
       });
     }
     if (state !== 'ready') return fail(id, -32600, 'Not initialized');

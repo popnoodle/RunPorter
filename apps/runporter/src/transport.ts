@@ -1,4 +1,8 @@
-import { readFileSync } from 'node:fs';
+import { releaseId, installation, startup } from './release.ts';
+import { syncError, syncRequest, type Coordinator } from './paired-sync.ts';
+import { effectiveTasks } from './paired-plan.ts';
+import { pairedCheck, probeTask } from './paired-check.ts';
+import { checkDispatch } from './local.ts';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
 import http2 from 'node:http2';
@@ -17,6 +21,7 @@ import { overlaps } from './posix-store.ts';
 import type { Caller } from './approvals.ts';
 import {
   requireFile,
+  FileFault,
   fileCapabilityVersion,
   slotBinding,
   type Operation,
@@ -32,9 +37,23 @@ const release = z
   .string()
   .regex(/^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-z0-9.-]+)?$/i)
   .max(48);
-const runtimeVersion = release.parse(
-  JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version,
-);
+const runtimeVersion = release.parse(releaseId);
+const syncFrame = z.strictObject({
+  type: z.literal('paired-sync'),
+  deviceId: z.uuid(),
+  token: secret,
+  request: syncRequest,
+});
+const health = z.strictObject({
+  type: z.literal('health'),
+  ...binding,
+  startup: z.enum(['service-entry', 'direct']),
+  installation: z.enum(['source', 'package']),
+  workers: z.array(release.nullable()).max(16).optional(),
+  builders: z
+    .array(z.enum(['unconfigured', 'available', 'unavailable', 'busy', 'unknown']))
+    .max(16),
+});
 const machine = z.enum(['win32', 'darwin', 'linux']);
 const hello = z.strictObject({
   type: z.literal('online'),
@@ -55,6 +74,7 @@ const offer = z.strictObject({
   protocol: z.literal(protocol),
   ...binding,
   loginPublicKey: publicKey,
+  paired: z.literal(true).optional(),
   files: capability.optional(),
 });
 const host = z.strictObject({ type: z.literal('host'), ...binding, hostPublicKey: publicKey });
@@ -80,6 +100,7 @@ function bindCarrier(socket: WebSocket, end: () => void) {
 
 type Link = {
   version?: string;
+  health?: z.infer<typeof health>;
   platform?: z.infer<typeof machine>;
   lease: Lease;
   phase: 'control' | 'carrier' | 'verified';
@@ -129,6 +150,7 @@ export async function listenTransport(
   port = 0,
   additional: { files: FileJournal; access?: LocalAccess }[] = [],
   listenAddress?: string,
+  coordinator?: Coordinator,
 ) {
   const slots = files
     ? [{ files, access }, ...additional].map((slot) => ({
@@ -161,6 +183,16 @@ export async function listenTransport(
       socket.close(4001, reason);
     };
     return (value: unknown) => {
+      if (current?.phase === 'verified' && current.version?.includes('+pair1.')) {
+        const report = health.parse(value);
+        check(current.lease, report);
+        requireFile(
+          !current.lease.signal.aborted && report.builders.length === slots.length,
+          'stale-selection',
+        );
+        current.health = report;
+        return;
+      }
       if (current) {
         if (current.hostKey || current.lease.signal.aborted)
           throw new Error('Host key already bound');
@@ -184,7 +216,39 @@ export async function listenTransport(
           return refuse('Inactive carrier');
         check(link.lease, frame);
         peer.authenticated('carrier');
-        void verifyCarrier(link, socket, link.hostKey).catch(link.lease.release);
+        void verifyCarrier(link, socket, link.hostKey)
+          .then(() => {
+            if (files && files.policy.identity.deviceId === link.lease.deviceId)
+              coordinator?.verified(files.policy.identity.revision);
+          })
+          .catch(link.lease.release);
+        return;
+      }
+      if (coordinator && (value as { type?: string })?.type === 'paired-sync') {
+        const packet = syncFrame.parse(value);
+        const { deviceId, token, request } = packet;
+        if (
+          files?.policy.identity.deviceId !== deviceId ||
+          registry.authenticate(token)?.deviceId !== deviceId
+        )
+          return refuse('Unauthorized');
+        peer.authenticated('control');
+        const link = links.get(deviceId);
+        try {
+          send(
+            socket,
+            coordinator.synchronize(
+              request,
+              link?.phase === 'verified' && link.version === runtimeVersion
+                ? link.lease.connectionId
+                : undefined,
+            ),
+          );
+        } catch (error) {
+          const reason = syncError.safeParse(error instanceof FileFault ? error.code : undefined);
+          send(socket, { error: reason.success ? reason.data : 'plan-refused' });
+        }
+        socket.close();
         return;
       }
       const removal = withdraw.safeParse(value);
@@ -236,6 +300,7 @@ export async function listenTransport(
         protocol,
         ...reference(lease),
         loginPublicKey: login.public,
+        ...(coordinator && request.data.version === runtimeVersion ? { paired: true } : {}),
         files: capability,
       });
     };
@@ -309,10 +374,43 @@ export async function listenTransport(
   };
   for (const { files, access } of slots) {
     if (!access) continue;
-    const { deviceId } = files.policy.identity;
+    const { deviceId, workspace } = files.policy.identity;
+    // slotBinding is order independent. Both ends sort health entries by
+    // the same capability so a reordered configuration cannot mix roles.
+    const slotIndex = slots
+      .map((s) => s.files.policy.capability)
+      .sort()
+      .indexOf(files.policy.capability);
+    let testing = false;
+    const taskApprovals = effectiveTasks(files.policy);
+    const current = () => ({
+      deviceId,
+      workspace,
+      revision: files.policy.identity.revision,
+      policyDigest: files.policy.capability,
+      generation: links.get(deviceId)?.lease.generation,
+      phase: links.get(deviceId)?.phase ?? 'offline',
+    });
     try {
       locals.push(
         await listenLocal(access, {
+          manage: coordinator && ((cmd) => coordinator.manage(workspace, cmd)),
+          pairedCheck: async (pin, caller) => {
+            requireFile(!testing, 'busy');
+            testing = true;
+            try {
+              const result = await pairedCheck(files.policy, async (op, diff) => {
+                checkDispatch(pin, current());
+                const reply = await file(deviceId, op, diff, caller, files);
+                checkDispatch(pin, current());
+                return reply.info;
+              });
+              coordinator?.checked(workspace, !result.error);
+              return result;
+            } finally {
+              testing = false;
+            }
+          },
           remember: files.remember,
           recall: files.recall,
           background: (task) => {
@@ -330,6 +428,15 @@ export async function listenTransport(
             runtime: {
               protocol: fileCapabilityVersion,
               serverVersion: runtimeVersion,
+              serviceEntry: startup,
+              serviceInstall: installation,
+              deviceEntry: links.get(deviceId)?.health?.startup,
+              deviceInstall: links.get(deviceId)?.health?.installation,
+              workerVersion: links.get(deviceId)?.health?.workers?.[slotIndex],
+              builder: links.get(deviceId)?.health?.builders[slotIndex],
+              activation: coordinator?.brief(workspace),
+              taskApprovals,
+              probe: files.policy.windows && files.policy.taskNames.includes(probeTask),
               deviceVersion: links.get(deviceId)?.version,
               platform: files.policy.views?.info
                 ? links.get(deviceId)?.platform
@@ -513,7 +620,31 @@ export async function connectDevice(
     signal.throwIfAborted();
     if (!attached) throw new Error('Missing SSH transport');
     control.on('message', close);
-    return { ...id, signal, close };
+    return {
+      ...id,
+      signal,
+      close,
+      paired: !!accepted.paired,
+      report(
+        builders: z.infer<typeof health>['builders'],
+        workers?: z.infer<typeof health>['workers'],
+      ) {
+        if (!accepted.paired || signal.aborted) return;
+        const keys = slots.map((s) => s.policy.capability);
+        const order = [...keys].sort().map((key) => keys.indexOf(key));
+        send(
+          control,
+          health.parse({
+            type: 'health',
+            ...id,
+            installation,
+            startup,
+            builders: order.map((i) => builders[i]),
+            workers: workers && order.map((i) => workers[i]),
+          }),
+        );
+      },
+    };
   } catch (error) {
     close();
     throw refusal ?? error;

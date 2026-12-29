@@ -11,14 +11,8 @@ import {
   type FileRequest,
 } from '../src/file-policy.ts';
 import { tailView } from '../src/text.ts';
-import {
-  selectedBase,
-  scopePath,
-  selector,
-  selectionManager,
-  skillRegistry,
-  type LiveDevice,
-} from './skill.ts';
+import { selectedBase, scopePath, selector, selectionManager, skillRegistry } from './skill.ts';
+import { development, diagnose, devTools } from './doctor.ts';
 import { patchFields, taskReceipt } from './mcp-development.ts';
 import { request } from './request.ts';
 import { dispatchBinding } from '../src/local.ts';
@@ -43,6 +37,10 @@ const selected = {
 const at = { ...selected, path };
 const task = { ...selected, task: taskId, ...logView };
 const developmentTools = {
+  self_test: [
+    z.strictObject(selected),
+    'Only on explicit request, compile the approved synthetic Probe.cs, introduce and repair one isolated error and verify unchanged source. Never retry an uncertain result.',
+  ],
   apply_patch: [
     z.strictObject({ ...at, ...patchFields }),
     'Patch one authorized UTF-8 file in the isolated draft only. Use its read version and @@ hunks without file headers, ending in a newline. Keep info.draftRevision for run.',
@@ -58,6 +56,13 @@ const developmentTools = {
 } as const;
 const definitions = {
   ...developmentTools,
+  doctor: [
+    z.strictObject({
+      ...selected,
+      visibleTools: z.array(z.enum(devTools)).max(devTools.length).optional(),
+    }),
+    'Read paired deployment, policy, task approvals and next steps. Optionally supply the development tools visible in this host session. Never installs or activates anything.',
+  ],
   devices: [
     selector,
     'List trusted devices with {} or select one with target (alias, profile) and optional project. Every discovery invalidates the previous selection.',
@@ -155,23 +160,6 @@ export function desktopStatus(enabled: boolean, shared?: boolean) {
   return 'requires-project-and-owner-approval';
 }
 
-function development({ runtime }: LiveDevice, root: string) {
-  // The task snapshot, outputs and archived logs may span the entire workspace.
-  const taskBlock =
-    root !== '.'
-      ? 'workspace-root-required'
-      : !runtime?.tasks?.length
-        ? 'no-tasks'
-        : runtime.pinnedTasks !== true
-          ? 'upgrade-service'
-          : undefined;
-  return {
-    isolatedPatches: runtime?.isolatedPatches === true,
-    tasks: taskBlock ? [] : (runtime?.tasks ?? []),
-    taskBlock,
-  };
-}
-
 export function skillTools(
   profiles: string[],
   desktop: boolean,
@@ -196,8 +184,8 @@ export function skillTools(
       description: definitions[name][1],
       inputSchema: z.toJSONSchema(definitions[name][0], { target: 'draft-7' }),
       annotations: {
-        readOnlyHint: name !== 'apply_patch' && name !== 'run',
-        destructiveHint: name === 'apply_patch' || name === 'run',
+        readOnlyHint: name !== 'apply_patch' && name !== 'run' && name !== 'self_test',
+        destructiveHint: name === 'apply_patch' || name === 'run' || name === 'self_test',
         openWorldHint: false,
       },
     }));
@@ -211,16 +199,23 @@ export function skillTools(
         params.arguments === undefined ? {} : params.arguments,
         signal,
       );
-      if (!pairedDev || !result.selection) return result;
-      const { bound, root } = router.verify(result.selection);
-      return { ...result, development: development(bound, root) };
+      if (!result.selection) return result;
+      const { bound, root, roots } = router.verify(result.selection);
+      const doctor = diagnose(bound, root, roots, { pairedDev, desktop });
+      if (!pairedDev) return { ...result, issues: doctor.issues };
+      return {
+        ...result,
+        selection: result.selection,
+        issues: doctor.issues,
+        development: doctor.development,
+      };
     }
     const parsed = definitions[name][0].safeParse(params.arguments ?? {});
     if (!parsed.success) return;
     requireFile('selection' in parsed.data, 'select-project');
     const args = parsed.data;
     const { selection, ...fields } = args;
-    const { profile, root, controller, bound } = router.verify(selection);
+    const { profile, root, roots, controller, bound } = router.verify(selection);
     const pinned = dispatchBinding.strip().safeParse(bound);
     requireFile(pinned.success, 'upgrade-peers');
     signal = AbortSignal.any([signal, controller.signal]);
@@ -263,6 +258,18 @@ export function skillTools(
         return result;
       };
       async function dispatch() {
+        if (name === 'doctor') {
+          const { visibleTools } = definitions.doctor[0].parse(args);
+          return diagnose(client.bound, root, roots, { pairedDev, desktop, visibleTools });
+        }
+        if (name === 'self_test') {
+          requireFile(root === '.', 'workspace-root-required');
+          requireFile(bound.runtime?.probe && bound.runtime.pinnedTasks, 'probe-not-authorized');
+          const { result, error } = await client.call({ type: 'self-test', ifBound: pinned.data });
+          check();
+          if (error) throw new FileFault(error);
+          return result as Awaited<ReturnType<typeof import('../src/paired-check.ts').pairedCheck>>;
+        }
         if (name === 'apply_patch') {
           requireFile(development(bound, root).isolatedPatches, 'patch-disabled');
           const { path, version, diff } = definitions.apply_patch[0].parse(args);

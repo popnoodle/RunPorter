@@ -4,6 +4,8 @@
 
 This branch uses file capability version 12. Upgrade the service and device together, including all slots. Rehearse on a disposable project, keep a backup of each installation and preserve existing read-only grants. Installing the package does not grant patches, tasks, desktop access or public ingress. For a non-loopback connection, proxy or legacy HTTP preview, update both configurations as described below and increment the shared revision.
 
+For a paired Windows device, start with [doctor and enable-dev](runporter-paired-dev.md). The wizard preserves enrollment and synchronizes approved tasks. The manual workflow below also supports custom deployments.
+
 ## Install and operate
 
 Build with Node 24. Run `npm ci --ignore-scripts` and `npm run package:runporter` from the repository root. Verify the archive SHA-256 through a trusted, independent build channel. Use an administrator-owned installation separate from every account's private state. Windows x64 requires system Node, npm and the .NET 8 SDK. Install directly under `C:\Program Files`. The package reuses [Install.ps1](../apps/runporter/windows/Install.ps1).

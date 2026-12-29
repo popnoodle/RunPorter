@@ -57,6 +57,8 @@ export function checkLocalRoles(entries: LocalAccess[], live = false) {
   if (live) for (const directory of directories) checkDirectory(directory, own!);
 }
 type Backend = {
+  pairedCheck?: (pin: z.infer<typeof dispatchBinding>, caller: Caller) => Promise<unknown>;
+  manage?: (cmd: z.infer<typeof managementChange>) => unknown;
   remember?: (job: string, request: string, task: string, uid: number) => void;
   recall?: (
     job: string,
@@ -107,6 +109,7 @@ export const jobRequest = z.discriminatedUnion('type', [
 ]);
 const request = z.discriminatedUnion('type', [
   ...jobRequest.options,
+  z.strictObject({ type: z.literal('self-test'), ifBound: dispatchBinding }),
   z.strictObject({ type: z.literal('binding') }),
   z.strictObject({
     type: z.literal('command'),
@@ -131,7 +134,18 @@ const approval = z.discriminatedUnion('type', [
   }),
   z.strictObject({ type: z.enum(['once', 'session', 'deny']), requestId: z.uuid() }),
 ]);
-const management = z.strictObject({ type: z.enum(['status', 'revoke']) });
+export const managementChange = z.strictObject({
+  type: z.literal('enable-dev'),
+  action: z.enum(['review', 'approve', 'rollback']),
+  digest: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
+});
+const management = z.union([
+  managementChange,
+  z.strictObject({ type: z.enum(['status', 'revoke']) }),
+]);
 const cancel = z.strictObject({ type: z.literal('cancel'), requestId: z.uuid() });
 type Role = 'request' | 'approvals' | 'management';
 const maxLine = 2 * maxBytes;
@@ -361,6 +375,11 @@ export async function listenLocal(options: LocalAccess, backend: Backend) {
       if (caller) {
         const item = parse(request, message);
         if (item.type === 'binding') return backend.binding();
+        if (item.type === 'self-test') {
+          requireFile(backend.pairedCheck, 'self-test-unavailable');
+          checkDispatch(item.ifBound, backend.binding());
+          return backend.pairedCheck(item.ifBound, caller);
+        }
         if (item.type === 'status') return (await backend.status(item.requestId)) ?? null;
         if (item.type !== 'file' && item.type !== 'command') return jobs.handle(item);
         let input: Buffer | undefined;
@@ -389,6 +408,10 @@ export async function listenLocal(options: LocalAccess, backend: Backend) {
       }
       requireFile(role === 'management', 'unverified-peer');
       const command = parse(management, message);
+      if (command.type === 'enable-dev') {
+        requireFile(backend.manage, 'upgrade-service');
+        return backend.manage(command);
+      }
       if (command.type === 'status') return backend.device() ?? null;
       backend.revoke();
       return { revoked: true };

@@ -479,6 +479,7 @@ export async function bindFiles(
             payload,
             requestId,
             active,
+            request.probeBase,
           );
           return result({
             kind: 'patched',
@@ -986,6 +987,7 @@ export async function bindFiles(
   }
   return {
     policy,
+    workerVersion: physical.workerVersion,
     ownerDraft: drafts?.owner,
     uid: store.uid,
     locations: store.locations,
@@ -1060,12 +1062,14 @@ export async function bindFiles(
       const operation = await prepare(request, data, context);
       return operation.commit();
     },
-    async close() {
+    async close(reopen = false) {
       if (lifetime.signal.aborted) return;
       lifetime.abort();
       logs.close();
       drafts?.clear(true);
       await Promise.all(Array.from(running.values(), (item) => item.done));
+      if (reopen && policy.windows && physical.workerVersion)
+        await physical.workerControl('paired-reload').catch(() => undefined);
       await store.close();
       journal.close();
       vault?.close();

@@ -137,7 +137,7 @@ export function checkWindowsSlots(
         (w, i) =>
           'sid' in w &&
           policies[i].windows &&
-          !/^runporter-(?:build|draft|view|auth)-/.test(w.pipe) &&
+          !/^runporter-(?:build|draft|view|auth|admin)-/.test(w.pipe) &&
           !!w.builder === !!policies[i].taskNames.length,
       ),
     'windows-account-required',
@@ -349,7 +349,17 @@ export function runtimeLock(home: string) {
     db.exec(
       'PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE IF NOT EXISTS active (role TEXT, device TEXT, revision INTEGER, digest TEXT, PRIMARY KEY(role,device)) STRICT; COMMIT;',
     );
+    db.exec(
+      'CREATE TABLE IF NOT EXISTS paired (role TEXT PRIMARY KEY, record TEXT NOT NULL) STRICT',
+    );
     return {
+      paired(role: string) {
+        const row = db.prepare('SELECT record FROM paired WHERE role=?').get(role);
+        return row && JSON.parse(String(row.record));
+      },
+      savePaired(role: string, record: unknown) {
+        db.prepare('INSERT OR REPLACE INTO paired VALUES(?,?)').run(role, JSON.stringify(record));
+      },
       accept(
         role: 'server' | 'device',
         config: z.infer<typeof serverConfig> | z.infer<typeof deviceConfig>,
