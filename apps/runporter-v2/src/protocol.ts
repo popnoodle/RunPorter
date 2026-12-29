@@ -1,6 +1,8 @@
 import { z } from 'zod';
 
 export const PROTOCOL_VERSION = 2 as const;
+export const BUILD_ID_RE = /^[a-f0-9]{16}$/;
+export const WS_CLOSE_REPLACED = 4001;
 
 export const SandboxModeSchema = z.enum(['off', 'workspace', 'read-only']);
 export type SandboxMode = z.infer<typeof SandboxModeSchema>;
@@ -145,11 +147,21 @@ export type FileChunkReadParams = z.infer<typeof FileChunkReadParamsSchema>;
 export const FileChunkWriteParamsSchema = z.object({
   workspace: z.string().min(1).optional(),
   path: z.string().min(1),
-  offset: z.number().int().min(0).default(0),
-  data: z.string(),
+  offset: z
+    .number()
+    .int()
+    .min(0)
+    .max(10 * 1024 * 1024 * 1024)
+    .default(0),
+  data: z.string().max(2 * 1024 * 1024),
   truncate: z.boolean().optional(),
   createDirs: z.boolean().default(true),
   final: z.boolean().optional(),
+  transferId: z
+    .string()
+    .regex(/^[a-f0-9-]{8,64}$/i)
+    .optional(),
+  abort: z.boolean().optional(),
 });
 export type FileChunkWriteParams = z.infer<typeof FileChunkWriteParamsSchema>;
 
@@ -309,8 +321,8 @@ export const WireFrameSchema = z.discriminatedUnion('type', [
     deviceId: z.string().min(1),
     deviceName: z.string().min(1),
     serverPolicy: ServerPolicyLimitSchema,
-    serverBuildId: z.string().optional(),
-    serverDepsHash: z.string().optional(),
+    serverBuildId: z.string().regex(BUILD_ID_RE).optional(),
+    serverDepsHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   }),
   z.object({
     type: z.literal('auth_err'),
@@ -341,10 +353,11 @@ export const WireFrameSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('update_bundle'),
-    buildId: z.string().min(1),
-    depsHash: z.string().min(1),
+    buildId: z.string().regex(BUILD_ID_RE),
+    depsHash: z.string().regex(/^[a-f0-9]{64}$/),
     sha256: z.string().regex(/^[a-f0-9]{64}$/),
     files: z.record(z.string(), z.string()),
+    force: z.boolean().optional(),
   }),
   z.object({
     type: z.literal('update_ack'),
@@ -359,6 +372,7 @@ export const WireFrameSchema = z.discriminatedUnion('type', [
     streamId: z.string().min(1),
     host: z.string().min(1),
     port: z.number().int().min(1).max(65535),
+    approved: z.boolean().optional(),
   }),
   z.object({
     type: z.literal('tcp_opened'),
@@ -407,4 +421,43 @@ export function toRpcError(error: unknown): RpcError {
     };
   }
   return { code: 'INTERNAL_ERROR', message: String(error) };
+}
+
+export function describeActionTarget(
+  action: string,
+  params: Record<string, unknown>,
+): string | undefined {
+  if (action === 'batch_read') {
+    const paths = Array.isArray(params.paths)
+      ? params.paths.filter((p): p is string => typeof p === 'string')
+      : [];
+    if (paths.length === 0) return undefined;
+    const head = paths.slice(0, 5).join(', ');
+    return paths.length > 5 ? `${head} (+${paths.length - 5} more)` : head;
+  }
+  if (action === 'exec' || action === 'job_start') {
+    if (typeof params.command === 'string' && params.command.length > 0) {
+      return params.command.slice(0, 120);
+    }
+    if (typeof params.task === 'string' && params.task.length > 0) {
+      return `task:${params.task}`;
+    }
+    const parts = [
+      typeof params.program === 'string' ? params.program : '',
+      ...(Array.isArray(params.args) ? params.args.map(String) : []),
+    ].filter(Boolean);
+    return parts.length > 0 ? parts.join(' ').slice(0, 120) : undefined;
+  }
+  if (
+    action === 'job_status' ||
+    action === 'job_log' ||
+    action === 'job_wait' ||
+    action === 'job_cancel'
+  ) {
+    return typeof params.jobId === 'string' ? params.jobId : undefined;
+  }
+  if (typeof params.path === 'string') {
+    return params.path;
+  }
+  return undefined;
 }

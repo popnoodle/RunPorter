@@ -9,13 +9,16 @@ import {
   readdirSync,
   readFileSync,
   readSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
   writeSync,
 } from 'node:fs';
+import { lstat, readdir, readFile, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { dirname, join, relative } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import {
   RunPorterError,
   type BatchReadParams,
@@ -64,7 +67,11 @@ function matchesGlobList(relSlash: string, baseName: string, patterns: string[])
   });
 }
 
-export function listDir(resolvedRoot: string, params: ListParams) {
+export function listDir(
+  resolvedRoot: string,
+  params: ListParams,
+  opts?: { isDenied?: (fullPath: string) => boolean },
+) {
   if (!existsSync(resolvedRoot)) {
     throw new RunPorterError('ENOENT', `Directory does not exist: ${resolvedRoot}`);
   }
@@ -94,6 +101,7 @@ export function listDir(resolvedRoot: string, params: ListParams) {
       if (params.recursive && ignoreSet.has(name)) continue;
       if (params.ignore && ignoreSet.has(name)) continue;
       const full = join(dir, name);
+      if (opts?.isDenied?.(full)) continue;
       let lst;
       try {
         lst = lstatSync(full);
@@ -173,7 +181,12 @@ export function readFileRange(resolvedPath: string, params: ReadParams) {
       closeSync(fd);
     }
     const slice = buf.subarray(0, bytesRead);
-    const fileHash = st.size <= 10 * 1024 * 1024 ? sha256Hex(readFileSync(resolvedPath)) : sha256Hex(slice);
+    const fileHash =
+      st.size === bytesRead
+        ? sha256Hex(slice)
+        : st.size <= 10 * 1024 * 1024
+          ? sha256Hex(readFileSync(resolvedPath))
+          : sha256Hex(slice);
     return {
       path: resolvedPath,
       encoding: 'base64' as const,
@@ -181,6 +194,106 @@ export function readFileRange(resolvedPath: string, params: ReadParams) {
       size: st.size,
       sha256: fileHash,
       truncated: st.size > bytesRead,
+    };
+  }
+
+  // Streaming windowed UTF-8 read for large files (> 4 MiB) to avoid loading whole logs into memory.
+  if (st.size > 4 * 1024 * 1024) {
+    const fd = openSync(resolvedPath, 'r');
+    const chunkSize = 64 * 1024;
+    const buf = Buffer.alloc(chunkSize);
+    const decoder = new StringDecoder('utf8');
+    const picked: string[] = [];
+    let bytes = 0;
+    let lineNo = 1;
+    let carry = '';
+    let firstChunk = true;
+    let reachedEof = false;
+    let hitLimit = false;
+    let position = 0;
+    const wantStart = Math.max(1, params.startLine);
+    const wantEndExclusive = wantStart + params.limit;
+
+    const pushLine = (rawLine: string) => {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+      if (lineNo >= wantStart && lineNo < wantEndExclusive) {
+        const lineBytes = Buffer.byteLength(line, 'utf8') + (picked.length > 0 ? 1 : 0);
+        if (picked.length > 0 && bytes + lineBytes > params.maxBytes) {
+          hitLimit = true;
+          return;
+        }
+        if (picked.length === 0 && lineBytes > params.maxBytes) {
+          picked.push(Buffer.from(line, 'utf8').subarray(0, params.maxBytes).toString('utf8'));
+          hitLimit = true;
+          return;
+        }
+        picked.push(line);
+        bytes += lineBytes;
+      }
+      lineNo++;
+      if (lineNo >= wantEndExclusive) {
+        hitLimit = true;
+      }
+    };
+
+    try {
+      while (!hitLimit) {
+        const n = readSync(fd, buf, 0, chunkSize, position);
+        if (n <= 0) {
+          reachedEof = true;
+          break;
+        }
+        position += n;
+        const slice = buf.subarray(0, n);
+        if (firstChunk) {
+          firstChunk = false;
+          if (isBinaryBuffer(slice)) {
+            throw new RunPorterError(
+              'BINARY_FILE',
+              `File appears to be binary (${st.size} bytes). Re-run with encoding: "base64" to read bytes.`,
+            );
+          }
+        }
+        carry += decoder.write(slice);
+        let nl: number;
+        while (!hitLimit && (nl = carry.indexOf('\n')) >= 0) {
+          pushLine(carry.slice(0, nl));
+          carry = carry.slice(nl + 1);
+        }
+      }
+      if (reachedEof && !hitLimit) {
+        carry += decoder.end();
+        pushLine(carry);
+      }
+    } finally {
+      closeSync(fd);
+    }
+
+    const totalLines = reachedEof ? lineNo - 1 : undefined;
+    if (picked.length === 0 && wantStart >= lineNo && reachedEof) {
+      return {
+        path: resolvedPath,
+        encoding: 'utf8' as const,
+        startLine: params.startLine,
+        endLine: Math.max(0, wantStart - 1),
+        totalLines,
+        truncated: false,
+        sha256: undefined,
+        size: st.size,
+        content: '',
+      };
+    }
+
+    return {
+      path: resolvedPath,
+      encoding: 'utf8' as const,
+      startLine: wantStart,
+      endLine: wantStart + picked.length - 1,
+      totalLines,
+      truncated: !reachedEof || hitLimit,
+      sha256: undefined,
+      size: st.size,
+      content: picked.join('\n'),
     };
   }
 
@@ -246,7 +359,11 @@ export function readFileRange(resolvedPath: string, params: ReadParams) {
   };
 }
 
-export function searchFiles(resolvedRoot: string, params: SearchParams) {
+export async function searchFiles(
+  resolvedRoot: string,
+  params: SearchParams,
+  opts?: { isDenied?: (fullPath: string) => boolean; signal?: AbortSignal },
+) {
   if (!existsSync(resolvedRoot)) {
     throw new RunPorterError('ENOENT', `Path does not exist: ${resolvedRoot}`);
   }
@@ -273,17 +390,25 @@ export function searchFiles(resolvedRoot: string, params: SearchParams) {
   let scannedFiles = 0;
   const deadline = Date.now() + 5000;
   const maxFileSize = 2 * 1024 * 1024;
-  const rootStat = statSync(resolvedRoot);
+  const rootStat = await stat(resolvedRoot);
   const baseDir = rootStat.isDirectory() ? resolvedRoot : dirname(resolvedRoot);
 
-  const scanFile = (filePath: string) => {
+  const checkAbort = () => {
+    if (opts?.signal?.aborted) {
+      throw new RunPorterError('CANCELLED', 'Operation cancelled.');
+    }
+  };
+
+  const scanFile = async (filePath: string) => {
+    checkAbort();
+    if (opts?.isDenied?.(filePath)) return;
     if (Date.now() > deadline || matches.length >= params.maxMatches) {
       truncated = true;
       return;
     }
     let st;
     try {
-      st = statSync(filePath);
+      st = await stat(filePath);
     } catch {
       return;
     }
@@ -295,7 +420,7 @@ export function searchFiles(resolvedRoot: string, params: SearchParams) {
 
     let raw: Buffer;
     try {
-      raw = readFileSync(filePath);
+      raw = await readFile(filePath);
     } catch {
       return;
     }
@@ -324,38 +449,41 @@ export function searchFiles(resolvedRoot: string, params: SearchParams) {
     }
   };
 
-  const walk = (dir: string) => {
+  const walk = async (dir: string) => {
+    checkAbort();
     if (truncated || Date.now() > deadline) {
       truncated = true;
       return;
     }
     let names: string[];
     try {
-      names = readdirSync(dir);
+      names = await readdir(dir);
     } catch {
       return;
     }
     for (const name of names) {
+      checkAbort();
       if (DEFAULT_IGNORES.has(name) && !params.include?.length) continue;
       const full = join(dir, name);
+      if (opts?.isDenied?.(full)) continue;
       let lst;
       try {
-        lst = lstatSync(full);
+        lst = await lstat(full);
       } catch {
         continue;
       }
       if (lst.isSymbolicLink()) continue;
       if (lst.isDirectory()) {
-        walk(full);
+        await walk(full);
       } else if (lst.isFile()) {
-        scanFile(full);
+        await scanFile(full);
       }
       if (truncated) return;
     }
   };
 
-  if (rootStat.isFile()) scanFile(resolvedRoot);
-  else walk(resolvedRoot);
+  if (rootStat.isFile()) await scanFile(resolvedRoot);
+  else await walk(resolvedRoot);
 
   return { matches, truncated, scannedFiles };
 }
@@ -454,11 +582,15 @@ export function deletePath(resolvedPath: string, params: DeleteParams) {
   return { path: resolvedPath, deleted: true as const };
 }
 
-export function findFiles(resolvedRoot: string, params: FindParams) {
+export async function findFiles(
+  resolvedRoot: string,
+  params: FindParams,
+  opts?: { isDenied?: (fullPath: string) => boolean; signal?: AbortSignal },
+) {
   if (!existsSync(resolvedRoot)) {
     throw new RunPorterError('ENOENT', `Directory does not exist: ${resolvedRoot}`);
   }
-  const st = statSync(resolvedRoot);
+  const st = await stat(resolvedRoot);
   if (!st.isDirectory()) {
     throw new RunPorterError('ENOTDIR', `Path is not a directory: ${resolvedRoot}`);
   }
@@ -472,18 +604,26 @@ export function findFiles(resolvedRoot: string, params: FindParams) {
   let scanned = 0;
   const deadline = Date.now() + 5000;
 
-  const walk = (dir: string, depth: number) => {
+  const checkAbort = () => {
+    if (opts?.signal?.aborted) {
+      throw new RunPorterError('CANCELLED', 'Operation cancelled.');
+    }
+  };
+
+  const walk = async (dir: string, depth: number) => {
+    checkAbort();
     if (truncated || Date.now() > deadline) {
       truncated = true;
       return;
     }
     let names: string[];
     try {
-      names = readdirSync(dir);
+      names = await readdir(dir);
     } catch {
       return;
     }
     for (const name of names) {
+      checkAbort();
       if (Date.now() > deadline) {
         truncated = true;
         return;
@@ -491,9 +631,10 @@ export function findFiles(resolvedRoot: string, params: FindParams) {
       if (excludeSet.has(name)) continue;
       if (DEFAULT_IGNORES.has(name) && !params.pattern.includes(name)) continue;
       const full = join(dir, name);
+      if (opts?.isDenied?.(full)) continue;
       let lst;
       try {
-        lst = lstatSync(full);
+        lst = await lstat(full);
       } catch {
         continue;
       }
@@ -516,13 +657,13 @@ export function findFiles(resolvedRoot: string, params: FindParams) {
         });
       }
       if (isDir && depth < params.maxDepth) {
-        walk(full, depth + 1);
+        await walk(full, depth + 1);
       }
       if (truncated) return;
     }
   };
 
-  walk(resolvedRoot, 1);
+  await walk(resolvedRoot, 1);
   matches.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   return { root: resolvedRoot, matches, truncated, scanned };
 }
@@ -686,14 +827,41 @@ function hashFileStream(filePath: string): Promise<string> {
   });
 }
 
-export async function writeFileChunk(resolvedPath: string, params: FileChunkWriteParams) {
+export async function writeFileChunk(
+  resolvedPath: string,
+  params: FileChunkWriteParams,
+): Promise<{
+  path: string;
+  offset: number;
+  bytesWritten: number;
+  size: number;
+  sha256?: string;
+  aborted?: boolean;
+}> {
+  const targetPath = params.transferId
+    ? `${resolvedPath}.rpv2-part-${params.transferId}`
+    : resolvedPath;
+
+  if (params.abort) {
+    if (params.transferId) {
+      rmSync(targetPath, { force: true });
+    }
+    return {
+      path: resolvedPath,
+      offset: 0,
+      bytesWritten: 0,
+      size: 0,
+      aborted: true,
+    };
+  }
+
   if (params.createDirs) {
     mkdirSync(dirname(resolvedPath), { recursive: true });
   }
   const buf = Buffer.from(params.data, 'base64');
   const shouldTruncate = params.offset === 0 && params.truncate !== false;
-  const flags = shouldTruncate || !existsSync(resolvedPath) ? 'w' : 'r+';
-  const fd = openSync(resolvedPath, flags);
+  const flags = shouldTruncate || !existsSync(targetPath) ? 'w' : 'r+';
+  const fd = openSync(targetPath, flags);
   try {
     if (buf.length > 0) {
       let written = 0;
@@ -704,8 +872,16 @@ export async function writeFileChunk(resolvedPath: string, params: FileChunkWrit
   } finally {
     closeSync(fd);
   }
-  const st = statSync(resolvedPath);
-  const sha256 = params.final ? await hashFileStream(resolvedPath) : undefined;
+  const st = statSync(targetPath);
+  const sha256 = params.final ? await hashFileStream(targetPath) : undefined;
+  if (params.final && params.transferId) {
+    try {
+      renameSync(targetPath, resolvedPath);
+    } catch (err) {
+      rmSync(targetPath, { force: true });
+      throw err;
+    }
+  }
   return {
     path: resolvedPath,
     offset: params.offset,

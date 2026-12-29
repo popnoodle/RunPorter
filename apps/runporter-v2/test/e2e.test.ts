@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -253,7 +253,7 @@ test('real TLS+WSS E2E: pinning, auth rejection, concurrent MCPs, reconnect, and
   assert.equal(readRes.ok, true);
   assert.equal((readRes.result as { content: string }).content, 'patched-ok\n');
 
-  // Always-on denyPaths blocks even in off + bypass
+  // Always-on denyPaths blocks even in off + bypass (direct write + traversal search/find)
   const deniedRes = await client.rpc({
     device: 'dev',
     action: 'write',
@@ -261,6 +261,24 @@ test('real TLS+WSS E2E: pinning, auth rejection, concurrent MCPs, reconnect, and
   });
   assert.equal(deniedRes.ok, false);
   assert.equal(deniedRes.error?.code, 'POLICY_DENIED');
+
+  writeFileSync(join(workspaceDir, 'hidden.secret'), 'SUPER_SECRET_NEEDLE\n');
+  const searchRes = await client.rpc({
+    device: 'dev',
+    action: 'search',
+    params: { path: '.', query: 'SUPER_SECRET_NEEDLE' },
+  });
+  assert.equal(searchRes.ok, true);
+  assert.equal((searchRes.result as { matches: unknown[] }).matches.length, 0);
+
+  saveDeviceConfig(devCfg, deviceHome);
+  const findCfg = await client.rpc({
+    device: 'dev',
+    action: 'find',
+    params: { path: root, pattern: 'device.json', maxDepth: 4 },
+  });
+  assert.equal(findCfg.ok, true);
+  assert.equal((findCfg.result as { matches: unknown[] }).matches.length, 0);
 
   // Audit logs exist and never contain device token or api token
   const serverAudit = readFileSync(join(serverHome, 'server-audit.jsonl'), 'utf8');
@@ -458,4 +476,140 @@ test('online child process survives server restart and auto-reconnects', async (
       throw new Error('online child did not exit promptly on SIGTERM');
     }),
   ]);
+});
+
+test('caller disconnect cancels pending approval without executing ghost RPC', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'rpv2-ghost-'));
+  const serverHome = join(root, 'server');
+  const deviceHome = join(root, 'device');
+  const workspaceDir = join(root, 'ws');
+  mkdirSync(workspaceDir, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const { config: srvCfg } = initServerConfig({
+    home: serverHome,
+    publicHost: '127.0.0.1',
+    listenHost: '127.0.0.1',
+    wssPort: 0,
+    apiPort: 0,
+  });
+  const added = addDeviceToConfig(serverHome, {
+    name: 'ghost-dev',
+    minSandbox: 'workspace',
+    maxApprovalMode: 'manual',
+  });
+  const server = new RunPorterServer(serverHome, undefined, () => {});
+  const started = await server.start();
+  t.after(() => server.stop());
+
+  const device = new RunPorterDevice(
+    deviceHome,
+    {
+      serverUrl: `wss://127.0.0.1:${started.wssPort}/ws`,
+      fingerprint: srvCfg.fingerprint,
+      token: added.token,
+      deviceName: 'ghost-dev',
+      autoUpdate: false,
+      policy: {
+        sandbox: 'workspace',
+        approvalMode: 'manual',
+        workspaces: { ws: workspaceDir },
+        readRoots: {},
+        denyPaths: [],
+        denyCommands: [],
+        tasks: {},
+      },
+    },
+    () => {},
+  );
+  await device.connectOnce();
+  t.after(() => device.stop());
+
+  const client = new RunPorterClient({
+    apiUrl: `http://127.0.0.1:${started.apiPort}`,
+    apiToken: srvCfg.apiToken,
+  });
+
+  const ac = new AbortController();
+  const reqPromise = client.rpc(
+    {
+      device: 'ghost-dev',
+      action: 'write',
+      params: { path: 'ghost.txt', content: 'should-not-exist' },
+    },
+    ac.signal,
+  );
+
+  for (let i = 0; i < 40; i++) {
+    const { approvals } = await client.listApprovals();
+    if (approvals.length > 0) break;
+    await delay(25);
+  }
+  ac.abort();
+  await assert.rejects(() => reqPromise);
+
+  await delay(100);
+  const { approvals: after } = await client.listApprovals();
+  assert.equal(after.length, 0, 'Pending approval must be cleared when caller disconnects');
+  assert.equal(existsSync(join(workspaceDir, 'ghost.txt')), false);
+});
+
+test('replacing a device connection stops the older runForever loop cleanly (no ping-pong)', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'rpv2-replace-'));
+  const serverHome = join(root, 'server');
+  const devHomeA = join(root, 'dev-a');
+  const devHomeB = join(root, 'dev-b');
+  mkdirSync(join(root, 'ws'), { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const { config: srvCfg } = initServerConfig({
+    home: serverHome,
+    publicHost: '127.0.0.1',
+    listenHost: '127.0.0.1',
+    wssPort: 0,
+    apiPort: 0,
+  });
+  const added = addDeviceToConfig(serverHome, { name: 'dup-dev' });
+  const server = new RunPorterServer(serverHome, undefined, () => {});
+  const started = await server.start();
+  t.after(() => server.stop());
+
+  const makeCfg = (): DeviceConfig => ({
+    serverUrl: `wss://127.0.0.1:${started.wssPort}/ws`,
+    fingerprint: srvCfg.fingerprint,
+    token: added.token,
+    deviceName: 'dup-dev',
+    autoUpdate: false,
+    policy: {
+      sandbox: 'off',
+      approvalMode: 'bypass',
+      workspaces: { ws: join(root, 'ws') },
+      readRoots: {},
+      denyPaths: [],
+      denyCommands: [],
+      tasks: {},
+    },
+  });
+
+  const devA = new RunPorterDevice(devHomeA, makeCfg(), () => {});
+  const taskA = devA.runForever();
+  const client = new RunPorterClient({
+    apiUrl: `http://127.0.0.1:${started.apiPort}`,
+    apiToken: srvCfg.apiToken,
+  });
+  for (let i = 0; i < 40; i++) {
+    const { devices } = await client.devices();
+    if (devices.some((d) => d.name === 'dup-dev' && d.online)) break;
+    await delay(50);
+  }
+
+  const devB = new RunPorterDevice(devHomeB, makeCfg(), () => {});
+  await devB.connectOnce();
+  t.after(() => devB.stop());
+
+  const outcomeA = await Promise.race([
+    taskA,
+    delay(3000).then(() => 'timeout' as const),
+  ]);
+  assert.equal(outcomeA, 'stopped', 'Replaced device must stop instead of reconnecting in a loop');
 });

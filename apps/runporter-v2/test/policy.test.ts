@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
+  createPathDeniedChecker,
+  evaluateForwardPolicy,
   evaluatePolicy,
   isCatastrophicCommand,
   isCriticalPath,
@@ -302,4 +304,41 @@ test('batch_read rejects entire batch if any path escapes sandbox or matches den
     evaluatePolicy(roPolicy, { action: 'job_list', params: {}, platform: 'darwin', userHome: '/Users/dev' }).decision,
     'deny',
   );
+});
+
+test('createPathDeniedChecker blocks configDir and denyPaths during traversal', () => {
+  const isDenied = createPathDeniedChecker(basePosix, '/work/demo', {
+    platform: 'darwin',
+    configDir: '/Users/dev/.runporter-v2',
+  });
+  assert.equal(isDenied('/Users/dev/.runporter-v2'), true);
+  assert.equal(isDenied('/Users/dev/.runporter-v2/device.json'), true);
+  assert.equal(isDenied('/work/demo/certs/prod.pem'), true);
+  assert.equal(isDenied('/work/demo/.env'), true);
+  assert.equal(isDenied('/work/demo/src/app.ts'), false);
+});
+
+test('evaluateForwardPolicy enforces read-only, bypass, auto loopback, and manual approval', () => {
+  const ro = { ...basePosix, sandbox: 'read-only' as const, approvalMode: 'bypass' as const };
+  assert.equal(evaluateForwardPolicy(ro, { host: '127.0.0.1', port: 3000 }).decision, 'deny');
+
+  const bypass = { ...basePosix, sandbox: 'off' as const, approvalMode: 'bypass' as const };
+  assert.equal(evaluateForwardPolicy(bypass, { host: '10.0.0.2', port: 5432 }).decision, 'allow');
+
+  const auto = { ...basePosix, sandbox: 'workspace' as const, approvalMode: 'auto' as const };
+  assert.equal(evaluateForwardPolicy(auto, { host: '127.0.0.1', port: 3000 }).decision, 'allow');
+  assert.equal(evaluateForwardPolicy(auto, { host: 'localhost', port: 3000 }).decision, 'allow');
+  assert.equal(evaluateForwardPolicy(auto, { host: '::1', port: 3000 }).decision, 'allow');
+  assert.equal(evaluateForwardPolicy(auto, { host: '10.0.0.2', port: 5432 }).decision, 'ask');
+
+  const manual = { ...basePosix, sandbox: 'workspace' as const, approvalMode: 'manual' as const };
+  assert.equal(evaluateForwardPolicy(manual, { host: '127.0.0.1', port: 3000 }).decision, 'ask');
+});
+
+test('isCatastrophicCommand catches reversed Remove-Item args and forward-slash Windows workspace paths', () => {
+  assert.ok(isCatastrophicCommand('Remove-Item C:\\ -Recurse -Force', [], ['D:\\Work\\Demo'], 'C:\\Users\\me'));
+  assert.ok(isCatastrophicCommand('ri C:/ -r -force', [], ['D:\\Work\\Demo'], 'C:\\Users\\me'));
+  assert.ok(isCatastrophicCommand('rm -rf D:/Work/Demo', [], ['D:\\Work\\Demo'], 'C:\\Users\\me'));
+  assert.ok(isCatastrophicCommand('Remove-Item D:/Work/Demo -Recurse', [], ['D:\\Work\\Demo'], 'C:\\Users\\me'));
+  assert.equal(isCatastrophicCommand('Remove-Item D:\\Work\\Demo\\tmp\\a.txt', [], ['D:\\Work\\Demo'], 'C:\\Users\\me'), undefined);
 });

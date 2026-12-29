@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
-import { JobManager, runCommand, selectGitBashPath, sweepPosixOrphans } from '../src/exec.ts';
+import { JobManager, resolveSpawnSpec, runCommand, selectGitBashPath, sweepPosixOrphans } from '../src/exec.ts';
 import {
   batchReadFiles,
   deletePath,
@@ -21,7 +21,7 @@ import {
   writeFileContent,
 } from '../src/files.ts';
 
-test('file operations: write, conflict check, read, search, patch, list, stat, delete', (t) => {
+test('file operations: write, conflict check, read, search, patch, list, stat, delete', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'rpv2-files-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -104,7 +104,7 @@ test('file operations: write, conflict check, read, search, patch, list, stat, d
   assert.equal(p2.replacements, 1);
 
   // Search with context
-  const s = searchFiles(dir, {
+  const s = await searchFiles(dir, {
     path: '.',
     query: 'VERSION',
     maxMatches: 10,
@@ -244,13 +244,13 @@ test('findFiles, batchReadFiles, readImageFile, and 5 MiB chunked IO work cleanl
   writeFileContent(join(dir, 'src', 'sub', 'b.cs'), { path: 'src/sub/b.cs', content: 'class B {}\n', encoding: 'utf8', createDirs: true });
   writeFileContent(join(dir, 'notes.md'), { path: 'notes.md', content: '# hi\n', encoding: 'utf8', createDirs: true });
 
-  const found = findFiles(dir, { path: '.', pattern: '*.cs', maxDepth: 16, maxResults: 50 });
+  const found = await findFiles(dir, { path: '.', pattern: '*.cs', maxDepth: 16, maxResults: 50 });
   assert.deepEqual(
     found.matches.map((m) => m.path),
     ['src/a.cs', 'src/sub/b.cs'],
   );
 
-  const shallow = findFiles(dir, { path: '.', pattern: '*.cs', maxDepth: 2, maxResults: 50 });
+  const shallow = await findFiles(dir, { path: '.', pattern: '*.cs', maxDepth: 2, maxResults: 50 });
   assert.deepEqual(
     shallow.matches.map((m) => m.path),
     ['src/a.cs'],
@@ -370,4 +370,147 @@ test('JobManager supports named jobs, list, wait, disk logs, and sweepPosixOrpha
   assert.deepEqual(reclaimed, ['stale']);
   assert.deepEqual(killed, [4242]);
   assert.equal(existsSync(runFile), false);
+});
+
+test('resolveSpawnSpec avoids $PSStyle on Windows PowerShell 5.1 and guards it on pwsh', () => {
+  const ps5 = resolveSpawnSpec({ command: 'Get-Date', shell: 'powershell' }, undefined, 'win32');
+  assert.equal(ps5.file, 'powershell.exe');
+  const ps5Cmd = ps5.args[ps5.args.length - 1]!;
+  assert.doesNotMatch(ps5Cmd, /\$PSStyle/);
+  assert.match(ps5Cmd, /Get-Date$/);
+
+  const ps7 = resolveSpawnSpec({ command: 'Get-Date', shell: 'pwsh' }, undefined, 'win32');
+  assert.equal(ps7.file, 'pwsh.exe');
+  const ps7Cmd = ps7.args[ps7.args.length - 1]!;
+  assert.match(ps7Cmd, /if \(\$PSStyle\)/);
+});
+
+test('searchFiles, findFiles, and listDir prune denied paths cleanly', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'rpv2-prune-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  writeFileContent(join(dir, 'visible.txt'), { path: 'visible.txt', content: 'secret-needle\n', encoding: 'utf8', createDirs: true });
+  writeFileContent(join(dir, '.env'), { path: '.env', content: 'secret-needle\n', encoding: 'utf8', createDirs: true });
+  writeFileContent(join(dir, 'cfg', 'device.json'), { path: 'cfg/device.json', content: '{"token":"secret-needle"}\n', encoding: 'utf8', createDirs: true });
+
+  const cfgDir = join(dir, 'cfg');
+  const isDenied = (full: string) => full === join(dir, '.env') || full === cfgDir || full.startsWith(cfgDir + '/') || full.startsWith(cfgDir + '\\');
+
+  const listed = listDir(dir, { path: '.', recursive: true, maxEntries: 50 }, { isDenied });
+  assert.deepEqual(listed.entries.map((e) => e.path), ['visible.txt']);
+
+  const found = await findFiles(dir, { path: '.', pattern: '*', maxDepth: 4, maxResults: 50 }, { isDenied });
+  assert.deepEqual(found.matches.map((m) => m.path), ['visible.txt']);
+
+  const searched = await searchFiles(dir, { path: '.', query: 'secret-needle', maxMatches: 50, contextLines: 0 }, { isDenied });
+  assert.deepEqual(searched.matches.map((m) => m.path), ['visible.txt']);
+});
+
+test('readFileRange streams >4 MiB UTF-8 file without reading full file hash', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'rpv2-bigread-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const bigPath = join(dir, 'large.log');
+  const lines = Array.from({ length: 100000 }, (_, i) => `line-${i + 1} ${'x'.repeat(40)}\n`).join('');
+  writeFileSync(bigPath, lines, 'utf8');
+
+  const res = readFileRange(bigPath, {
+    path: 'large.log',
+    startLine: 5,
+    limit: 3,
+    maxBytes: 4096,
+    encoding: 'utf8',
+  });
+  assert.equal(res.startLine, 5);
+  assert.equal(res.endLine, 7);
+  assert.equal(res.sha256, undefined);
+  assert.equal(res.truncated, true);
+  assert.equal(res.content.split('\n')[0], `line-5 ${'x'.repeat(40)}`);
+});
+
+test('writeFileChunk uses staged temp file when transferId is provided and abort preserves original', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'rpv2-atomic-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const target = join(dir, 'data.bin');
+  writeFileSync(target, 'original-content', 'utf8');
+
+  // Partial write + abort leaves original untouched and cleans up part file
+  await writeFileChunk(target, {
+    path: 'data.bin',
+    offset: 0,
+    data: Buffer.from('partial-').toString('base64'),
+    truncate: true,
+    createDirs: true,
+    transferId: '11111111-2222-3333-4444-555555555555',
+  });
+  assert.equal(readFileSync(target, 'utf8'), 'original-content');
+  assert.equal(existsSync(`${target}.rpv2-part-11111111-2222-3333-4444-555555555555`), true);
+
+  await writeFileChunk(target, {
+    path: 'data.bin',
+    offset: 0,
+    data: '',
+    createDirs: true,
+    transferId: '11111111-2222-3333-4444-555555555555',
+    abort: true,
+  });
+  assert.equal(existsSync(`${target}.rpv2-part-11111111-2222-3333-4444-555555555555`), false);
+  assert.equal(readFileSync(target, 'utf8'), 'original-content');
+
+  // Complete transfer swaps atomically on final=true
+  await writeFileChunk(target, {
+    path: 'data.bin',
+    offset: 0,
+    data: Buffer.from('new-').toString('base64'),
+    truncate: true,
+    createDirs: true,
+    transferId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+  });
+  const fin = await writeFileChunk(target, {
+    path: 'data.bin',
+    offset: 4,
+    data: Buffer.from('value').toString('base64'),
+    createDirs: true,
+    final: true,
+    transferId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+  });
+  assert.equal(readFileSync(target, 'utf8'), 'new-value');
+  assert.ok(fin.sha256);
+  assert.equal(existsSync(`${target}.rpv2-part-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee`), false);
+});
+
+test('JobManager reads rotated .1 log even before new stdout log exists and prunes stale logs on startup', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'rpv2-rot-'));
+  const jobsDir = join(dir, 'jobs');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // Create 135 fake stale log files so startup pruning caps them at 128
+  const jobs1 = new JobManager(jobsDir);
+  for (let i = 0; i < 135; i++) {
+    writeFileSync(join(jobsDir, `old-${i}.stdout.log`), `old-${i}\n`);
+  }
+  jobs1.disposeAll();
+
+  const jobs = new JobManager(jobsDir);
+  t.after(() => jobs.disposeAll());
+  const remaining = await findFiles(jobsDir, { path: '.', pattern: '*.log', maxDepth: 2, maxResults: 500 });
+  assert.ok(remaining.matches.length <= 128, `Expected <= 128 logs, got ${remaining.matches.length}`);
+
+  const started = jobs.start(
+    {
+      program: process.execPath,
+      args: ['-e', 'console.log("before-rotate")'],
+      timeoutSec: 10,
+      maxOutputBytes: 4096,
+    },
+    dir,
+  );
+  await jobs.wait(started.jobId, 10, 4096);
+  const logPath = join(jobsDir, `${started.jobId}.stdout.log`);
+  writeFileSync(`${logPath}.1`, 'rotated-content\n', 'utf8');
+  rmSync(logPath, { force: true });
+
+  const afterRotate = jobs.log({ jobId: started.jobId, stream: 'stdout', tailBytes: 4096 });
+  assert.match(afterRotate.stdout ?? '', /rotated-content/);
 });

@@ -245,11 +245,19 @@ const CATASTROPHIC_PATTERNS: Array<{ re: RegExp; reason: string }> = [
     reason: 'catastrophic rm targeting root/home/parent directory',
   },
   {
-    re: /\bremove-item\b[^\r\n;|&]*\s-recurse\b[^\r\n;|&]*(?:\s["']?[a-z]:\\["']?(?:\s|$|;|&|\|)|\s["']?\/["']?(?:\s|$|;|&|\|)|\s["']?~\\?["']?(?:\s|$|;|&|\|))/i,
+    re: /\b(?:remove-item|ri)\b[^\r\n;|&]*\s-(?:recurse|r)\b[^\r\n;|&]*(?:\s["']?[a-z]:[\\/]["']?(?:\s|$|;|&|\|)|\s["']?\/["']?(?:\s|$|;|&|\|)|\s["']?~[\\/]?["']?(?:\s|$|;|&|\|))/i,
     reason: 'catastrophic Remove-Item targeting drive root or home',
   },
   {
-    re: /\b(?:rd|rmdir)\s+\/s(?:\s+\/q)?\s+["']?[a-z]:\\(?:["']|\s|$)/i,
+    re: /\b(?:remove-item|ri)\b[^\r\n;|&]*(?:\s["']?[a-z]:[\\/]["']?|\s["']?\/["']?|\s["']?~[\\/]?["']?)[^\r\n;|&]*\s-(?:recurse|r)\b/i,
+    reason: 'catastrophic Remove-Item targeting drive root or home',
+  },
+  {
+    re: /\b(?:rd|rmdir)\s+\/s(?:\s+\/q)?\s+["']?[a-z]:[\\/](?:["']|\s|$)/i,
+    reason: 'catastrophic rd /s targeting drive root',
+  },
+  {
+    re: /\b(?:rd|rmdir)\b[^\r\n;|&]*\s["']?[a-z]:[\\/](?:["']|\s)[^\r\n;|&]*\/s\b/i,
     reason: 'catastrophic rd /s targeting drive root',
   },
   {
@@ -291,19 +299,81 @@ export function isCatastrophicCommand(
 
   // Block deleting a registered workspace root or home dir directly via rm -rf / Remove-Item -Recurse.
   const hasRm = /\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+/i.test(commandText);
-  const hasRi = /\bremove-item\b[^\r\n;|&]*-recurse/i.test(commandText);
+  const hasRi = /\b(?:remove-item|ri)\b[^\r\n;|&]*-(?:recurse|r)\b/i.test(commandText);
   if (hasRm || hasRi) {
     for (const protectedDir of [userHome, ...workspaceRoots]) {
       if (!protectedDir) continue;
-      const escaped = protectedDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const re = new RegExp(`(?:\\s|["'])${escaped}[\\\\/]?["']?(?:\\s|$|;|&|\\|)`, 'i');
-      if (re.test(commandText)) {
-        return `command attempts recursive deletion of protected directory (${protectedDir})`;
+      const variants = new Set([
+        protectedDir,
+        protectedDir.replaceAll('\\', '/'),
+        protectedDir.replaceAll('/', '\\'),
+      ]);
+      for (const variant of variants) {
+        const escaped = variant.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = new RegExp(`(?:\\s|["'])${escaped}[\\\\/]?["']?(?:\\s|$|;|&|\\|)`, 'i');
+        if (re.test(commandText)) {
+          return `command attempts recursive deletion of protected directory (${protectedDir})`;
+        }
       }
     }
   }
 
   return undefined;
+}
+
+export function createPathDeniedChecker(
+  policy: EffectivePolicy,
+  workspaceRoot: string,
+  opts?: { platform?: string; configDir?: string },
+): (fullPath: string) => boolean {
+  const platform = opts?.platform ?? process.platform;
+  const realWsRoot = resolveRealIfLocal(workspaceRoot, platform);
+  const configDir = opts?.configDir;
+  const realCfg = configDir ? resolveRealIfLocal(configDir, platform) : undefined;
+  const hasDenyPaths = policy.denyPaths.length > 0;
+
+  return (fullPath: string) => {
+    if (configDir) {
+      if (isSameOrInside(fullPath, configDir, platform)) return true;
+      if (realCfg && isSameOrInside(fullPath, realCfg, platform)) return true;
+    }
+    if (hasDenyPaths) {
+      if (matchesAnyGlob(fullPath, workspaceRoot, policy.denyPaths, platform) !== undefined) {
+        return true;
+      }
+      if (matchesAnyGlob(fullPath, realWsRoot, policy.denyPaths, platform) !== undefined) {
+        return true;
+      }
+    }
+    return false;
+  };
+}
+
+export function evaluateForwardPolicy(
+  policy: EffectivePolicy,
+  target: { host: string; port: number },
+): PolicyDecision {
+  if (policy.sandbox === 'read-only') {
+    return { decision: 'deny', reason: 'Sandbox is read-only; TCP forwarding is disabled.' };
+  }
+  if (policy.approvalMode === 'bypass') {
+    return { decision: 'allow', reason: 'TCP forward allowed (bypass).' };
+  }
+  const h = target.host.toLowerCase();
+  const isLoopback = h === '127.0.0.1' || h === '::1' || h === 'localhost';
+  if (policy.approvalMode === 'auto') {
+    if (isLoopback) {
+      return { decision: 'allow', reason: 'Loopback TCP forward allowed (auto).' };
+    }
+    return {
+      decision: 'ask',
+      reason: `Approval required to forward non-loopback target ${target.host}:${target.port}.`,
+    };
+  }
+  return {
+    decision: 'ask',
+    reason: `Manual approval required to forward ${target.host}:${target.port}.`,
+  };
 }
 
 const READ_ACTIONS = new Set<ActionName>([

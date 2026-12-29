@@ -6,11 +6,13 @@ import {
   existsSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   readSync,
   renameSync,
   rmSync,
   statSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs';
 import { join, win32 } from 'node:path';
@@ -107,6 +109,7 @@ export function resolveSpawnSpec(
     shell?: ShellKind;
   },
   taskSpec?: TaskSpec,
+  targetPlatform: NodeJS.Platform = process.platform,
 ): SpawnSpec {
   if (taskSpec) {
     return {
@@ -135,14 +138,18 @@ export function resolveSpawnSpec(
     return { file: params.program, args: params.args ?? [], shellLabel: 'none' };
   }
 
-  if (process.platform === 'win32') {
+  if (targetPlatform === 'win32') {
     const pick = requested === 'default' ? (commandExists('pwsh.exe') ? 'pwsh' : 'powershell') : requested;
     if (pick === 'pwsh' || pick === 'powershell') {
       const exe = pick === 'pwsh' ? 'pwsh.exe' : 'powershell.exe';
+      const stylePrefix =
+        pick === 'pwsh'
+          ? "if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }; "
+          : '';
       const wrapped =
         '[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); ' +
         '$OutputEncoding=[Console]::OutputEncoding; ' +
-        '$PSStyle.OutputRendering=[Management.Automation.OutputRendering]::PlainText; ' +
+        stylePrefix +
         cmd;
       return {
         file: exe,
@@ -482,7 +489,16 @@ class RotatingLogWriter {
       appendFileSync(this.logPath, chunk, { mode: 0o600 });
       this.size += chunk.length;
       if (this.rotateBytes > 0 && this.size >= this.rotateBytes) {
-        renameSync(this.logPath, `${this.logPath}.1`);
+        try {
+          rmSync(`${this.logPath}.1`, { force: true });
+          renameSync(this.logPath, `${this.logPath}.1`);
+        } catch {
+          try {
+            truncateSync(this.logPath, 0);
+          } catch {
+            // ignore
+          }
+        }
         this.size = 0;
       }
     } catch {
@@ -562,6 +578,45 @@ export class JobManager {
     this.jobsDir = jobsDir;
     if (jobsDir) {
       mkdirSync(jobsDir, { recursive: true, mode: 0o700 });
+      this.pruneStaleDiskLogs();
+    }
+  }
+
+  runningCount(): number {
+    let count = 0;
+    for (const j of this.jobs.values()) {
+      if (j.status === 'running') count++;
+    }
+    return count;
+  }
+
+  private pruneStaleDiskLogs(): void {
+    if (!this.jobsDir) return;
+    const maxAgeMs = 7 * 24 * 60 * 60 * 1000;
+    const now = Date.now();
+    try {
+      const files = readdirSync(this.jobsDir)
+        .filter((name) => /\.(?:stdout|stderr)\.log(?:\.1)?$/.test(name))
+        .map((name) => {
+          const full = join(this.jobsDir!, name);
+          try {
+            const st = statSync(full);
+            return { full, mtimeMs: st.mtimeMs };
+          } catch {
+            return null;
+          }
+        })
+        .filter((x): x is { full: string; mtimeMs: number } => x !== null)
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+      const maxFiles = this.maxFinished * 2;
+      for (let i = 0; i < files.length; i++) {
+        const entry = files[i]!;
+        if (i >= maxFiles || now - entry.mtimeMs > maxAgeMs) {
+          rmSync(entry.full, { force: true });
+        }
+      }
+    } catch {
+      // ignore
     }
   }
 
@@ -772,7 +827,7 @@ export class JobManager {
     const stdoutRes =
       params.stream === 'stderr'
         ? undefined
-        : job.stdoutLogPath && existsSync(job.stdoutLogPath)
+        : job.stdoutLogPath && (existsSync(job.stdoutLogPath) || existsSync(`${job.stdoutLogPath}.1`))
           ? readTailFromFile(job.stdoutLogPath, params.tailBytes)
           : {
               text: job.stdout.text(params.tailBytes),
@@ -781,7 +836,7 @@ export class JobManager {
     const stderrRes =
       params.stream === 'stdout'
         ? undefined
-        : job.stderrLogPath && existsSync(job.stderrLogPath)
+        : job.stderrLogPath && (existsSync(job.stderrLogPath) || existsSync(`${job.stderrLogPath}.1`))
           ? readTailFromFile(job.stderrLogPath, params.tailBytes)
           : {
               text: job.stderr.text(params.tailBytes),

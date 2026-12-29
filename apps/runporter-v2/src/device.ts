@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { arch, homedir, hostname, platform } from 'node:os';
 import { join } from 'node:path';
 import { WebSocket } from 'ws';
@@ -22,6 +23,8 @@ import {
 } from './files.ts';
 import { DeviceForwardClient } from './forward.ts';
 import {
+  createPathDeniedChecker,
+  evaluateForwardPolicy,
   evaluatePolicy,
   mergePolicyLimits,
   resolveTargetPath,
@@ -32,13 +35,112 @@ import {
   DevicePolicySchema,
   PROTOCOL_VERSION,
   RunPorterError,
+  WS_CLOSE_REPLACED,
   WireFrameSchema,
+  describeActionTarget,
   toRpcError,
   type DeviceHello,
   type WireFrame,
 } from './protocol.ts';
 import { dialWss } from './tls.ts';
 import { applyBundleUpdate, getLocalBuildInfo } from './updater.ts';
+
+export function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
+export function onlineLockPath(home = defaultHomeDir()): string {
+  return join(home, 'online.lock');
+}
+
+function readOnlineLockPid(lockPath: string): number | undefined {
+  if (!existsSync(lockPath)) return undefined;
+  try {
+    const raw = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: unknown };
+    return typeof raw.pid === 'number' && Number.isInteger(raw.pid) && raw.pid > 1
+      ? raw.pid
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function acquireOnlineLock(home = defaultHomeDir()): () => void {
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const lockPath = onlineLockPath(home);
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600);
+      try {
+        writeFileSync(
+          fd,
+          JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }) + '\n',
+          'utf8',
+        );
+      } finally {
+        closeSync(fd);
+      }
+      return () => {
+        try {
+          if (readOnlineLockPid(lockPath) === process.pid) {
+            rmSync(lockPath, { force: true });
+          }
+        } catch {
+          // ignore
+        }
+      };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+      const existingPid = readOnlineLockPid(lockPath);
+      if (existingPid && existingPid !== process.pid && isPidAlive(existingPid)) {
+        throw new RunPorterError(
+          'ALREADY_RUNNING',
+          `Another "runporter online" instance is already running (pid=${existingPid}). Stop it before starting a new one.`,
+        );
+      }
+      rmSync(lockPath, { force: true });
+    }
+  }
+  throw new RunPorterError('ALREADY_RUNNING', `Unable to acquire online lock at ${lockPath}.`);
+}
+
+export function stopExistingOnlineSync(home = defaultHomeDir()): boolean {
+  const lockPath = onlineLockPath(home);
+  const pid = readOnlineLockPid(lockPath);
+  if (!pid || pid === process.pid || !isPidAlive(pid)) {
+    rmSync(lockPath, { force: true });
+    return false;
+  }
+  try {
+    if (process.platform === 'win32') {
+      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 5000,
+      });
+    } else {
+      process.kill(pid, 'SIGTERM');
+    }
+  } catch {
+    // ignore
+  }
+  const deadline = Date.now() + 3000;
+  const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+  while (Date.now() < deadline && isPidAlive(pid)) {
+    Atomics.wait(sleepBuf, 0, 0, 100);
+  }
+  if (!isPidAlive(pid)) {
+    rmSync(lockPath, { force: true });
+  }
+  return true;
+}
 
 export const DeviceConfigSchema = z.object({
   serverUrl: z.string().url(),
@@ -234,6 +336,13 @@ export class RunPorterDevice {
         }
 
         if (frame.type === 'update_bundle') {
+          const running = this.jobs.runningCount();
+          if (!frame.force && running > 0) {
+            const msg = `Update deferred: ${running} background job(s) running. Retry when idle or pass --force.`;
+            this.log(`[runporter] ${msg}`);
+            this.sendFrame({ type: 'update_ack', ok: false, applied: false, error: msg });
+            return;
+          }
           try {
             const res = applyBundleUpdate(frame);
             this.sendFrame({
@@ -264,10 +373,36 @@ export class RunPorterDevice {
           frame.type === 'tcp_end' ||
           frame.type === 'tcp_close'
         ) {
+          let allowed = this.effectivePolicy.sandbox !== 'read-only';
+          if (frame.type === 'tcp_open') {
+            const fwdPolicy = evaluateForwardPolicy(this.effectivePolicy, {
+              host: frame.host,
+              port: frame.port,
+            });
+            allowed =
+              fwdPolicy.decision === 'allow' ||
+              (fwdPolicy.decision === 'ask' && Boolean(frame.approved));
+            this.audit.write({
+              side: 'device',
+              action: 'tcp_open',
+              target: `${frame.host}:${frame.port}`,
+              decision:
+                fwdPolicy.decision === 'ask' && frame.approved
+                  ? 'approved'
+                  : fwdPolicy.decision,
+              ok: allowed,
+              errorCode: allowed
+                ? undefined
+                : fwdPolicy.decision === 'ask'
+                  ? 'APPROVAL_REQUIRED'
+                  : 'POLICY_DENIED',
+            });
+          }
           this.forwards.handleFrame(
             frame,
             (out) => this.sendFrame(out),
-            this.effectivePolicy.sandbox !== 'read-only',
+            allowed,
+            () => this.ws?.bufferedAmount ?? 0,
           );
           return;
         }
@@ -323,10 +458,18 @@ export class RunPorterDevice {
           this.log(
             `[runporter] Connected as "${info.deviceName}" (${info.deviceId}) | sandbox=${this.effectivePolicy.sandbox} approval=${this.effectivePolicy.approvalMode} shells=${this.shells.join(',')}`,
           );
-          await new Promise<void>((resolve) => {
-            if (!this.ws || this.ws.readyState === WebSocket.CLOSED) return resolve();
-            this.ws.once('close', () => resolve());
+          const closeInfo = await new Promise<{ code?: number; reason?: string }>((resolve) => {
+            if (!this.ws || this.ws.readyState === WebSocket.CLOSED) return resolve({});
+            this.ws.once('close', (code, reason) =>
+              resolve({ code, reason: reason?.toString('utf8') }),
+            );
           });
+          if (closeInfo.code === WS_CLOSE_REPLACED) {
+            this.log(
+              '[runporter] Connection replaced by another online instance using the same device token; stopping reconnect.',
+            );
+            return 'stopped';
+          }
           if (!this.stopping && !signal?.aborted) {
             this.log(`[runporter] Disconnected. Reconnecting in ${backoffMs / 1000}s...`);
           }
@@ -405,14 +548,7 @@ export class RunPorterDevice {
     try {
       const schema = ActionParamSchemas[frame.action];
       const parsedParams = schema.parse(frame.params) as Record<string, unknown>;
-      targetLabel =
-        typeof parsedParams.path === 'string'
-          ? parsedParams.path
-          : typeof parsedParams.command === 'string'
-            ? parsedParams.command.slice(0, 120)
-            : typeof parsedParams.task === 'string'
-              ? `task:${parsedParams.task}`
-              : undefined;
+      targetLabel = describeActionTarget(frame.action, parsedParams);
 
       // Authoritative device-side policy evaluation.
       const policyRes = evaluatePolicy(this.effectivePolicy, {
@@ -443,8 +579,12 @@ export class RunPorterDevice {
       switch (frame.action) {
         case 'list': {
           const p = ActionParamSchemas.list.parse(parsedParams);
-          const { resolved } = resolveTargetPath(this.effectivePolicy, wsName, p.path);
-          result = listDir(resolved, p);
+          const { resolved, workspaceRoot } = resolveTargetPath(this.effectivePolicy, wsName, p.path);
+          const isDenied = createPathDeniedChecker(this.effectivePolicy, workspaceRoot, {
+            platform: process.platform,
+            configDir: this.home,
+          });
+          result = listDir(resolved, p, { isDenied });
           break;
         }
         case 'stat': {
@@ -461,14 +601,22 @@ export class RunPorterDevice {
         }
         case 'search': {
           const p = ActionParamSchemas.search.parse(parsedParams);
-          const { resolved } = resolveTargetPath(this.effectivePolicy, wsName, p.path);
-          result = searchFiles(resolved, p);
+          const { resolved, workspaceRoot } = resolveTargetPath(this.effectivePolicy, wsName, p.path);
+          const isDenied = createPathDeniedChecker(this.effectivePolicy, workspaceRoot, {
+            platform: process.platform,
+            configDir: this.home,
+          });
+          result = await searchFiles(resolved, p, { isDenied, signal: ac.signal });
           break;
         }
         case 'find': {
           const p = ActionParamSchemas.find.parse(parsedParams);
-          const { resolved } = resolveTargetPath(this.effectivePolicy, wsName, p.path);
-          result = findFiles(resolved, p);
+          const { resolved, workspaceRoot } = resolveTargetPath(this.effectivePolicy, wsName, p.path);
+          const isDenied = createPathDeniedChecker(this.effectivePolicy, workspaceRoot, {
+            platform: process.platform,
+            configDir: this.home,
+          });
+          result = await findFiles(resolved, p, { isDenied, signal: ac.signal });
           break;
         }
         case 'batch_read': {

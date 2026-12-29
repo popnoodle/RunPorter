@@ -9,13 +9,16 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { z } from 'zod';
 import { AuditLogger } from './audit.ts';
 import { defaultHomeDir } from './client.ts';
-import { evaluatePolicy, mergePolicyLimits, type EffectivePolicy } from './policy.ts';
+import { evaluateForwardPolicy, evaluatePolicy, mergePolicyLimits, type EffectivePolicy } from './policy.ts';
 import {
   ActionNameSchema,
   ApprovalModeSchema,
   PROTOCOL_VERSION,
+  RunPorterError,
   SandboxModeSchema,
+  WS_CLOSE_REPLACED,
   WireFrameSchema,
+  describeActionTarget,
   type ActionName,
   type ApprovalMode,
   type DeviceHello,
@@ -24,7 +27,7 @@ import {
   type WireFrame,
 } from './protocol.ts';
 import { generateSelfSignedCert, sha256Hex } from './tls.ts';
-import { ServerForwardManager } from './forward.ts';
+import { ServerForwardManager, parseTarget } from './forward.ts';
 import { getLocalBuildInfo, loadLocalBundle } from './updater.ts';
 
 export const ServerDeviceRecordSchema = z.object({
@@ -228,13 +231,14 @@ type PendingApproval = {
   device: string;
   caller: string;
   workspace?: string;
-  action: ActionName;
+  action: ActionName | 'forward_add';
   summary: string;
   reason: string;
   createdAt: string;
   expiresAt: string;
   resolve: (decision: 'allow' | 'deny') => void;
   timer: NodeJS.Timeout;
+  cleanupAbort?: () => void;
 };
 
 const RpcBodySchema = z.object({
@@ -375,6 +379,7 @@ export class RunPorterServer {
     }
     for (const approval of this.approvals.values()) {
       clearTimeout(approval.timer);
+      approval.cleanupAbort?.();
       approval.resolve('deny');
     }
     this.approvals.clear();
@@ -474,7 +479,7 @@ export class RunPorterServer {
 
         const prev = this.live.get(record.id);
         if (prev && prev.ws !== ws) {
-          prev.ws.close(1000, 'replaced');
+          prev.ws.close(WS_CLOSE_REPLACED, 'replaced');
           this.failPendingForDevice(
             record.id,
             'DEVICE_RECONNECTED',
@@ -598,24 +603,30 @@ export class RunPorterServer {
     device: LiveDevice,
     caller: string,
     workspace: string | undefined,
-    action: ActionName,
-    params: Record<string, unknown>,
+    action: ActionName | 'forward_add',
+    summary: string,
     reason: string,
+    signal?: AbortSignal,
   ): Promise<'allow' | 'deny'> {
+    if (signal?.aborted) return 'deny';
     const id = randomUUID().slice(0, 8);
     const createdAt = new Date();
     const expiresAt = new Date(createdAt.getTime() + this.config.approvalTimeoutSec * 1000);
-    const summary =
-      action === 'exec' || action === 'job_start'
-        ? String(params.command ?? params.task ?? params.program ?? '')
-        : String(params.path ?? '.');
 
     return new Promise<'allow' | 'deny'>((resolve) => {
-      const timer = setTimeout(() => {
+      let settled = false;
+      const finish = (decision: 'allow' | 'deny') => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
         this.approvals.delete(id);
-        resolve('deny');
-      }, this.config.approvalTimeoutSec * 1000);
+        resolve(decision);
+      };
+      const onAbort = () => finish('deny');
+      const timer = setTimeout(() => finish('deny'), this.config.approvalTimeoutSec * 1000);
       timer.unref();
+      signal?.addEventListener('abort', onAbort, { once: true });
 
       this.approvals.set(id, {
         id,
@@ -627,8 +638,9 @@ export class RunPorterServer {
         reason,
         createdAt: createdAt.toISOString(),
         expiresAt: expiresAt.toISOString(),
-        resolve,
+        resolve: finish,
         timer,
+        cleanupAbort: () => signal?.removeEventListener('abort', onAbort),
       });
     });
   }
@@ -713,7 +725,16 @@ export class RunPorterServer {
         sendJson(res, 409, { ok: false, error: `Update already in progress for "${rec.name}".` });
         return;
       }
-      this.emit(`Sending update bundle ${bundle.buildId} to "${rec.name}" (push)`);
+      let force = false;
+      try {
+        const rawBody = await readJsonBody(req);
+        if (rawBody && typeof rawBody === 'object' && 'force' in rawBody) {
+          force = Boolean((rawBody as { force?: unknown }).force);
+        }
+      } catch {
+        // Ignore empty/invalid optional body.
+      }
+      this.emit(`Sending update bundle ${bundle.buildId} to "${rec.name}" (push${force ? ', force' : ''})`);
       const ack = await new Promise<{
         ok: boolean;
         applied?: boolean;
@@ -733,6 +754,7 @@ export class RunPorterServer {
           depsHash: bundle.depsHash,
           sha256: bundle.sha256,
           files: bundle.files,
+          ...(force ? { force: true } : {}),
         });
       });
       sendJson(res, ack.ok ? 200 : 500, ack);
@@ -750,8 +772,22 @@ export class RunPorterServer {
         localPort: z.number().int().min(0).max(65535),
         target: z.string().min(1),
         name: z.string().max(64).optional(),
+        caller: z.string().min(1).default('cli'),
       });
-      const parsed = schema.parse(await readJsonBody(req));
+      let parsed: z.infer<typeof schema>;
+      try {
+        parsed = schema.parse(await readJsonBody(req));
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        return;
+      }
+      const parsedTarget = parseTarget(parsed.target);
+      if (!parsedTarget) {
+        sendJson(res, 400, {
+          error: `Invalid target "${parsed.target}". Expected host:port (e.g. 127.0.0.1:3000).`,
+        });
+        return;
+      }
       const rec = findDeviceRecord(this.config, parsed.device);
       if (!rec) {
         sendJson(res, 404, { error: `Unknown or revoked device "${parsed.device}".` });
@@ -762,20 +798,93 @@ export class RunPorterServer {
         sendJson(res, 503, { error: `Device "${rec.name}" is currently offline.` });
         return;
       }
-      if (live.effectivePolicy.sandbox === 'read-only') {
-        sendJson(res, 403, { error: 'Sandbox is read-only; TCP forwarding is disabled.' });
+      const started = Date.now();
+      const fwdPolicy = evaluateForwardPolicy(live.effectivePolicy, parsedTarget);
+      if (fwdPolicy.decision === 'deny') {
+        this.audit.write({
+          side: 'server',
+          caller: parsed.caller,
+          device: rec.name,
+          action: 'forward_add',
+          target: `${parsedTarget.host}:${parsedTarget.port}`,
+          decision: 'deny',
+          ok: false,
+          durationMs: Date.now() - started,
+          errorCode: 'POLICY_DENIED',
+        });
+        sendJson(res, 403, { error: fwdPolicy.reason });
         return;
       }
-      const fwd = await this.forwards.add({
-        deviceId: rec.id,
-        deviceName: rec.name,
-        localPort: parsed.localPort,
-        target: parsed.target,
-        name: parsed.name,
-        sendFrame: (frame) => this.sendFrame(live.ws, frame),
+
+      const callerAborted = new AbortController();
+      res.once('close', () => {
+        if (!res.writableEnded) callerAborted.abort();
       });
-      this.emit(`Forward opened: 127.0.0.1:${fwd.localPort} -> ${rec.name}:${fwd.target} (${fwd.id})`);
-      sendJson(res, 200, fwd);
+
+      let serverApproved = false;
+      if (fwdPolicy.decision === 'ask') {
+        const decision = await this.requestApproval(
+          live,
+          parsed.caller,
+          undefined,
+          'forward_add',
+          `127.0.0.1:${parsed.localPort} -> ${parsedTarget.host}:${parsedTarget.port}`,
+          fwdPolicy.reason,
+          callerAborted.signal,
+        );
+        if (callerAborted.signal.aborted) return;
+        if (decision !== 'allow') {
+          this.audit.write({
+            side: 'server',
+            caller: parsed.caller,
+            device: rec.name,
+            action: 'forward_add',
+            target: `${parsedTarget.host}:${parsedTarget.port}`,
+            decision: 'denied_by_approval',
+            ok: false,
+            durationMs: Date.now() - started,
+            errorCode: 'APPROVAL_DENIED',
+          });
+          sendJson(res, 403, {
+            error: `Forward denied or approval timed out: ${fwdPolicy.reason}`,
+          });
+          return;
+        }
+        serverApproved = true;
+      }
+
+      try {
+        const fwd = await this.forwards.add({
+          deviceId: rec.id,
+          deviceName: rec.name,
+          localPort: parsed.localPort,
+          target: parsed.target,
+          name: parsed.name,
+          approved: serverApproved,
+          sendFrame: (frame) => this.sendFrame(live.ws, frame),
+          getBufferedAmount: () => live.ws.bufferedAmount,
+        });
+        this.audit.write({
+          side: 'server',
+          caller: parsed.caller,
+          device: rec.name,
+          action: 'forward_add',
+          target: `127.0.0.1:${fwd.localPort}->${fwd.target}`,
+          decision: serverApproved ? 'approved' : fwdPolicy.decision,
+          ok: true,
+          durationMs: Date.now() - started,
+        });
+        this.emit(`Forward opened: 127.0.0.1:${fwd.localPort} -> ${rec.name}:${fwd.target} (${fwd.id})`);
+        sendJson(res, 200, fwd);
+      } catch (err) {
+        if (err instanceof RunPorterError) {
+          const status =
+            err.code === 'PORT_IN_USE' ? 409 : err.code === 'LIMIT_EXCEEDED' ? 429 : 400;
+          sendJson(res, status, { error: err.message });
+          return;
+        }
+        throw err;
+      }
       return;
     }
 
@@ -787,6 +896,13 @@ export class RunPorterServer {
         sendJson(res, 404, { error: `Forward "${id}" not found.` });
         return;
       }
+      this.audit.write({
+        side: 'server',
+        action: 'forward_remove',
+        target: id,
+        decision: 'allow',
+        ok: true,
+      });
       this.emit(`Forward closed: ${id}`);
       sendJson(res, 200, { ok: true, id });
       return;
@@ -808,8 +924,15 @@ export class RunPorterServer {
         sendJson(res, 404, { error: `Approval "${id}" not found or expired.` });
         return;
       }
-      const parsed = DecideBodySchema.parse(await readJsonBody(req));
+      let parsed: z.infer<typeof DecideBodySchema>;
+      try {
+        parsed = DecideBodySchema.parse(await readJsonBody(req));
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        return;
+      }
       clearTimeout(pending.timer);
+      pending.cleanupAbort?.();
       this.approvals.delete(id);
       pending.resolve(parsed.decision);
       sendJson(res, 200, { ok: true, id, decision: parsed.decision });
@@ -843,6 +966,8 @@ export class RunPorterServer {
         return;
       }
 
+      const targetLabel = describeActionTarget(body.action, body.params);
+
       // Server-side policy evaluation (device enforces authoritatively as well).
       const evalResult = evaluatePolicy(live.effectivePolicy, {
         action: body.action,
@@ -858,7 +983,7 @@ export class RunPorterServer {
           device: rec.name,
           workspace: body.workspace,
           action: body.action,
-          target: typeof body.params.path === 'string' ? body.params.path : typeof body.params.command === 'string' ? body.params.command.slice(0, 120) : undefined,
+          target: targetLabel,
           decision: 'deny',
           ok: false,
           durationMs: Date.now() - started,
@@ -872,6 +997,11 @@ export class RunPorterServer {
         return;
       }
 
+      const callerAborted = new AbortController();
+      res.once('close', () => {
+        if (!res.writableEnded) callerAborted.abort();
+      });
+
       let serverApproved = false;
       if (evalResult.decision === 'ask') {
         const decision = await this.requestApproval(
@@ -879,9 +1009,25 @@ export class RunPorterServer {
           body.caller,
           body.workspace,
           body.action,
-          body.params,
+          targetLabel ?? '.',
           evalResult.reason,
+          callerAborted.signal,
         );
+        if (callerAborted.signal.aborted) {
+          this.audit.write({
+            side: 'server',
+            caller: body.caller,
+            device: rec.name,
+            workspace: body.workspace,
+            action: body.action,
+            target: targetLabel,
+            decision: 'cancelled_before_approval',
+            ok: false,
+            durationMs: Date.now() - started,
+            errorCode: 'CANCELLED',
+          });
+          return;
+        }
         if (decision !== 'allow') {
           this.audit.write({
             side: 'server',
@@ -889,6 +1035,7 @@ export class RunPorterServer {
             device: rec.name,
             workspace: body.workspace,
             action: body.action,
+            target: targetLabel,
             decision: 'denied_by_approval',
             ok: false,
             durationMs: Date.now() - started,
@@ -922,9 +1069,7 @@ export class RunPorterServer {
         this.sendFrame(live.ws, { type: 'rpc_cancel', id: reqId });
         p.resolve({ ok: false, error: { code: 'CANCELLED', message: 'Caller disconnected.' } });
       };
-      res.once('close', () => {
-        if (!res.writableEnded) cancelOnClose();
-      });
+      callerAborted.signal.addEventListener('abort', cancelOnClose, { once: true });
 
       const outcome = await new Promise<{ ok: boolean; result?: unknown; error?: RpcError }>(
         (resolve) => {
@@ -949,6 +1094,7 @@ export class RunPorterServer {
           });
         },
       );
+      callerAborted.signal.removeEventListener('abort', cancelOnClose);
 
       const durationMs = Date.now() - started;
       this.audit.write({
@@ -958,13 +1104,8 @@ export class RunPorterServer {
         device: rec.name,
         workspace: body.workspace,
         action: body.action,
-        target:
-          typeof body.params.path === 'string'
-            ? body.params.path
-            : typeof body.params.command === 'string'
-              ? body.params.command.slice(0, 120)
-              : undefined,
-        decision: evalResult.decision,
+        target: targetLabel,
+        decision: serverApproved ? 'approved' : evalResult.decision,
         ok: outcome.ok,
         durationMs,
         errorCode: outcome.error?.code,

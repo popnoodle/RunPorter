@@ -11,7 +11,7 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { RunPorterError } from './protocol.ts';
+import { BUILD_ID_RE, RunPorterError } from './protocol.ts';
 import { sha256Hex } from './tls.ts';
 
 export const EXIT_RESTART_FOR_UPDATE = 75;
@@ -117,6 +117,9 @@ export function applyBundleUpdate(
       'Runtime dependencies changed; please re-copy runporter-v2.zip.',
     );
   }
+  if (!BUILD_ID_RE.test(bundle.buildId)) {
+    throw new RunPorterError('INVALID_BUNDLE', 'Invalid buildId format.');
+  }
   const paths = Object.keys(bundle.files);
   if (!paths.includes('bin/runporter.js') || !paths.includes('package.json')) {
     throw new RunPorterError('INVALID_BUNDLE', 'Bundle is missing bin/runporter.js or package.json.');
@@ -125,6 +128,18 @@ export function applyBundleUpdate(
     if (!validateBundlePath(p)) {
       throw new RunPorterError('INVALID_BUNDLE', `Disallowed bundle path: "${p}".`);
     }
+  }
+  let manifestBuild: unknown;
+  try {
+    manifestBuild = (JSON.parse(bundle.files['package.json']!) as { runporterBuild?: unknown }).runporterBuild;
+  } catch {
+    throw new RunPorterError('INVALID_BUNDLE', 'Bundle package.json is not valid JSON.');
+  }
+  if (manifestBuild !== bundle.buildId) {
+    throw new RunPorterError(
+      'INVALID_BUNDLE',
+      'Bundle manifest runporterBuild does not match buildId.',
+    );
   }
   if (computeBundleSha256(bundle.files) !== bundle.sha256) {
     throw new RunPorterError('CHECKSUM_MISMATCH', 'Bundle SHA-256 verification failed.');
@@ -164,6 +179,17 @@ export function applyBundleUpdate(
       mkdirSync(dirname(target), { recursive: true });
       writeFileSync(target, content, 'utf8');
     }
+    // Remove stale .js files that are no longer part of the bundle.
+    for (const folder of ['bin', 'src']) {
+      const dir = join(installRoot, folder);
+      if (!existsSync(dir)) continue;
+      for (const name of readdirSync(dir)) {
+        if (!name.endsWith('.js')) continue;
+        if (!Object.hasOwn(bundle.files, `${folder}/${name}`)) {
+          rmSync(join(dir, name), { force: true });
+        }
+      }
+    }
     try {
       chmodSync(join(installRoot, 'bin', 'runporter.js'), 0o755);
     } catch {
@@ -179,6 +205,17 @@ export function rollbackFromBackup(installRoot: string = detectInstallRoot()): b
   const prevDir = join(installRoot, '.update-prev');
   if (!existsSync(prevDir)) return false;
   copyJsSet(prevDir, installRoot);
+  for (const folder of ['bin', 'src']) {
+    const dir = join(installRoot, folder);
+    if (!existsSync(dir)) continue;
+    const backupDir = join(prevDir, folder);
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith('.js')) continue;
+      if (!existsSync(join(backupDir, name))) {
+        rmSync(join(dir, name), { force: true });
+      }
+    }
+  }
   try {
     chmodSync(join(installRoot, 'bin', 'runporter.js'), 0o755);
   } catch {

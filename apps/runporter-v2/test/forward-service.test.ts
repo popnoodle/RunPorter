@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { RunPorterClient } from '../src/client.ts';
 import { RunPorterDevice } from '../src/device.ts';
@@ -134,6 +135,8 @@ test('service templates render valid launchd, systemd, and Windows scheduled tas
     logPath: 'C:\\Users\\dev\\.runporter-v2\\online.log',
   });
   assert.match(psLauncher, /RUNPORTER_V2_HOME/);
+  assert.match(psLauncher, /Out-File:Encoding/);
+  assert.match(psLauncher, /10MB/);
   assert.match(psLauncher, /@argsList/);
 
   const psInstall = renderWindowsInstallPs1({
@@ -141,7 +144,111 @@ test('service templates render valid launchd, systemd, and Windows scheduled tas
     launcherPath: 'C:\\Users\\dev\\.runporter-v2\\launch-online.ps1',
   });
   assert.match(psInstall, /-WindowStyle Hidden/);
+  assert.match(psInstall, /\$userId = if \(\$env:USERDOMAIN\)/);
+  assert.match(psInstall, /-AtLogOn -User \$userId/);
+  assert.match(psInstall, /-UserId \$userId/);
   assert.match(psInstall, /ExecutionTimeLimit \(\[TimeSpan\]::Zero\)/);
   assert.match(psInstall, /DontStopIfGoingOnBatteries/);
   assert.match(psInstall, /-RunLevel Limited/);
+});
+
+test('POST /forwards returns 400 for invalid target and enforces manual approval + audit', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'rpv2-fwdpol-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const targetSrv = createServer((_req, res) => {
+    res.writeHead(200);
+    res.end('ok');
+  });
+  await new Promise<void>((r) => targetSrv.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => targetSrv.close(() => r(undefined))));
+  const targetPort = (targetSrv.address() as AddressInfo).port;
+
+  const serverHome = join(root, 'srv');
+  const deviceHome = join(root, 'dev');
+  const { config: srvCfg } = initServerConfig({
+    home: serverHome,
+    publicHost: '127.0.0.1',
+    listenHost: '127.0.0.1',
+    wssPort: 0,
+    apiPort: 0,
+  });
+  const added = addDeviceToConfig(serverHome, {
+    name: 'manual-dev',
+    minSandbox: 'workspace',
+    maxApprovalMode: 'manual',
+  });
+  const server = new RunPorterServer(serverHome, undefined, () => {});
+  const started = await server.start();
+  t.after(() => server.stop());
+
+  const device = new RunPorterDevice(
+    deviceHome,
+    {
+      serverUrl: `wss://127.0.0.1:${started.wssPort}/ws`,
+      fingerprint: srvCfg.fingerprint,
+      token: added.token,
+      deviceName: 'manual-dev',
+      autoUpdate: false,
+      policy: {
+        sandbox: 'workspace',
+        approvalMode: 'manual',
+        workspaces: { ws: root },
+        readRoots: {},
+        denyPaths: [],
+        denyCommands: [],
+        tasks: {},
+      },
+    },
+    () => {},
+  );
+  await device.connectOnce();
+  t.after(() => device.stop());
+
+  // Invalid target must return HTTP 400 (not 500)
+  const badRes = await fetch(`http://127.0.0.1:${started.apiPort}/forwards`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${srvCfg.apiToken}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ device: 'manual-dev', localPort: 0, target: 'not-a-target' }),
+  });
+  assert.equal(badRes.status, 400);
+
+  const client = new RunPorterClient({
+    apiUrl: `http://127.0.0.1:${started.apiPort}`,
+    apiToken: srvCfg.apiToken,
+  });
+
+  // Manual approval pauses forward_add until approved
+  const addPromise = client.addForward({
+    device: 'manual-dev',
+    localPort: 0,
+    target: `127.0.0.1:${targetPort}`,
+  });
+
+  let approvalId: string | undefined;
+  for (let i = 0; i < 40; i++) {
+    const { approvals } = await client.listApprovals();
+    if (approvals.length > 0) {
+      assert.equal(approvals[0]!.action, 'forward_add');
+      approvalId = String(approvals[0]!.id);
+      break;
+    }
+    await delay(25);
+  }
+  assert.ok(approvalId, 'Expected pending approval for forward_add');
+  await client.decideApproval(approvalId, 'allow');
+
+  const fwd = await addPromise;
+  const body = await fetch(`http://127.0.0.1:${fwd.localPort}/`).then((r) => r.text());
+  assert.equal(body, 'ok');
+  await client.removeForward(fwd.id);
+
+  const srvAudit = readFileSync(join(serverHome, 'server-audit.jsonl'), 'utf8');
+  const devAudit = readFileSync(join(deviceHome, 'device-audit.jsonl'), 'utf8');
+  assert.match(srvAudit, /forward_add/);
+  assert.match(srvAudit, /forward_remove/);
+  assert.match(devAudit, /tcp_open/);
 });

@@ -1,8 +1,24 @@
-import { createHash } from 'node:crypto';
-import { closeSync, openSync, readFileSync, readSync, statSync, writeSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  closeSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeSync,
+} from 'node:fs';
+import { dirname } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { RunPorterClient, defaultHomeDir } from './client.ts';
-import { RunPorterDevice, loadDeviceConfig, saveDeviceConfig } from './device.ts';
+import {
+  RunPorterDevice,
+  acquireOnlineLock,
+  loadDeviceConfig,
+  saveDeviceConfig,
+} from './device.ts';
 import { runMcpServer } from './mcp.ts';
 import {
   ApprovalModeSchema,
@@ -38,7 +54,7 @@ function usage(): string {
     '',
     'Caller (CLI / Agents):',
     '  runporter devices [--json]',
-    '  runporter update <device>',
+    '  runporter update <device> [--force]',
     '  runporter exec|ssh <device> [--workspace ws] [--cwd dir] [--shell sh] [--timeout sec] [--json] -- <command...>',
     '  runporter list <device> [path] [--workspace ws] [--recursive] [--json]',
     '  runporter stat <device> <path> [--workspace ws] [--json]',
@@ -260,17 +276,22 @@ export async function runCli(rawArgs: string[]): Promise<number> {
     if (process.env.RUNPORTER_V2_SUPERVISED !== '1' && process.argv[1]) {
       return runSupervisedOnline(process.argv[1], ['online', ...args]);
     }
-    const cfg = loadDeviceConfig(home);
-    const device = new RunPorterDevice(home, cfg);
-    const ac = new AbortController();
-    const stop = () => {
-      console.error('\n[runporter] Stopping device...');
-      ac.abort();
-    };
-    process.once('SIGINT', stop);
-    process.once('SIGTERM', stop);
-    const outcome = await device.runForever(ac.signal);
-    return outcome === 'restart' ? EXIT_RESTART_FOR_UPDATE : 0;
+    const releaseLock = acquireOnlineLock(home);
+    try {
+      const cfg = loadDeviceConfig(home);
+      const device = new RunPorterDevice(home, cfg);
+      const ac = new AbortController();
+      const stop = () => {
+        console.error('\n[runporter] Stopping device...');
+        ac.abort();
+      };
+      process.once('SIGINT', stop);
+      process.once('SIGTERM', stop);
+      const outcome = await device.runForever(ac.signal);
+      return outcome === 'restart' ? EXIT_RESTART_FOR_UPDATE : 0;
+    } finally {
+      releaseLock();
+    }
   }
 
   if (cmd === 'service') {
@@ -303,9 +324,10 @@ export async function runCli(rawArgs: string[]): Promise<number> {
   const client = new RunPorterClient();
 
   if (cmd === 'update') {
+    const force = takeBool(args, '--force');
     const device = args.shift();
-    if (!device) throw new Error('Usage: runporter update <device>');
-    const res = await client.updateDevice(device);
+    if (!device) throw new Error('Usage: runporter update <device> [--force]');
+    const res = await client.updateDevice(device, undefined, force);
     if (!res.ok) {
       throw new Error(res.error ?? 'Update failed');
     }
@@ -614,8 +636,13 @@ export async function runCli(rawArgs: string[]): Promise<number> {
       throw new Error('Usage: runporter upload <device> <localPath> <remotePath> [--workspace ws]');
     }
     const workspace = takeFlag(args, '--workspace');
+    const st = statSync(localPath);
+    if (!st.isFile()) {
+      throw new Error(`Local path is not a regular file: ${localPath}`);
+    }
     const CHUNK = 512 * 1024;
-    const totalSize = statSync(localPath).size;
+    const totalSize = st.size;
+    const transferId = randomUUID();
     const hash = createHash('sha256');
     const fd = openSync(localPath, 'r');
     let offset = 0;
@@ -628,14 +655,23 @@ export async function runCli(rawArgs: string[]): Promise<number> {
             device,
             workspace,
             action: 'file_chunk_write',
-            params: { path: remotePath, offset: 0, data: '', truncate: true, final: true },
+            params: {
+              path: remotePath,
+              offset: 0,
+              data: '',
+              truncate: true,
+              final: true,
+              transferId,
+            },
           }),
         );
       } else {
         while (offset < totalSize) {
           const readLen = Math.min(CHUNK, totalSize - offset);
           const n = readSync(fd, buf, 0, readLen, offset);
-          if (n <= 0) break;
+          if (n <= 0) {
+            throw new Error(`Unexpected EOF while reading ${localPath} at offset ${offset}.`);
+          }
           const slice = buf.subarray(0, n);
           hash.update(slice);
           const isFinal = offset + n >= totalSize;
@@ -650,20 +686,35 @@ export async function runCli(rawArgs: string[]): Promise<number> {
                 data: slice.toString('base64'),
                 truncate: offset === 0,
                 final: isFinal,
+                transferId,
               },
             }),
           );
           offset += n;
         }
       }
+    } catch (err) {
+      try {
+        await client.rpc({
+          device,
+          workspace,
+          action: 'file_chunk_write',
+          params: { path: remotePath, offset: 0, data: '', transferId, abort: true },
+        });
+      } catch {
+        // Best-effort cleanup of staged remote part file.
+      }
+      throw err;
     } finally {
       closeSync(fd);
     }
     const localSha = hash.digest('hex');
-    if (lastResult.sha256 && lastResult.sha256 !== localSha) {
-      throw new Error(`Upload checksum mismatch (local=${localSha}, remote=${lastResult.sha256}).`);
+    if (!lastResult.sha256 || lastResult.sha256 !== localSha) {
+      throw new Error(
+        `Upload checksum mismatch (local=${localSha}, remote=${lastResult.sha256 ?? 'missing'}).`,
+      );
     }
-    console.log(JSON.stringify({ ...lastResult, sha256: localSha, size: totalSize }));
+    console.log(JSON.stringify({ ...lastResult, sha256: localSha, size: offset }));
     return 0;
   }
 
@@ -677,7 +728,8 @@ export async function runCli(rawArgs: string[]): Promise<number> {
     const workspace = takeFlag(args, '--workspace');
     const CHUNK = 512 * 1024;
     const hash = createHash('sha256');
-    const fd = openSync(localPath, 'w');
+    const tmpPath = `${localPath}.rpv2-download-${randomUUID().slice(0, 8)}`;
+    let fd: number | undefined;
     let offset = 0;
     try {
       while (true) {
@@ -689,6 +741,10 @@ export async function runCli(rawArgs: string[]): Promise<number> {
             params: { path: remotePath, offset, length: CHUNK },
           }),
         );
+        if (fd === undefined) {
+          mkdirSync(dirname(localPath), { recursive: true });
+          fd = openSync(tmpPath, 'w');
+        }
         const chunk = res.data ? Buffer.from(res.data, 'base64') : Buffer.alloc(0);
         if (chunk.length > 0) {
           hash.update(chunk);
@@ -700,8 +756,18 @@ export async function runCli(rawArgs: string[]): Promise<number> {
         }
         if (res.eof || res.bytesRead === 0) break;
       }
-    } finally {
-      closeSync(fd);
+      if (fd !== undefined) {
+        closeSync(fd);
+        fd = undefined;
+      }
+      renameSync(tmpPath, localPath);
+    } catch (err) {
+      if (fd !== undefined) {
+        closeSync(fd);
+        fd = undefined;
+      }
+      rmSync(tmpPath, { force: true });
+      throw err;
     }
     console.log(JSON.stringify({ saved: localPath, size: offset, sha256: hash.digest('hex') }));
     return 0;

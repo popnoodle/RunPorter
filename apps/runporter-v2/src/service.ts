@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { defaultHomeDir } from './client.ts';
+import { stopExistingOnlineSync } from './device.ts';
 import { detectInstallRoot } from './updater.ts';
 
 export type ServiceRole = 'server' | 'online';
@@ -106,12 +107,14 @@ export function renderWindowsLauncherPs1(opts: {
   const roleArgs = opts.role === 'server' ? "@('server','start')" : "@('online')";
   return [
     "$ErrorActionPreference = 'Continue'",
+    "$PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'",
     `$env:RUNPORTER_V2_HOME = ${psQuote(opts.homeDir)}`,
     `$log = ${psQuote(opts.logPath)}`,
     '$logDir = Split-Path -Parent $log',
     'if ($logDir -and -not (Test-Path $logDir)) { New-Item -ItemType Directory -Force $logDir | Out-Null }',
+    'if ((Test-Path $log) -and (Get-Item $log).Length -gt 10MB) { Move-Item -Force $log "$log.1" }',
     `$argsList = @(${psQuote(opts.entryScript)}) + ${roleArgs}`,
-    `& ${psQuote(opts.nodePath)} @argsList *>> $log`,
+    `& ${psQuote(opts.nodePath)} @argsList 2>&1 | Out-File -FilePath $log -Append -Encoding utf8`,
     '',
   ].join('\r\n');
 }
@@ -123,10 +126,11 @@ export function renderWindowsInstallPs1(opts: {
   const actionArgs = `-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "${opts.launcherPath}"`;
   return [
     "$ErrorActionPreference = 'Stop'",
+    '$userId = if ($env:USERDOMAIN) { "$env:USERDOMAIN\\$env:USERNAME" } else { $env:USERNAME }',
     `$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ${psQuote(actionArgs)}`,
-    '$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME',
+    '$trigger = New-ScheduledTaskTrigger -AtLogOn -User $userId',
     '$settings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew',
-    '$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\\$env:USERNAME" -LogonType Interactive -RunLevel Limited',
+    '$principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Limited',
     `Register-ScheduledTask -TaskName ${psQuote(opts.taskName)} -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null`,
     `Start-ScheduledTask -TaskName ${psQuote(opts.taskName)}`,
     '',
@@ -156,6 +160,9 @@ export function installService(
   const entryScript = opts?.entryScript ?? defaultEntryScript();
   const logPath = join(homeDir, `${role}.log`);
   mkdirSync(homeDir, { recursive: true, mode: 0o700 });
+  if (role === 'online') {
+    stopExistingOnlineSync(homeDir);
+  }
 
   if (process.platform === 'darwin') {
     const label = `com.runporter.v2.${role}`;

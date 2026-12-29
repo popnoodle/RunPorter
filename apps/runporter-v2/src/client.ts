@@ -1,4 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { ActionName, RpcError } from './protocol.ts';
@@ -59,28 +61,60 @@ export class RunPorterClient {
     body?: unknown,
     signal?: AbortSignal,
   ): Promise<T> {
-    const res = await fetch(`${this.endpoint.apiUrl}${path}`, {
-      method,
-      headers: {
-        authorization: `Bearer ${this.endpoint.apiToken}`,
-        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+    const target = new URL(`${this.endpoint.apiUrl}${path}`);
+    const payload = body !== undefined ? Buffer.from(JSON.stringify(body), 'utf8') : undefined;
+    const requester = target.protocol === 'https:' ? httpsRequest : httpRequest;
+
+    const { statusCode, text } = await new Promise<{ statusCode: number; text: string }>(
+      (resolve, reject) => {
+        const req = requester(
+          target,
+          {
+            method,
+            headers: {
+              authorization: `Bearer ${this.endpoint.apiToken}`,
+              ...(payload !== undefined
+                ? {
+                    'content-type': 'application/json',
+                    'content-length': payload.length,
+                  }
+                : {}),
+            },
+            timeout: 0,
+            signal,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer) => chunks.push(chunk));
+            res.on('end', () => {
+              resolve({
+                statusCode: res.statusCode ?? 0,
+                text: Buffer.concat(chunks).toString('utf8'),
+              });
+            });
+            res.on('error', reject);
+          },
+        );
+        req.on('error', reject);
+        if (payload !== undefined) req.write(payload);
+        req.end();
       },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal,
-    });
-    const text = await res.text();
+    );
+
     let data: unknown;
     try {
       data = text ? JSON.parse(text) : {};
     } catch {
-      throw new Error(`Invalid JSON response from server API (${res.status}): ${text.slice(0, 200)}`);
+      throw new Error(
+        `Invalid JSON response from server API (${statusCode}): ${text.slice(0, 200)}`,
+      );
     }
-    if (!res.ok) {
+    if (statusCode < 200 || statusCode >= 300) {
       const errObj = data as { error?: { message?: string; code?: string } | string };
       const msg =
         typeof errObj.error === 'string'
           ? errObj.error
-          : errObj.error?.message ?? `HTTP ${res.status}`;
+          : errObj.error?.message ?? `HTTP ${statusCode}`;
       throw new Error(msg);
     }
     return data as T;
@@ -135,14 +169,19 @@ export class RunPorterClient {
     );
   }
 
-  updateDevice(device: string, signal?: AbortSignal) {
+  updateDevice(device: string, signal?: AbortSignal, force?: boolean) {
     return this.req<{
       ok: boolean;
       applied?: boolean;
       previousBuildId?: string;
       newBuildId?: string;
       error?: string;
-    }>('POST', `/devices/${encodeURIComponent(device)}/update`, {}, signal);
+    }>(
+      'POST',
+      `/devices/${encodeURIComponent(device)}/update`,
+      force ? { force: true } : {},
+      signal,
+    );
   }
 
   listForwards(signal?: AbortSignal) {

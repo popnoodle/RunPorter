@@ -115,10 +115,11 @@ try {
   console.warn('Warning: "zip" command not available; skipped runporter-v2.zip');
 }
 
-// Smoke test with current node and optional Node 24 binary.
+// Smoke test with current node and optional extra Node binary.
 const smokeNodes = [process.execPath];
-if (existsSync('/opt/runporter/bin/node') && '/opt/runporter/bin/node' !== process.execPath) {
-  smokeNodes.push('/opt/runporter/bin/node');
+const extraSmokeNode = process.env.RUNPORTER_EXTRA_SMOKE_NODE;
+if (extraSmokeNode && existsSync(extraSmokeNode) && extraSmokeNode !== process.execPath) {
+  smokeNodes.push(extraSmokeNode);
 }
 for (const nodeBin of smokeNodes) {
   const ver = execFileSync(nodeBin, ['-v'], { encoding: 'utf8' }).trim();
