@@ -141,6 +141,15 @@ node bin/runporter.js service status online
 ```sh
 npm run package:runporter-v2
 node dist/runporter-v2/bin/runporter.js update win
+# 若远端有正在运行的后台任务，默认会延迟更新以免强杀构建；确认需要强更时加 --force：
+node dist/runporter-v2/bin/runporter.js update win --force
+```
+
+- **吊销设备即时生效**：
+
+```sh
+node dist/runporter-v2/bin/runporter.js device revoke win
+# 会自动通知运行中的服务端热重载并立即断开已在线连接（也可手动执行 server reload）
 ```
 
 > 仅当新增或升级 `dependencies` 时，才需要重新拷贝一次 `runporter-v2.zip`。
