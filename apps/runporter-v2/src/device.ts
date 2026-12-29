@@ -1,17 +1,31 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  watch,
+  writeFileSync,
+  type FSWatcher,
+} from 'node:fs';
 import { arch, homedir, hostname, platform } from 'node:os';
 import { join } from 'node:path';
 import { WebSocket } from 'ws';
 import { z } from 'zod';
+import { readFilePatiently, writeJsonAtomic } from './atomic-fs.ts';
 import { AuditLogger } from './audit.ts';
 import { defaultHomeDir } from './client.ts';
 import { JobManager, detectShells, runCommand } from './exec.ts';
 import {
   batchReadFiles,
+  copyPath,
   deletePath,
   findFiles,
   listDir,
+  mkdirPath,
+  movePath,
   patchFile,
   readFileChunk,
   readFileRange,
@@ -39,7 +53,10 @@ import {
   WireFrameSchema,
   describeActionTarget,
   toRpcError,
+  type ApprovalMode,
   type DeviceHello,
+  type SandboxMode,
+  type ServerPolicyLimit,
   type WireFrame,
 } from './protocol.ts';
 import { dialWss } from './tls.ts';
@@ -173,19 +190,61 @@ export function loadDeviceConfig(home = defaultHomeDir()): DeviceConfig {
   if (!existsSync(path)) {
     throw new Error(`Device config not found at ${path}. Run "runporter device join ..." first.`);
   }
-  return DeviceConfigSchema.parse(JSON.parse(readFileSync(path, 'utf8')));
+  return DeviceConfigSchema.parse(JSON.parse(readFilePatiently(path)));
 }
 
 export function saveDeviceConfig(config: DeviceConfig, home = defaultHomeDir()): string {
-  mkdirSync(home, { recursive: true, mode: 0o700 });
   const path = deviceConfigPath(home);
-  writeFileSync(path, JSON.stringify(config, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
-  try {
-    chmodSync(path, 0o600);
-  } catch {
-    // Ignore on Windows.
-  }
+  writeJsonAtomic(path, config, 0o600);
   return path;
+}
+
+export function updateDeviceWorkspace(
+  home: string,
+  action: 'add' | 'remove',
+  alias: string,
+  wsPath?: string,
+): DeviceConfig {
+  const cfg = loadDeviceConfig(home);
+  if (action === 'add') {
+    if (!alias.trim() || !wsPath?.trim()) {
+      throw new Error('Workspace alias and path must be non-empty.');
+    }
+    cfg.policy.workspaces[alias.trim()] = wsPath.trim();
+  } else {
+    if (!Object.hasOwn(cfg.policy.workspaces, alias)) {
+      throw new Error(`Workspace "${alias}" not found.`);
+    }
+    delete cfg.policy.workspaces[alias];
+  }
+  saveDeviceConfig(cfg, home);
+  return cfg;
+}
+
+export function updateDevicePolicyConfig(
+  home: string,
+  patch: {
+    sandbox?: SandboxMode;
+    approvalMode?: ApprovalMode;
+    autoUpdate?: boolean;
+    addDenyPaths?: string[];
+    removeDenyPaths?: string[];
+  },
+): DeviceConfig {
+  const cfg = loadDeviceConfig(home);
+  if (patch.sandbox !== undefined) cfg.policy.sandbox = patch.sandbox;
+  if (patch.approvalMode !== undefined) cfg.policy.approvalMode = patch.approvalMode;
+  if (patch.autoUpdate !== undefined) cfg.autoUpdate = patch.autoUpdate;
+  if (patch.addDenyPaths?.length) {
+    const set = new Set([...cfg.policy.denyPaths, ...patch.addDenyPaths]);
+    cfg.policy.denyPaths = [...set];
+  }
+  if (patch.removeDenyPaths?.length) {
+    const remove = new Set(patch.removeDenyPaths);
+    cfg.policy.denyPaths = cfg.policy.denyPaths.filter((p) => !remove.has(p));
+  }
+  saveDeviceConfig(cfg, home);
+  return cfg;
 }
 
 export class RunPorterDevice {
@@ -196,7 +255,11 @@ export class RunPorterDevice {
   private readonly forwards = new DeviceForwardClient();
   private readonly inFlight = new Map<string, AbortController>();
   private readonly shells: string[];
+  private readonly startedAt = Date.now();
+  private serverPolicyLimit: ServerPolicyLimit = { maxApprovalMode: 'bypass', minSandbox: 'off' };
   private effectivePolicy: EffectivePolicy;
+  private configWatcher?: FSWatcher;
+  private configReloadTimer?: NodeJS.Timeout;
   private ws?: WebSocket;
   private stopping = false;
   private reconnectTimer?: NodeJS.Timeout;
@@ -235,6 +298,67 @@ export class RunPorterDevice {
       depsHash: local.depsHash,
       autoUpdate: this.config.autoUpdate,
     };
+  }
+
+  reloadConfigFromDisk(): { changed: boolean; workspaces: Record<string, string> } {
+    if (!existsSync(deviceConfigPath(this.home))) {
+      return { changed: false, workspaces: this.config.policy.workspaces };
+    }
+    const prevJson = JSON.stringify({
+      name: this.config.deviceName,
+      autoUpdate: this.config.autoUpdate,
+      policy: this.config.policy,
+    });
+    const fresh = loadDeviceConfig(this.home);
+    const nextJson = JSON.stringify({
+      name: fresh.deviceName,
+      autoUpdate: fresh.autoUpdate,
+      policy: fresh.policy,
+    });
+    if (prevJson === nextJson) {
+      return { changed: false, workspaces: this.config.policy.workspaces };
+    }
+    this.config.deviceName = fresh.deviceName;
+    this.config.autoUpdate = fresh.autoUpdate;
+    this.config.policy = fresh.policy;
+    this.effectivePolicy = mergePolicyLimits(this.config.policy, this.serverPolicyLimit);
+    if (this.effectivePolicy.sandbox === 'read-only') {
+      this.forwards.closeAll();
+    }
+    this.log(
+      `[runporter] Reloaded device config (workspaces=${Object.keys(this.config.policy.workspaces).join(',') || '-'}, sandbox=${this.effectivePolicy.sandbox}, approval=${this.effectivePolicy.approvalMode})`,
+    );
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.sendFrame({ type: 'hello_update', info: this.buildHello() });
+    }
+    return { changed: true, workspaces: this.config.policy.workspaces };
+  }
+
+  private startConfigWatcher(): void {
+    if (this.configWatcher || !existsSync(deviceConfigPath(this.home))) return;
+    try {
+      this.configWatcher = watch(this.home, { persistent: false }, (_event, filename) => {
+        const name = filename?.toString();
+        if (name && name !== 'device.json' && !name.startsWith('device.json.')) return;
+        if (this.configReloadTimer) clearTimeout(this.configReloadTimer);
+        this.configReloadTimer = setTimeout(() => {
+          this.configReloadTimer = undefined;
+          try {
+            this.reloadConfigFromDisk();
+          } catch (err) {
+            this.log(
+              `[runporter] Failed to reload device.json: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }, 150);
+        this.configReloadTimer.unref();
+      });
+      this.configWatcher.on('error', () => {
+        // Ignore transient watcher errors.
+      });
+    } catch {
+      // Ignore if platform/FS does not support watch.
+    }
   }
 
   private sendFrame(frame: WireFrame): void {
@@ -290,6 +414,7 @@ export class RunPorterDevice {
           if (frame.type === 'auth_ok') {
             authed = true;
             signal?.removeEventListener('abort', cleanupEarly);
+            this.serverPolicyLimit = frame.serverPolicy;
             this.effectivePolicy = mergePolicyLimits(this.config.policy, frame.serverPolicy);
             clearHeartbeat();
             this.heartbeatTimer = setInterval(() => {
@@ -449,6 +574,7 @@ export class RunPorterDevice {
       void this.stop();
     };
     signal?.addEventListener('abort', onStop, { once: true });
+    this.startConfigWatcher();
 
     try {
       while (!this.stopping && !signal?.aborted) {
@@ -503,6 +629,14 @@ export class RunPorterDevice {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    if (this.configReloadTimer) {
+      clearTimeout(this.configReloadTimer);
+      this.configReloadTimer = undefined;
+    }
+    if (this.configWatcher) {
+      this.configWatcher.close();
+      this.configWatcher = undefined;
+    }
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = undefined;
@@ -654,6 +788,45 @@ export class RunPorterDevice {
           result = patchFile(resolved, p);
           break;
         }
+        case 'mkdir': {
+          const p = ActionParamSchemas.mkdir.parse(parsedParams);
+          const { resolved } = resolveTargetPath(this.effectivePolicy, wsName, p.path);
+          result = mkdirPath(resolved, p);
+          break;
+        }
+        case 'move': {
+          const p = ActionParamSchemas.move.parse(parsedParams);
+          const { resolved: fromResolved, workspaceRoot } = resolveTargetPath(this.effectivePolicy, wsName, p.from);
+          const { resolved: toResolved } = resolveTargetPath(this.effectivePolicy, wsName, p.to);
+          const isDenied = createPathDeniedChecker(this.effectivePolicy, workspaceRoot, {
+            platform: process.platform,
+            configDir: this.home,
+          });
+          result = movePath(fromResolved, toResolved, p, { isDenied });
+          break;
+        }
+        case 'copy': {
+          const p = ActionParamSchemas.copy.parse(parsedParams);
+          const { resolved: fromResolved, workspaceRoot } = resolveTargetPath(this.effectivePolicy, wsName, p.from);
+          const { resolved: toResolved } = resolveTargetPath(this.effectivePolicy, wsName, p.to);
+          const isDenied = createPathDeniedChecker(this.effectivePolicy, workspaceRoot, {
+            platform: process.platform,
+            configDir: this.home,
+          });
+          result = copyPath(fromResolved, toResolved, p, { isDenied });
+          break;
+        }
+        case 'ping': {
+          const local = getLocalBuildInfo();
+          result = {
+            pong: true,
+            deviceTime: new Date().toISOString(),
+            buildId: local.buildId,
+            uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
+            runningJobs: this.jobs.runningCount(),
+          };
+          break;
+        }
         case 'delete': {
           const p = ActionParamSchemas.delete.parse(parsedParams);
           const { resolved } = resolveTargetPath(this.effectivePolicy, wsName, p.path);
@@ -703,17 +876,19 @@ export class RunPorterDevice {
         }
       }
 
-      this.audit.write({
-        side: 'device',
-        reqId: frame.id,
-        caller: frame.caller,
-        workspace: wsName,
-        action: frame.action,
-        target: targetLabel,
-        decision: decisionLabel,
-        ok: true,
-        durationMs: Date.now() - started,
-      });
+      if (frame.action !== 'ping') {
+        this.audit.write({
+          side: 'device',
+          reqId: frame.id,
+          caller: frame.caller,
+          workspace: wsName,
+          action: frame.action,
+          target: targetLabel,
+          decision: decisionLabel,
+          ok: true,
+          durationMs: Date.now() - started,
+        });
+      }
       this.sendFrame({ type: 'rpc_res', id: frame.id, ok: true, result });
     } catch (err) {
       const rpcErr = toRpcError(err);

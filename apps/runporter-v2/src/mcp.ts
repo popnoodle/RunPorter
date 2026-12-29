@@ -1,9 +1,40 @@
+import { existsSync, realpathSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
-import { RunPorterClient } from './client.ts';
+import { RunPorterClient, defaultHomeDir } from './client.ts';
+import { isSameOrInside } from './policy.ts';
 import {
   ActionParamSchemas,
   type ActionName,
 } from './protocol.ts';
+
+function assertLocalPathAllowed(rawLocalPath: string): string {
+  const resolved = resolve(rawLocalPath);
+  const cfgDir = resolve(defaultHomeDir());
+  const resolveReal = (target: string): string => {
+    let cur = resolve(target);
+    const missing: string[] = [];
+    while (!existsSync(cur)) {
+      const parent = dirname(cur);
+      if (parent === cur) return target;
+      missing.unshift(basename(cur));
+      cur = parent;
+    }
+    try {
+      const real = realpathSync(cur);
+      return missing.length > 0 ? join(real, ...missing) : real;
+    } catch {
+      return target;
+    }
+  };
+  if (
+    isSameOrInside(resolved, cfgDir, process.platform) ||
+    isSameOrInside(resolveReal(resolved), resolveReal(cfgDir), process.platform)
+  ) {
+    throw new Error(`Access to RunPorter configuration directory (${cfgDir}) is blocked.`);
+  }
+  return resolved;
+}
 
 const LATEST_PROTOCOL_VERSION = '2025-11-25';
 const SUPPORTED_VERSIONS = new Set([
@@ -119,6 +150,58 @@ const ToolDefs = [
     readOnly: false,
     destructive: true,
     schema: z.object({ ...DeviceField, ...ActionParamSchemas.delete.shape }),
+  },
+  {
+    name: 'runporter_mkdir',
+    description: 'Create a directory (recursive by default) on a remote device.',
+    action: 'mkdir' as ActionName,
+    readOnly: false,
+    destructive: false,
+    schema: z.object({ ...DeviceField, ...ActionParamSchemas.mkdir.shape }),
+  },
+  {
+    name: 'runporter_move',
+    description: 'Move or rename a file or directory on a remote device.',
+    action: 'move' as ActionName,
+    readOnly: false,
+    destructive: true,
+    schema: z.object({ ...DeviceField, ...ActionParamSchemas.move.shape }),
+  },
+  {
+    name: 'runporter_copy',
+    description: 'Copy a file or directory on a remote device.',
+    action: 'copy' as ActionName,
+    readOnly: false,
+    destructive: true,
+    schema: z.object({ ...DeviceField, ...ActionParamSchemas.copy.shape }),
+  },
+  {
+    name: 'runporter_upload',
+    description: 'Upload a local file to a remote device using atomic 512 KiB chunked transfer with SHA-256 verification.',
+    action: null as null,
+    localOp: 'upload' as const,
+    readOnly: false,
+    destructive: true,
+    schema: z.object({
+      ...DeviceField,
+      workspace: z.string().min(1).optional(),
+      localPath: z.string().min(1),
+      remotePath: z.string().min(1),
+    }),
+  },
+  {
+    name: 'runporter_download',
+    description: 'Download a file from a remote device to a local path using atomic 512 KiB chunked transfer with SHA-256 verification.',
+    action: null as null,
+    localOp: 'download' as const,
+    readOnly: false,
+    destructive: true,
+    schema: z.object({
+      ...DeviceField,
+      workspace: z.string().min(1).optional(),
+      remotePath: z.string().min(1),
+      localPath: z.string().min(1),
+    }),
   },
   {
     name: 'runporter_exec',
@@ -294,6 +377,24 @@ export async function runMcpServer(): Promise<number> {
           );
         } else if (localOp === 'forward_remove') {
           res = await client.removeForward((parsed.data as { id: string }).id, ac.signal);
+        } else if (localOp === 'upload') {
+          const data = parsed.data as {
+            device: string;
+            workspace?: string;
+            localPath: string;
+            remotePath: string;
+          };
+          const localPath = assertLocalPathAllowed(data.localPath);
+          res = await client.uploadFile({ ...data, localPath, caller: 'mcp' }, ac.signal);
+        } else if (localOp === 'download') {
+          const data = parsed.data as {
+            device: string;
+            workspace?: string;
+            remotePath: string;
+            localPath: string;
+          };
+          const localPath = assertLocalPathAllowed(data.localPath);
+          res = await client.downloadFile({ ...data, localPath, caller: 'mcp' }, ac.signal);
         } else {
           res = await client.devices(ac.signal);
         }

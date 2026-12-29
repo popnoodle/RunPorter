@@ -386,7 +386,7 @@ const READ_ACTIONS = new Set<ActionName>([
   'read_image',
   'file_chunk_read',
 ]);
-const WRITE_ACTIONS = new Set<ActionName>(['write', 'patch', 'delete', 'file_chunk_write']);
+const WRITE_ACTIONS = new Set<ActionName>(['write', 'patch', 'mkdir', 'delete', 'file_chunk_write']);
 const EXEC_ACTIONS = new Set<ActionName>(['exec', 'job_start']);
 const JOB_QUERY_ACTIONS = new Set<ActionName>([
   'job_status',
@@ -411,6 +411,40 @@ export function evaluatePolicy(policy: EffectivePolicy, req: PolicyEvalRequest):
   const userHome = req.userHome ?? homedir();
   const wsRoots = Object.values(policy.workspaces);
   const readRoots = Object.values(policy.readRoots);
+
+  if (req.action === 'ping') {
+    return { decision: 'allow', reason: 'Ping allowed.' };
+  }
+
+  if (req.action === 'move') {
+    const from = typeof req.params.from === 'string' ? req.params.from : '';
+    const to = typeof req.params.to === 'string' ? req.params.to : '';
+    if (!from || !to) {
+      return { decision: 'deny', reason: 'move requires non-empty from and to paths.' };
+    }
+    const delRes = evaluatePolicy(policy, { ...req, action: 'delete', params: { path: from } });
+    if (delRes.decision === 'deny') return delRes;
+    const writeRes = evaluatePolicy(policy, { ...req, action: 'write', params: { path: to } });
+    if (writeRes.decision === 'deny') return writeRes;
+    if (delRes.decision === 'ask') return delRes;
+    if (writeRes.decision === 'ask') return writeRes;
+    return { decision: 'allow', reason: 'Move allowed.' };
+  }
+
+  if (req.action === 'copy') {
+    const from = typeof req.params.from === 'string' ? req.params.from : '';
+    const to = typeof req.params.to === 'string' ? req.params.to : '';
+    if (!from || !to) {
+      return { decision: 'deny', reason: 'copy requires non-empty from and to paths.' };
+    }
+    const readRes = evaluatePolicy(policy, { ...req, action: 'read', params: { path: from } });
+    if (readRes.decision === 'deny') return readRes;
+    const writeRes = evaluatePolicy(policy, { ...req, action: 'write', params: { path: to } });
+    if (writeRes.decision === 'deny') return writeRes;
+    if (readRes.decision === 'ask') return readRes;
+    if (writeRes.decision === 'ask') return writeRes;
+    return { decision: 'allow', reason: 'Copy allowed.' };
+  }
 
   if (JOB_QUERY_ACTIONS.has(req.action)) {
     if (policy.sandbox === 'read-only') {
@@ -473,8 +507,20 @@ export function evaluatePolicy(policy: EffectivePolicy, req: PolicyEvalRequest):
       return { decision: 'deny', reason: `Path matched denyPaths rule "${denied}".` };
     }
 
-    // Always-on: critical-path deletion guard.
+    // Always-on: critical-path deletion guard (including configDir ancestors for delete/move).
     if (req.action === 'delete') {
+      if (req.configDir) {
+        const realCfg = resolveRealIfLocal(req.configDir, platform);
+        if (
+          isSameOrInside(req.configDir, target.resolved, platform) ||
+          isSameOrInside(realCfg, realTarget, platform)
+        ) {
+          return {
+            decision: 'deny',
+            reason: `Refusing to delete or move ancestor of RunPorter configuration directory (${req.configDir}).`,
+          };
+        }
+      }
       const critical =
         isCriticalPath(target.resolved, platform, wsRoots, userHome) ??
         isCriticalPath(realTarget, platform, wsRoots.map((r) => resolveRealIfLocal(r, platform)), userHome);

@@ -1,12 +1,13 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
 import { z } from 'zod';
+import { readFilePatiently, writeJsonAtomic } from './atomic-fs.ts';
 import { AuditLogger } from './audit.ts';
 import { defaultHomeDir } from './client.ts';
 import { evaluateForwardPolicy, evaluatePolicy, mergePolicyLimits, type EffectivePolicy } from './policy.ts';
@@ -26,7 +27,7 @@ import {
   type SandboxMode,
   type WireFrame,
 } from './protocol.ts';
-import { generateSelfSignedCert, sha256Hex } from './tls.ts';
+import { generateSelfSignedCert, installCustomCert, sha256Hex } from './tls.ts';
 import { ServerForwardManager, parseTarget } from './forward.ts';
 import { getLocalBuildInfo, loadLocalBundle } from './updater.ts';
 
@@ -65,18 +66,12 @@ export function loadServerConfig(home = defaultHomeDir()): ServerConfig {
   if (!existsSync(path)) {
     throw new Error(`Server config not found at ${path}. Run "runporter server init" first.`);
   }
-  return ServerConfigSchema.parse(JSON.parse(readFileSync(path, 'utf8')));
+  return ServerConfigSchema.parse(JSON.parse(readFilePatiently(path)));
 }
 
 export function saveServerConfig(config: ServerConfig, home = defaultHomeDir()): string {
-  mkdirSync(home, { recursive: true, mode: 0o700 });
   const path = serverConfigPath(home);
-  writeFileSync(path, JSON.stringify(config, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
-  try {
-    chmodSync(path, 0o600);
-  } catch {
-    // Ignore on Windows.
-  }
+  writeJsonAtomic(path, config, 0o600);
   return path;
 }
 
@@ -86,13 +81,19 @@ export function initServerConfig(opts: {
   listenHost?: string;
   wssPort?: number;
   apiPort?: number;
+  certFile?: string;
+  keyFile?: string;
 }): { config: ServerConfig; configPath: string } {
   const home = opts.home ?? defaultHomeDir();
   const publicHost = opts.publicHost ?? '127.0.0.1';
   const listenHost = opts.listenHost ?? '0.0.0.0';
-  const { certPath, keyPath, fingerprint } = generateSelfSignedCert(join(home, 'tls'), [
-    publicHost,
-  ]);
+  if (Boolean(opts.certFile) !== Boolean(opts.keyFile)) {
+    throw new Error('Provide both --cert and --key when importing a custom TLS certificate.');
+  }
+  const { certPath, keyPath, fingerprint } =
+    opts.certFile && opts.keyFile
+      ? installCustomCert(join(home, 'tls'), opts.certFile, opts.keyFile)
+      : generateSelfSignedCert(join(home, 'tls'), [publicHost]);
   const config: ServerConfig = {
     listenHost,
     publicHost,
@@ -292,22 +293,31 @@ export class RunPorterServer {
     this.log(`[runporter ${new Date().toISOString()}] ${msg}`);
   }
 
-  reloadConfig(): void {
+  reloadConfig(): { reloaded: true; deviceCount: number; disconnectedRevoked: string[] } {
     this.config = loadServerConfig(this.home);
-    // Drop any live device that was revoked after reload.
-    for (const [id, dev] of this.live) {
+    const disconnectedRevoked: string[] = [];
+    // Drop any live device that was revoked or removed after reload.
+    for (const [id, dev] of [...this.live]) {
       const rec = this.config.devices[id];
       if (!rec || rec.revoked) {
-        dev.ws.close(1008, 'revoked');
+        disconnectedRevoked.push(dev.record.name);
+        this.emit(`Disconnected revoked device "${dev.record.name}" on reload`);
         this.live.delete(id);
+        this.failPendingForDevice(id, 'DEVICE_REVOKED', `Device "${dev.record.name}" was revoked.`);
+        dev.ws.close(1008, 'revoked');
       } else {
         dev.record = rec;
         dev.effectivePolicy = mergePolicyLimits(dev.hello.policy, {
           maxApprovalMode: rec.maxApprovalMode,
           minSandbox: rec.minSandbox,
         });
+        if (dev.effectivePolicy.sandbox === 'read-only') {
+          this.forwards.removeForDevice(id);
+        }
       }
     }
+    const deviceCount = Object.values(this.config.devices).filter((d) => !d.revoked).length;
+    return { reloaded: true, deviceCount, disconnectedRevoked };
   }
 
   async start(): Promise<{ wssPort: number; apiPort: number; fingerprint: string }> {
@@ -520,6 +530,23 @@ export class RunPorterServer {
         return;
       }
 
+      if (parsed.type === 'hello_update') {
+        const dev = this.live.get(authedDeviceId);
+        if (!dev || dev.ws !== ws) return;
+        dev.hello = parsed.info;
+        dev.effectivePolicy = mergePolicyLimits(parsed.info.policy, {
+          maxApprovalMode: dev.record.maxApprovalMode,
+          minSandbox: dev.record.minSandbox,
+        });
+        if (dev.effectivePolicy.sandbox === 'read-only') {
+          this.forwards.removeForDevice(authedDeviceId);
+        }
+        this.emit(
+          `Device "${dev.record.name}" reloaded config (workspaces=${Object.keys(parsed.info.workspaces).join(',') || '-'}, sandbox=${dev.effectivePolicy.sandbox}, approval=${dev.effectivePolicy.approvalMode})`,
+        );
+        return;
+      }
+
       if (parsed.type === 'update_pull') {
         const bundle = loadLocalBundle();
         const dev = this.live.get(authedDeviceId);
@@ -654,11 +681,26 @@ export class RunPorterServer {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
 
     if (req.method === 'GET' && url.pathname === '/health') {
+      const build = getLocalBuildInfo();
       sendJson(res, 200, {
         ok: true,
         uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
         onlineDevices: this.live.size,
+        buildId: build.buildId,
+        isPackaged: build.isPackaged,
       });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/reload') {
+      const summary = this.reloadConfig();
+      this.audit.write({
+        side: 'server',
+        action: 'server_reload',
+        decision: 'allow',
+        ok: true,
+      });
+      sendJson(res, 200, { ok: true, ...summary });
       return;
     }
 
@@ -1097,19 +1139,21 @@ export class RunPorterServer {
       callerAborted.signal.removeEventListener('abort', cancelOnClose);
 
       const durationMs = Date.now() - started;
-      this.audit.write({
-        side: 'server',
-        reqId,
-        caller: body.caller,
-        device: rec.name,
-        workspace: body.workspace,
-        action: body.action,
-        target: targetLabel,
-        decision: serverApproved ? 'approved' : evalResult.decision,
-        ok: outcome.ok,
-        durationMs,
-        errorCode: outcome.error?.code,
-      });
+      if (!(body.action === 'ping' && outcome.ok)) {
+        this.audit.write({
+          side: 'server',
+          reqId,
+          caller: body.caller,
+          device: rec.name,
+          workspace: body.workspace,
+          action: body.action,
+          target: targetLabel,
+          decision: serverApproved ? 'approved' : evalResult.decision,
+          ok: outcome.ok,
+          durationMs,
+          errorCode: outcome.error?.code,
+        });
+      }
 
       if (!res.writableEnded) {
         sendJson(res, 200, { ...outcome, durationMs });

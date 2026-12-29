@@ -58,6 +58,9 @@ export const ActionNameSchema = z.enum([
   'read_image',
   'write',
   'patch',
+  'mkdir',
+  'move',
+  'copy',
   'delete',
   'file_chunk_read',
   'file_chunk_write',
@@ -68,6 +71,7 @@ export const ActionNameSchema = z.enum([
   'job_list',
   'job_wait',
   'job_cancel',
+  'ping',
 ]);
 export type ActionName = z.infer<typeof ActionNameSchema>;
 
@@ -201,6 +205,33 @@ export const PatchParamsSchema = z
   );
 export type PatchParams = z.infer<typeof PatchParamsSchema>;
 
+export const MkdirParamsSchema = z.object({
+  workspace: z.string().min(1).optional(),
+  path: z.string().min(1),
+  recursive: z.boolean().default(true),
+});
+export type MkdirParams = z.infer<typeof MkdirParamsSchema>;
+
+export const MoveParamsSchema = z.object({
+  workspace: z.string().min(1).optional(),
+  from: z.string().min(1),
+  to: z.string().min(1),
+  overwrite: z.boolean().default(false),
+});
+export type MoveParams = z.infer<typeof MoveParamsSchema>;
+
+export const CopyParamsSchema = z.object({
+  workspace: z.string().min(1).optional(),
+  from: z.string().min(1),
+  to: z.string().min(1),
+  recursive: z.boolean().default(true),
+  overwrite: z.boolean().default(false),
+});
+export type CopyParams = z.infer<typeof CopyParamsSchema>;
+
+export const PingParamsSchema = z.object({});
+export type PingParams = z.infer<typeof PingParamsSchema>;
+
 export const DeleteParamsSchema = z.object({
   workspace: z.string().min(1).optional(),
   path: z.string().min(1),
@@ -275,6 +306,9 @@ export const ActionParamSchemas = {
   read_image: ReadImageParamsSchema,
   write: WriteParamsSchema,
   patch: PatchParamsSchema,
+  mkdir: MkdirParamsSchema,
+  move: MoveParamsSchema,
+  copy: CopyParamsSchema,
   delete: DeleteParamsSchema,
   file_chunk_read: FileChunkReadParamsSchema,
   file_chunk_write: FileChunkWriteParamsSchema,
@@ -285,6 +319,7 @@ export const ActionParamSchemas = {
   job_list: JobListParamsSchema,
   job_wait: JobWaitParamsSchema,
   job_cancel: JobCancelParamsSchema,
+  ping: PingParamsSchema,
 } as const;
 
 export const DeviceHelloSchema = z.object({
@@ -327,6 +362,10 @@ export const WireFrameSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('auth_err'),
     reason: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal('hello_update'),
+    info: DeviceHelloSchema,
   }),
   z.object({
     type: z.literal('rpc_req'),
@@ -455,6 +494,14 @@ export function describeActionTarget(
     action === 'job_cancel'
   ) {
     return typeof params.jobId === 'string' ? params.jobId : undefined;
+  }
+  if (action === 'move' || action === 'copy') {
+    const from = typeof params.from === 'string' ? params.from : '?';
+    const to = typeof params.to === 'string' ? params.to : '?';
+    return `${from} -> ${to}`;
+  }
+  if (action === 'ping') {
+    return 'ping';
   }
   if (typeof params.path === 'string') {
     return params.path;

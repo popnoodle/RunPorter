@@ -1,6 +1,7 @@
 import { applyPatch } from 'diff';
 import {
   closeSync,
+  cpSync,
   createReadStream,
   existsSync,
   lstatSync,
@@ -22,11 +23,14 @@ import { StringDecoder } from 'node:string_decoder';
 import {
   RunPorterError,
   type BatchReadParams,
+  type CopyParams,
   type DeleteParams,
   type FileChunkReadParams,
   type FileChunkWriteParams,
   type FindParams,
   type ListParams,
+  type MkdirParams,
+  type MoveParams,
   type PatchParams,
   type ReadImageParams,
   type ReadParams,
@@ -889,4 +893,120 @@ export async function writeFileChunk(
     size: st.size,
     ...(sha256 ? { sha256 } : {}),
   };
+}
+
+export function mkdirPath(resolvedPath: string, params: MkdirParams) {
+  mkdirSync(resolvedPath, { recursive: params.recursive });
+  return { path: resolvedPath, created: true as const };
+}
+
+function containsDeniedDescendant(
+  dir: string,
+  isDenied: (fullPath: string) => boolean,
+  maxEntries = 10_000,
+): string | undefined {
+  let visited = 0;
+  const stack = [dir];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    let names: string[];
+    try {
+      names = readdirSync(cur);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (++visited > maxEntries) return undefined;
+      const full = join(cur, name);
+      if (isDenied(full)) return full;
+      try {
+        const lst = lstatSync(full);
+        if (lst.isDirectory() && !lst.isSymbolicLink()) {
+          stack.push(full);
+        }
+      } catch {
+        // ignore unreadable entries
+      }
+    }
+  }
+  return undefined;
+}
+
+export function movePath(
+  resolvedFrom: string,
+  resolvedTo: string,
+  params: MoveParams,
+  opts?: { isDenied?: (fullPath: string) => boolean },
+) {
+  if (!existsSync(resolvedFrom)) {
+    throw new RunPorterError('ENOENT', `Source path does not exist: ${resolvedFrom}`);
+  }
+  if (!params.overwrite && existsSync(resolvedTo)) {
+    throw new RunPorterError('EEXIST', `Destination already exists: ${resolvedTo}`);
+  }
+  if (opts?.isDenied) {
+    const srcStat = lstatSync(resolvedFrom);
+    if (srcStat.isDirectory() && !srcStat.isSymbolicLink()) {
+      const deniedChild = containsDeniedDescendant(resolvedFrom, opts.isDenied);
+      if (deniedChild) {
+        throw new RunPorterError(
+          'POLICY_DENIED',
+          `Cannot move directory containing denied path: ${deniedChild}`,
+        );
+      }
+    }
+  }
+  mkdirSync(dirname(resolvedTo), { recursive: true });
+  try {
+    renameSync(resolvedFrom, resolvedTo);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'EXDEV') {
+      const existedBefore = existsSync(resolvedTo);
+      try {
+        cpSync(resolvedFrom, resolvedTo, { recursive: true, force: params.overwrite });
+      } catch (cpErr) {
+        if (!existedBefore) {
+          try {
+            rmSync(resolvedTo, { recursive: true, force: true });
+          } catch {
+            // Preserve original copy error.
+          }
+        }
+        throw cpErr;
+      }
+      rmSync(resolvedFrom, { recursive: true, force: true });
+    } else {
+      throw err;
+    }
+  }
+  return { from: resolvedFrom, to: resolvedTo, moved: true as const };
+}
+
+export function copyPath(
+  resolvedFrom: string,
+  resolvedTo: string,
+  params: CopyParams,
+  opts?: { isDenied?: (fullPath: string) => boolean },
+) {
+  if (!existsSync(resolvedFrom)) {
+    throw new RunPorterError('ENOENT', `Source path does not exist: ${resolvedFrom}`);
+  }
+  const st = lstatSync(resolvedFrom);
+  if (st.isDirectory() && !params.recursive) {
+    throw new RunPorterError(
+      'EISDIR',
+      `Source is a directory: ${resolvedFrom}. Set recursive: true to copy it.`,
+    );
+  }
+  if (!params.overwrite && existsSync(resolvedTo)) {
+    throw new RunPorterError('EEXIST', `Destination already exists: ${resolvedTo}`);
+  }
+  mkdirSync(dirname(resolvedTo), { recursive: true });
+  cpSync(resolvedFrom, resolvedTo, {
+    recursive: params.recursive,
+    force: params.overwrite,
+    errorOnExist: !params.overwrite,
+    filter: opts?.isDenied ? (src) => !opts.isDenied!(src) : undefined,
+  });
+  return { from: resolvedFrom, to: resolvedTo, copied: true as const };
 }

@@ -16,7 +16,7 @@ Codex / Antigravity / Claude Code / CLI
 
 - **极简部署**：只需 **Node ≥ 20** + 3 个纯 JS 依赖（`ws`、`zod`、`diff`）。无 C# 原生助手、无 Electron、无强制多 OS 账号隔离；打包为单个 `dist/runporter-v2.zip`，Windows 解压即用。
 - **并发无锁**：MCP 服务采用无状态 HTTP 桥接，多个 Agent 会话与 CLI 可同时并发调用同一设备。
-- **21 个开发工具**：`runporter_devices`、`list`、`stat`、`read`（分页/base64）、`batch_read`、`read_image`（原生 MCP `image` 块）、`search`、`find`（glob 查找）、`write`（SHA-256 冲突检测）、`patch`（精确替换 / unified diff）、`delete`、`exec`（Windows 自动识别 `pwsh` / PowerShell / `cmd` / Git Bash，避开 WSL shim）、`job_start` / `status` / `log` / `list` / `wait` / `cancel`（磁盘轮转日志 + POSIX 孤儿清理）、`forward_list` / `add` / `remove`（WSS TCP 端口转发）；CLI 另支持 512 KiB **流式分块大文件 `upload`/`download`** 和跨平台 **`service install` 后台自启**。
+- **26 个开发工具**：`runporter_devices`、`list`、`stat`、`read`（分页/base64）、`batch_read`、`read_image`（原生 MCP `image` 块）、`search`、`find`（glob 查找）、`write`（SHA-256 冲突检测）、`patch`（精确替换 / unified diff）、`mkdir`、`move`、`copy`、`delete`、`upload` / `download`（512 KiB 原子分块传输 + SHA-256 校验）、`exec`（Windows 自动识别 `pwsh` / PowerShell / `cmd` / Git Bash，避开 WSL shim）、`job_start` / `status` / `log` / `list` / `wait` / `cancel`（磁盘轮转日志 + POSIX 孤儿清理）、`forward_list` / `add` / `remove`（WSS TCP 端口转发）。CLI 另支持 **`service install` 后台自启**、**配置热重载/吊销即时踢下线**（`server reload` / `workspace` / `device config`）、**运维诊断三件套**（`ping` / `audit` / `doctor`）以及 **Windows 零 `openssl` 依赖自签证书**（`server init --cert/--key` 也支持导入现成证书）。
 - **务实权限控制**：二维模型 `sandbox`（`off` / `workspace` / `read-only`）× `approvalMode`（`bypass` / `auto` / `manual`），服务端与设备端取最严格值。默认 `off + bypass` 下仍始终开启：
   - TLS 证书 SHA-256 指纹固定 + 设备 Token 认证
   - 禁止访问 RunPorter 自身配置目录（`~/.runporter-v2`）

@@ -5,12 +5,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
+import { replaceFileAtomic, writeJsonAtomic } from '../src/atomic-fs.ts';
 import { JobManager, resolveSpawnSpec, runCommand, selectGitBashPath, sweepPosixOrphans } from '../src/exec.ts';
 import {
   batchReadFiles,
+  copyPath,
   deletePath,
   findFiles,
   listDir,
+  mkdirPath,
+  movePath,
   patchFile,
   readFileChunk,
   readFileRange,
@@ -513,4 +517,63 @@ test('JobManager reads rotated .1 log even before new stdout log exists and prun
 
   const afterRotate = jobs.log({ jobId: started.jobId, stream: 'stdout', tailBytes: 4096 });
   assert.match(afterRotate.stdout ?? '', /rotated-content/);
+});
+
+test('mkdirPath, movePath, copyPath (with isDenied filter), and atomic-fs helpers work cleanly', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'rpv2-fsops-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const sub = join(dir, 'a', 'b');
+  mkdirPath(sub, { path: 'a/b', recursive: true });
+  assert.equal(existsSync(sub), true);
+
+  const src = join(sub, 'one.txt');
+  const secret = join(sub, 'secret.env');
+  writeFileSync(src, 'hello', 'utf8');
+  writeFileSync(secret, 'nope', 'utf8');
+
+  const moved = join(sub, 'two.txt');
+  movePath(src, moved, { from: 'a/b/one.txt', to: 'a/b/two.txt', overwrite: false });
+  assert.equal(existsSync(src), false);
+  assert.equal(readFileSync(moved, 'utf8'), 'hello');
+
+  // overwrite=false rejects existing destination
+  writeFileSync(src, 'new-data', 'utf8');
+  assert.throws(
+    () => movePath(src, moved, { from: 'a/b/one.txt', to: 'a/b/two.txt', overwrite: false }),
+    /already exists/i,
+  );
+  movePath(src, moved, { from: 'a/b/one.txt', to: 'a/b/two.txt', overwrite: true });
+  assert.equal(readFileSync(moved, 'utf8'), 'new-data');
+
+  // movePath rejects moving a directory containing a denied descendant
+  assert.throws(
+    () =>
+      movePath(
+        sub,
+        join(dir, 'moved-parent'),
+        { from: 'a/b', to: 'moved-parent', overwrite: false },
+        { isDenied: (p) => p.endsWith('.env') },
+      ),
+    /denied path/i,
+  );
+  assert.equal(existsSync(sub), true);
+
+  // copyPath filters denied files out of recursive copy
+  const dstDir = join(dir, 'copy-out');
+  copyPath(
+    sub,
+    dstDir,
+    { from: 'a/b', to: 'copy-out', recursive: true, overwrite: false },
+    { isDenied: (p) => p.endsWith('.env') },
+  );
+  assert.equal(readFileSync(join(dstDir, 'two.txt'), 'utf8'), 'new-data');
+  assert.equal(existsSync(join(dstDir, 'secret.env')), false);
+
+  // atomic-fs helpers
+  const jsonFile = join(dir, 'nested', 'cfg.json');
+  writeJsonAtomic(jsonFile, { ok: true });
+  assert.deepEqual(JSON.parse(readFileSync(jsonFile, 'utf8')), { ok: true });
+  replaceFileAtomic(jsonFile, '{"ok":false}\n', 0o600);
+  assert.deepEqual(JSON.parse(readFileSync(jsonFile, 'utf8')), { ok: false });
 });

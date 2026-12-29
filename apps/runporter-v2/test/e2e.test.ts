@@ -13,17 +13,19 @@ import {
   RunPorterServer,
   addDeviceToConfig,
   initServerConfig,
+  revokeDeviceInConfig,
   saveServerConfig,
 } from '../src/server.ts';
 
 const binPath = fileURLToPath(new URL('../bin/runporter.ts', import.meta.url));
 
-function spawnMcpClient(apiUrl: string, apiToken: string) {
+function spawnMcpClient(apiUrl: string, apiToken: string, homeDir?: string) {
   const child = spawn(process.execPath, [binPath, 'mcp'], {
     env: {
       ...process.env,
       RUNPORTER_API_URL: apiUrl,
       RUNPORTER_API_TOKEN: apiToken,
+      ...(homeDir ? { RUNPORTER_V2_HOME: homeDir } : {}),
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -174,8 +176,8 @@ test('real TLS+WSS E2E: pinning, auth rejection, concurrent MCPs, reconnect, and
   }
 
   // 4. Spawn TWO concurrent stdio MCP clients — prove zero single-client broker lock!
-  const mcpA = spawnMcpClient(apiUrl, srvCfg.apiToken);
-  const mcpB = spawnMcpClient(apiUrl, srvCfg.apiToken);
+  const mcpA = spawnMcpClient(apiUrl, srvCfg.apiToken, serverHome);
+  const mcpB = spawnMcpClient(apiUrl, srvCfg.apiToken, serverHome);
   t.after(() => {
     mcpA.close();
     mcpB.close();
@@ -193,10 +195,65 @@ test('real TLS+WSS E2E: pinning, auth rejection, concurrent MCPs, reconnect, and
   assert.ok(tools.includes('runporter_find'));
   assert.ok(tools.includes('runporter_batch_read'));
   assert.ok(tools.includes('runporter_read_image'));
+  assert.ok(tools.includes('runporter_mkdir'));
+  assert.ok(tools.includes('runporter_move'));
+  assert.ok(tools.includes('runporter_copy'));
+  assert.ok(tools.includes('runporter_upload'));
+  assert.ok(tools.includes('runporter_download'));
   assert.ok(tools.includes('runporter_job_list'));
   assert.ok(tools.includes('runporter_job_wait'));
   assert.ok(tools.includes('runporter_forward_add'));
-  assert.equal(tools.length, 21);
+  assert.equal(tools.length, 26);
+
+  // Verify MCP mkdir + copy + move + upload + download + local configDir guard
+  const mkRes = await mcpA.request('tools/call', {
+    name: 'runporter_mkdir',
+    arguments: { device: 'dev', path: 'mcp-dir' },
+  });
+  assert.equal((mkRes.result as { isError: boolean }).isError, false, JSON.stringify(mkRes));
+
+  const localUploadSrc = join(root, 'local-up.bin');
+  const localDownloadDst = join(root, 'local-down.bin');
+  const payload = Buffer.from('hello-mcp-transfer-payload');
+  writeFileSync(localUploadSrc, payload);
+
+  const upRes = await mcpA.request('tools/call', {
+    name: 'runporter_upload',
+    arguments: { device: 'dev', localPath: localUploadSrc, remotePath: 'mcp-dir/up.bin' },
+  });
+  assert.equal((upRes.result as { isError: boolean }).isError, false, JSON.stringify(upRes));
+
+  const cpRes = await mcpA.request('tools/call', {
+    name: 'runporter_copy',
+    arguments: { device: 'dev', from: 'mcp-dir/up.bin', to: 'mcp-dir/copied.bin' },
+  });
+  assert.equal((cpRes.result as { isError: boolean }).isError, false, JSON.stringify(cpRes));
+
+  const mvRes = await mcpA.request('tools/call', {
+    name: 'runporter_move',
+    arguments: { device: 'dev', from: 'mcp-dir/copied.bin', to: 'mcp-dir/moved.bin' },
+  });
+  assert.equal((mvRes.result as { isError: boolean }).isError, false, JSON.stringify(mvRes));
+
+  const dlRes = await mcpA.request('tools/call', {
+    name: 'runporter_download',
+    arguments: { device: 'dev', remotePath: 'mcp-dir/moved.bin', localPath: localDownloadDst },
+  });
+  assert.equal((dlRes.result as { isError: boolean }).isError, false, JSON.stringify(dlRes));
+  assert.deepEqual(readFileSync(localDownloadDst), payload);
+
+  // MCP upload must refuse reading from local RUNPORTER_V2_HOME (serverHome)
+  const blockedUp = await mcpA.request('tools/call', {
+    name: 'runporter_upload',
+    arguments: { device: 'dev', localPath: join(serverHome, 'server.json'), remotePath: 'leak.json' },
+  });
+  assert.equal((blockedUp.result as { isError: boolean }).isError, true);
+
+  // Ping RPC works and returns pong + metadata
+  const pingRes = await client.rpc({ device: 'dev', action: 'ping', params: {} });
+  assert.equal(pingRes.ok, true);
+  assert.equal((pingRes.result as { pong: boolean }).pong, true);
+  assert.equal(typeof (pingRes.result as { uptimeSec: number }).uptimeSec, 'number');
 
   // Verify native MCP image content block via runporter_read_image
   const pngBytes = Buffer.from(
@@ -612,4 +669,133 @@ test('replacing a device connection stops the older runForever loop cleanly (no 
     delay(3000).then(() => 'timeout' as const),
   ]);
   assert.equal(outcomeA, 'stopped', 'Replaced device must stop instead of reconnecting in a loop');
+});
+
+test('POST /reload kicks revoked live device and hello_update refreshes workspaces live', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'rpv2-reload-'));
+  const serverHome = join(root, 'server');
+  const deviceHome = join(root, 'device');
+  const ws1 = join(root, 'ws1');
+  const ws2 = join(root, 'ws2');
+  mkdirSync(ws1, { recursive: true });
+  mkdirSync(ws2, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const { config: srvCfg } = initServerConfig({
+    home: serverHome,
+    publicHost: '127.0.0.1',
+    listenHost: '127.0.0.1',
+    wssPort: 0,
+    apiPort: 0,
+  });
+  const added = addDeviceToConfig(serverHome, { name: 'dyn-dev' });
+  const server = new RunPorterServer(serverHome, undefined, () => {});
+  const started = await server.start();
+  t.after(() => server.stop());
+
+  const devCfg: DeviceConfig = {
+    serverUrl: `wss://127.0.0.1:${started.wssPort}/ws`,
+    fingerprint: srvCfg.fingerprint,
+    token: added.token,
+    deviceName: 'dyn-dev',
+    autoUpdate: false,
+    policy: {
+      sandbox: 'off',
+      approvalMode: 'bypass',
+      workspaces: { one: ws1 },
+      readRoots: {},
+      denyPaths: [],
+      denyCommands: [],
+      tasks: {},
+    },
+  };
+  saveDeviceConfig(devCfg, deviceHome);
+  const device = new RunPorterDevice(deviceHome, devCfg, () => {});
+  await device.connectOnce();
+  t.after(() => device.stop());
+
+  // Update device.json and trigger reloadConfigFromDisk -> server sees new workspace immediately
+  saveDeviceConfig(
+    { ...devCfg, policy: { ...devCfg.policy, workspaces: { one: ws1, two: ws2 } } },
+    deviceHome,
+  );
+  const reloadedLocal = device.reloadConfigFromDisk();
+  assert.equal(reloadedLocal.changed, true);
+
+  const client = new RunPorterClient({
+    apiUrl: `http://127.0.0.1:${started.apiPort}`,
+    apiToken: srvCfg.apiToken,
+  });
+  await delay(100);
+  const beforeRevoke = await client.devices();
+  const dynEntry = beforeRevoke.devices.find((d) => d.name === 'dyn-dev') as {
+    online: boolean;
+    workspaces?: Record<string, string>;
+  };
+  assert.equal(dynEntry.online, true);
+  assert.deepEqual(Object.keys(dynEntry.workspaces ?? {}).sort(), ['one', 'two']);
+
+  // Revoke + POST /reload must disconnect the live device immediately
+  revokeDeviceInConfig(serverHome, 'dyn-dev');
+  const reloadRes = await client.reloadServer();
+  assert.deepEqual(reloadRes.disconnectedRevoked, ['dyn-dev']);
+
+  await delay(100);
+  const afterRevoke = await client.devices();
+  assert.equal(afterRevoke.devices.length, 0);
+
+  await assert.rejects(() => device.connectOnce(), /Invalid or revoked device token/i);
+});
+
+test('tightening device policy to read-only via hello_update closes active forwards', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'rpv2-fwdro-'));
+  const serverHome = join(root, 'server');
+  const deviceHome = join(root, 'device');
+  mkdirSync(join(root, 'ws'), { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const { config: srvCfg } = initServerConfig({
+    home: serverHome,
+    publicHost: '127.0.0.1',
+    listenHost: '127.0.0.1',
+    wssPort: 0,
+    apiPort: 0,
+  });
+  const added = addDeviceToConfig(serverHome, { name: 'ro-dev' });
+  const server = new RunPorterServer(serverHome, undefined, () => {});
+  const started = await server.start();
+  t.after(() => server.stop());
+
+  const devCfg: DeviceConfig = {
+    serverUrl: `wss://127.0.0.1:${started.wssPort}/ws`,
+    fingerprint: srvCfg.fingerprint,
+    token: added.token,
+    deviceName: 'ro-dev',
+    autoUpdate: false,
+    policy: {
+      sandbox: 'off',
+      approvalMode: 'bypass',
+      workspaces: { ws: join(root, 'ws') },
+      readRoots: {},
+      denyPaths: [],
+      denyCommands: [],
+      tasks: {},
+    },
+  };
+  saveDeviceConfig(devCfg, deviceHome);
+  const device = new RunPorterDevice(deviceHome, devCfg, () => {});
+  await device.connectOnce();
+  t.after(() => device.stop());
+
+  const client = new RunPorterClient({
+    apiUrl: `http://127.0.0.1:${started.apiPort}`,
+    apiToken: srvCfg.apiToken,
+  });
+  await client.addForward({ device: 'ro-dev', localPort: 0, target: '127.0.0.1:9' });
+  assert.equal((await client.listForwards()).forwards.length, 1);
+
+  saveDeviceConfig({ ...devCfg, policy: { ...devCfg.policy, sandbox: 'read-only' } }, deviceHome);
+  device.reloadConfigFromDisk();
+  await delay(100);
+  assert.equal((await client.listForwards()).forwards.length, 0);
 });

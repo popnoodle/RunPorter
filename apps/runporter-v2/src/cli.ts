@@ -1,16 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
-import {
-  closeSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  readSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeSync,
-} from 'node:fs';
-import { dirname } from 'node:path';
+import { readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
 import { RunPorterClient, defaultHomeDir } from './client.ts';
 import {
@@ -18,7 +6,10 @@ import {
   acquireOnlineLock,
   loadDeviceConfig,
   saveDeviceConfig,
+  updateDevicePolicyConfig,
+  updateDeviceWorkspace,
 } from './device.ts';
+import { readAuditEntries, runDoctor } from './doctor.ts';
 import { runMcpServer } from './mcp.ts';
 import {
   ApprovalModeSchema,
@@ -40,20 +31,24 @@ function usage(): string {
   return [
     'RunPorter v2 — Lightweight remote development tunnel',
     '',
-    'Server (Mac / VPS):',
-    '  runporter server init [--host <public-ip>] [--listen 0.0.0.0] [--port 19450] [--api-port 19451]',
+    'Server (Mac / VPS / Windows):',
+    '  runporter server init [--host <public-ip>] [--listen 0.0.0.0] [--port 19450] [--api-port 19451] [--cert <pem> --key <pem>]',
     '  runporter server start',
+    '  runporter server reload',
     '  runporter device add <name> [--alias a,b] [--sandbox off|workspace|read-only] [--approval bypass|auto|manual]',
     '  runporter device list',
     '  runporter device revoke <name-or-id>',
     '',
     'Device (Windows / macOS / Linux):',
-    '  runporter device join --url <wss://...> --fingerprint <sha256> --token <tok> [--name <name>] [--workspace alias=path]... [--sandbox off|workspace|read-only] [--approval bypass|auto|manual] [--no-auto-update] [--proxy http://host:port]',
+    '  runporter device join --url <wss://...> [--fingerprint <sha256>] --token <tok> [--name <name>] [--workspace alias=path]... [--sandbox off|workspace|read-only] [--approval bypass|auto|manual] [--no-auto-update] [--proxy http://host:port]',
+    '  runporter device config [--sandbox ...] [--approval ...] [--auto-update on|off] [--deny-path glob]... [--remove-deny-path glob]...',
+    '  runporter workspace list | add <alias> <path> | remove <alias>',
     '  runporter online',
     '  runporter service install|uninstall|status <server|online>',
     '',
     'Caller (CLI / Agents):',
     '  runporter devices [--json]',
+    '  runporter ping <device> [--count n] [--json]',
     '  runporter update <device> [--force]',
     '  runporter exec|ssh <device> [--workspace ws] [--cwd dir] [--shell sh] [--timeout sec] [--json] -- <command...>',
     '  runporter list <device> [path] [--workspace ws] [--recursive] [--json]',
@@ -62,6 +57,9 @@ function usage(): string {
     '  runporter search <device> <query> [--path dir] [--workspace ws] [--regex] [--json]',
     '  runporter find <device> <pattern> [--path dir] [--workspace ws] [--max-depth n] [--json]',
     '  runporter write <device> <path> [--workspace ws] [--file localPath] (reads stdin if --file omitted)',
+    '  runporter mkdir <device> <path> [--workspace ws] [--no-recursive]',
+    '  runporter mv|move <device> <from> <to> [--workspace ws] [--overwrite]',
+    '  runporter cp|copy <device> <from> <to> [--workspace ws] [--overwrite] [--no-recursive]',
     '  runporter delete <device> <path> [--workspace ws] [--recursive]',
     '  runporter upload <device> <localPath> <remotePath> [--workspace ws]',
     '  runporter download <device> <remotePath> <localPath> [--workspace ws]',
@@ -69,6 +67,8 @@ function usage(): string {
     '  runporter job-wait <device> <jobIdOrName> [--timeout sec] [--json]',
     '  runporter forward list [--json] | add <device> <localPort> <host:port> [--name label] | remove <id>',
     '  runporter approvals',
+    '  runporter audit [--side server|device|both] [--device name] [--action act] [--tail n] [--json]',
+    '  runporter doctor [--json]',
     '  runporter mcp',
     '',
     'Env:',
@@ -150,18 +150,27 @@ export async function runCli(rawArgs: string[]): Promise<number> {
       const listenHost = takeFlag(args, '--listen') ?? '0.0.0.0';
       const wssPort = Number(takeFlag(args, '--port') ?? '19450');
       const apiPort = Number(takeFlag(args, '--api-port') ?? '19451');
+      const certFile = takeFlag(args, '--cert');
+      const keyFile = takeFlag(args, '--key');
       const { config, configPath } = initServerConfig({
         home,
         publicHost,
         listenHost,
         wssPort,
         apiPort,
+        certFile,
+        keyFile,
       });
       console.log(`Initialized server config: ${configPath}`);
       console.log(`WSS endpoint:  wss://${config.publicHost}:${config.wssPort}/ws (listen ${config.listenHost})`);
       console.log(`Control API:   http://127.0.0.1:${config.apiPort}`);
       console.log(`Fingerprint:   ${config.fingerprint}`);
       console.log(`Next: run "runporter device add <name>" and "runporter server start"`);
+      return 0;
+    }
+    if (sub === 'reload') {
+      const res = await new RunPorterClient().reloadServer();
+      console.log(JSON.stringify(res));
       return 0;
     }
     if (sub === 'start') {
@@ -182,7 +191,7 @@ export async function runCli(rawArgs: string[]): Promise<number> {
       });
       return 0;
     }
-    throw new Error(`Unknown server subcommand: ${String(sub)}. Use "init" or "start".`);
+    throw new Error(`Unknown server subcommand: ${String(sub)}. Use "init", "start", or "reload".`);
   }
 
   if (cmd === 'device') {
@@ -203,6 +212,12 @@ export async function runCli(rawArgs: string[]): Promise<number> {
         maxApprovalMode,
       });
       console.log(`Added device "${device.name}" (id=${device.id}, sandbox=${device.minSandbox}, approval=${device.maxApprovalMode}).`);
+      try {
+        await new RunPorterClient().reloadServer();
+        console.log('Reloaded running server config.');
+      } catch {
+        // Server may not be running yet.
+      }
       console.log('\nRun this on the remote machine:');
       console.log(joinCommand);
       return 0;
@@ -222,6 +237,59 @@ export async function runCli(rawArgs: string[]): Promise<number> {
       if (!target) throw new Error('Usage: runporter device revoke <name-or-id>');
       const dev = revokeDeviceInConfig(home, target);
       console.log(`Revoked device "${dev.name}" (${dev.id}).`);
+      try {
+        const res = await new RunPorterClient().reloadServer();
+        if (res.disconnectedRevoked.length > 0) {
+          console.log(`Disconnected live device(s): ${res.disconnectedRevoked.join(', ')}`);
+        } else {
+          console.log('Reloaded running server config.');
+        }
+      } catch {
+        // Server may not be running.
+      }
+      return 0;
+    }
+    if (sub === 'config') {
+      const sandboxRaw = takeFlag(args, '--sandbox');
+      const approvalRaw = takeFlag(args, '--approval');
+      const autoUpdateRaw = takeFlag(args, '--auto-update');
+      const addDenyPaths = takeMultiFlag(args, '--deny-path');
+      const removeDenyPaths = takeMultiFlag(args, '--remove-deny-path');
+      let autoUpdate: boolean | undefined;
+      if (autoUpdateRaw !== undefined) {
+        if (autoUpdateRaw === 'on' || autoUpdateRaw === 'true') autoUpdate = true;
+        else if (autoUpdateRaw === 'off' || autoUpdateRaw === 'false') autoUpdate = false;
+        else throw new Error('--auto-update must be "on" or "off".');
+      }
+      const hasChanges =
+        sandboxRaw !== undefined ||
+        approvalRaw !== undefined ||
+        autoUpdateRaw !== undefined ||
+        addDenyPaths.length > 0 ||
+        removeDenyPaths.length > 0;
+      const updated = hasChanges
+        ? updateDevicePolicyConfig(home, {
+            ...(sandboxRaw ? { sandbox: SandboxModeSchema.parse(sandboxRaw) } : {}),
+            ...(approvalRaw ? { approvalMode: ApprovalModeSchema.parse(approvalRaw) } : {}),
+            ...(autoUpdate !== undefined ? { autoUpdate } : {}),
+            ...(addDenyPaths.length ? { addDenyPaths } : {}),
+            ...(removeDenyPaths.length ? { removeDenyPaths } : {}),
+          })
+        : loadDeviceConfig(home);
+      console.log(
+        JSON.stringify(
+          {
+            deviceName: updated.deviceName,
+            autoUpdate: updated.autoUpdate,
+            sandbox: updated.policy.sandbox,
+            approvalMode: updated.policy.approvalMode,
+            denyPaths: updated.policy.denyPaths,
+            workspaces: updated.policy.workspaces,
+          },
+          null,
+          2,
+        ),
+      );
       return 0;
     }
     if (sub === 'join') {
@@ -321,7 +389,133 @@ export async function runCli(rawArgs: string[]): Promise<number> {
     throw new Error(`Unknown service subcommand "${sub}". Use install, uninstall, or status.`);
   }
 
+  if (cmd === 'workspace') {
+    const sub = args.shift() ?? 'list';
+    if (sub === 'list') {
+      const cfg = loadDeviceConfig(home);
+      const entries = Object.entries(cfg.policy.workspaces);
+      if (entries.length === 0) console.log('No workspaces configured.');
+      else {
+        for (const [alias, p] of entries) console.log(`${alias} = ${p}`);
+      }
+      return 0;
+    }
+    if (sub === 'add') {
+      const alias = args.shift();
+      const wsPath = args.shift();
+      if (!alias || !wsPath) throw new Error('Usage: runporter workspace add <alias> <path>');
+      const cfg = updateDeviceWorkspace(home, 'add', alias, wsPath);
+      console.log(JSON.stringify(cfg.policy.workspaces, null, 2));
+      return 0;
+    }
+    if (sub === 'remove' || sub === 'rm') {
+      const alias = args.shift();
+      if (!alias) throw new Error('Usage: runporter workspace remove <alias>');
+      const cfg = updateDeviceWorkspace(home, 'remove', alias);
+      console.log(JSON.stringify(cfg.policy.workspaces, null, 2));
+      return 0;
+    }
+    throw new Error(`Unknown workspace subcommand "${sub}". Use list, add, or remove.`);
+  }
+
+  if (cmd === 'audit') {
+    const sideRaw = takeFlag(args, '--side') ?? 'both';
+    if (sideRaw !== 'server' && sideRaw !== 'device' && sideRaw !== 'both') {
+      throw new Error('--side must be "server", "device", or "both".');
+    }
+    const device = takeFlag(args, '--device');
+    const action = takeFlag(args, '--action');
+    const tailRaw = takeFlag(args, '--tail');
+    const tail = tailRaw !== undefined ? Number(tailRaw) : 30;
+    if (!Number.isInteger(tail) || tail < 1) {
+      throw new Error(`Invalid --tail value "${String(tailRaw)}". Expected a positive integer.`);
+    }
+    const asJson = takeBool(args, '--json');
+    const entries = readAuditEntries({
+      homeDir: home,
+      side: sideRaw,
+      device,
+      action,
+      tail,
+    });
+    if (asJson) {
+      console.log(JSON.stringify({ entries }, null, 2));
+      return 0;
+    }
+    if (entries.length === 0) {
+      console.log('No audit entries matched.');
+      return 0;
+    }
+    for (const e of entries) {
+      const status = e.ok ? 'OK  ' : `ERR(${e.errorCode ?? 'FAIL'})`;
+      const dev = e.device ? ` [${e.device}]` : '';
+      const dur = e.durationMs !== undefined ? ` ${e.durationMs}ms` : '';
+      const tgt = e.target ? ` ${e.target}` : '';
+      console.log(`${e.ts}  ${e.side.padEnd(6)} ${status.padEnd(16)} ${e.action}${dev}${dur}${tgt}`);
+    }
+    return 0;
+  }
+
+  if (cmd === 'doctor') {
+    const asJson = takeBool(args, '--json');
+    const report = await runDoctor({ homeDir: home });
+    if (asJson) {
+      console.log(JSON.stringify(report, null, 2));
+      return report.ok ? 0 : 1;
+    }
+    for (const c of report.checks) {
+      const tag = c.status === 'ok' ? 'OK  ' : c.status === 'warn' ? 'WARN' : 'FAIL';
+      console.log(`[${tag}] ${c.name.padEnd(16)} ${c.detail}`);
+    }
+    return report.ok ? 0 : 1;
+  }
+
   const client = new RunPorterClient();
+
+  if (cmd === 'ping') {
+    const device = args.shift();
+    if (!device) throw new Error('Usage: runporter ping <device> [--count n] [--json]');
+    const countRaw = takeFlag(args, '--count');
+    const count = countRaw !== undefined ? Number(countRaw) : 1;
+    if (!Number.isInteger(count) || count < 1 || count > 20) {
+      throw new Error(`Invalid --count value "${String(countRaw)}". Expected an integer from 1 to 20.`);
+    }
+    const asJson = takeBool(args, '--json');
+    const samples: Array<{
+      seq: number;
+      rttMs: number;
+      buildId?: string;
+      uptimeSec?: number;
+      runningJobs?: number;
+    }> = [];
+    for (let i = 1; i <= count; i++) {
+      const t0 = Date.now();
+      const out = assertOk<{
+        pong: boolean;
+        buildId?: string;
+        uptimeSec?: number;
+        runningJobs?: number;
+      }>(await client.rpc({ device, action: 'ping', params: {} }));
+      const rttMs = Date.now() - t0;
+      samples.push({
+        seq: i,
+        rttMs,
+        buildId: out.buildId,
+        uptimeSec: out.uptimeSec,
+        runningJobs: out.runningJobs,
+      });
+    }
+    if (asJson) {
+      console.log(JSON.stringify({ device, samples }, null, 2));
+    } else {
+      for (const s of samples) {
+        console.log(
+          `pong from ${device}: seq=${s.seq} rtt=${s.rttMs}ms build=${s.buildId ?? '?'} uptime=${s.uptimeSec ?? '?'}s runningJobs=${s.runningJobs ?? 0}`,
+        );
+      }
+    }
+    return 0;
+  }
 
   if (cmd === 'update') {
     const force = takeBool(args, '--force');
@@ -494,6 +688,67 @@ export async function runCli(rawArgs: string[]): Promise<number> {
     return 0;
   }
 
+  if (cmd === 'mkdir') {
+    const device = args.shift();
+    const path = args.shift();
+    if (!device || !path) throw new Error('Usage: runporter mkdir <device> <path> [--workspace ws] [--no-recursive]');
+    const workspace = takeFlag(args, '--workspace');
+    const noRecursive = takeBool(args, '--no-recursive');
+    const out = assertOk(
+      await client.rpc({
+        device,
+        workspace,
+        action: 'mkdir',
+        params: { path, recursive: !noRecursive },
+      }),
+    );
+    console.log(JSON.stringify(out));
+    return 0;
+  }
+
+  if (cmd === 'mv' || cmd === 'move') {
+    const device = args.shift();
+    const from = args.shift();
+    const to = args.shift();
+    if (!device || !from || !to) {
+      throw new Error('Usage: runporter mv <device> <from> <to> [--workspace ws] [--overwrite]');
+    }
+    const workspace = takeFlag(args, '--workspace');
+    const overwrite = takeBool(args, '--overwrite');
+    const out = assertOk(
+      await client.rpc({
+        device,
+        workspace,
+        action: 'move',
+        params: { from, to, overwrite },
+      }),
+    );
+    console.log(JSON.stringify(out));
+    return 0;
+  }
+
+  if (cmd === 'cp' || cmd === 'copy') {
+    const device = args.shift();
+    const from = args.shift();
+    const to = args.shift();
+    if (!device || !from || !to) {
+      throw new Error('Usage: runporter cp <device> <from> <to> [--workspace ws] [--overwrite] [--no-recursive]');
+    }
+    const workspace = takeFlag(args, '--workspace');
+    const overwrite = takeBool(args, '--overwrite');
+    const noRecursive = takeBool(args, '--no-recursive');
+    const out = assertOk(
+      await client.rpc({
+        device,
+        workspace,
+        action: 'copy',
+        params: { from, to, overwrite, recursive: !noRecursive },
+      }),
+    );
+    console.log(JSON.stringify(out));
+    return 0;
+  }
+
   if (cmd === 'delete') {
     const device = args.shift();
     const path = args.shift();
@@ -636,85 +891,8 @@ export async function runCli(rawArgs: string[]): Promise<number> {
       throw new Error('Usage: runporter upload <device> <localPath> <remotePath> [--workspace ws]');
     }
     const workspace = takeFlag(args, '--workspace');
-    const st = statSync(localPath);
-    if (!st.isFile()) {
-      throw new Error(`Local path is not a regular file: ${localPath}`);
-    }
-    const CHUNK = 512 * 1024;
-    const totalSize = st.size;
-    const transferId = randomUUID();
-    const hash = createHash('sha256');
-    const fd = openSync(localPath, 'r');
-    let offset = 0;
-    let lastResult: { path?: string; size?: number; sha256?: string } = {};
-    try {
-      const buf = Buffer.alloc(CHUNK);
-      if (totalSize === 0) {
-        lastResult = assertOk(
-          await client.rpc({
-            device,
-            workspace,
-            action: 'file_chunk_write',
-            params: {
-              path: remotePath,
-              offset: 0,
-              data: '',
-              truncate: true,
-              final: true,
-              transferId,
-            },
-          }),
-        );
-      } else {
-        while (offset < totalSize) {
-          const readLen = Math.min(CHUNK, totalSize - offset);
-          const n = readSync(fd, buf, 0, readLen, offset);
-          if (n <= 0) {
-            throw new Error(`Unexpected EOF while reading ${localPath} at offset ${offset}.`);
-          }
-          const slice = buf.subarray(0, n);
-          hash.update(slice);
-          const isFinal = offset + n >= totalSize;
-          lastResult = assertOk(
-            await client.rpc({
-              device,
-              workspace,
-              action: 'file_chunk_write',
-              params: {
-                path: remotePath,
-                offset,
-                data: slice.toString('base64'),
-                truncate: offset === 0,
-                final: isFinal,
-                transferId,
-              },
-            }),
-          );
-          offset += n;
-        }
-      }
-    } catch (err) {
-      try {
-        await client.rpc({
-          device,
-          workspace,
-          action: 'file_chunk_write',
-          params: { path: remotePath, offset: 0, data: '', transferId, abort: true },
-        });
-      } catch {
-        // Best-effort cleanup of staged remote part file.
-      }
-      throw err;
-    } finally {
-      closeSync(fd);
-    }
-    const localSha = hash.digest('hex');
-    if (!lastResult.sha256 || lastResult.sha256 !== localSha) {
-      throw new Error(
-        `Upload checksum mismatch (local=${localSha}, remote=${lastResult.sha256 ?? 'missing'}).`,
-      );
-    }
-    console.log(JSON.stringify({ ...lastResult, sha256: localSha, size: offset }));
+    const res = await client.uploadFile({ device, workspace, localPath, remotePath, caller: 'cli' });
+    console.log(JSON.stringify(res));
     return 0;
   }
 
@@ -726,50 +904,8 @@ export async function runCli(rawArgs: string[]): Promise<number> {
       throw new Error('Usage: runporter download <device> <remotePath> <localPath> [--workspace ws]');
     }
     const workspace = takeFlag(args, '--workspace');
-    const CHUNK = 512 * 1024;
-    const hash = createHash('sha256');
-    const tmpPath = `${localPath}.rpv2-download-${randomUUID().slice(0, 8)}`;
-    let fd: number | undefined;
-    let offset = 0;
-    try {
-      while (true) {
-        const res = assertOk<{ offset: number; bytesRead: number; size: number; eof: boolean; data: string }>(
-          await client.rpc({
-            device,
-            workspace,
-            action: 'file_chunk_read',
-            params: { path: remotePath, offset, length: CHUNK },
-          }),
-        );
-        if (fd === undefined) {
-          mkdirSync(dirname(localPath), { recursive: true });
-          fd = openSync(tmpPath, 'w');
-        }
-        const chunk = res.data ? Buffer.from(res.data, 'base64') : Buffer.alloc(0);
-        if (chunk.length > 0) {
-          hash.update(chunk);
-          let written = 0;
-          while (written < chunk.length) {
-            written += writeSync(fd, chunk, written, chunk.length - written, offset + written);
-          }
-          offset += chunk.length;
-        }
-        if (res.eof || res.bytesRead === 0) break;
-      }
-      if (fd !== undefined) {
-        closeSync(fd);
-        fd = undefined;
-      }
-      renameSync(tmpPath, localPath);
-    } catch (err) {
-      if (fd !== undefined) {
-        closeSync(fd);
-        fd = undefined;
-      }
-      rmSync(tmpPath, { force: true });
-      throw err;
-    }
-    console.log(JSON.stringify({ saved: localPath, size: offset, sha256: hash.digest('hex') }));
+    const res = await client.downloadFile({ device, workspace, remotePath, localPath, caller: 'cli' });
+    console.log(JSON.stringify(res));
     return 0;
   }
 

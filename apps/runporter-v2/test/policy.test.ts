@@ -342,3 +342,43 @@ test('isCatastrophicCommand catches reversed Remove-Item args and forward-slash 
   assert.ok(isCatastrophicCommand('Remove-Item D:/Work/Demo -Recurse', [], ['D:\\Work\\Demo'], 'C:\\Users\\me'));
   assert.equal(isCatastrophicCommand('Remove-Item D:\\Work\\Demo\\tmp\\a.txt', [], ['D:\\Work\\Demo'], 'C:\\Users\\me'), undefined);
 });
+
+test('ping is always allowed and mkdir/move/copy enforce sandbox and guardrail rules', () => {
+  const ro = { ...basePosix, sandbox: 'read-only' as const, approvalMode: 'bypass' as const };
+  assert.equal(evaluatePolicy(ro, { action: 'ping', params: {}, platform: 'darwin', userHome: '/Users/dev' }).decision, 'allow');
+  assert.equal(evaluatePolicy(ro, { action: 'mkdir', params: { path: 'sub' }, platform: 'darwin', userHome: '/Users/dev' }).decision, 'deny');
+  assert.equal(evaluatePolicy(ro, { action: 'move', params: { from: 'a.ts', to: 'b.ts' }, platform: 'darwin', userHome: '/Users/dev' }).decision, 'deny');
+  assert.equal(evaluatePolicy(ro, { action: 'copy', params: { from: 'a.ts', to: 'b.ts' }, platform: 'darwin', userHome: '/Users/dev' }).decision, 'deny');
+
+  const ws = { ...basePosix, sandbox: 'workspace' as const, approvalMode: 'bypass' as const };
+  assert.equal(evaluatePolicy(ws, { action: 'mkdir', params: { path: 'newdir' }, platform: 'darwin', userHome: '/Users/dev' }).decision, 'allow');
+  assert.equal(evaluatePolicy(ws, { action: 'move', params: { from: '/work/demo', to: '/work/demo2' }, platform: 'darwin', userHome: '/Users/dev' }).decision, 'deny');
+  assert.equal(evaluatePolicy(ws, { action: 'move', params: { from: 'certs/prod.pem', to: 'a.pem' }, platform: 'darwin', userHome: '/Users/dev' }).decision, 'deny');
+  assert.equal(evaluatePolicy(ws, { action: 'move', params: { from: 'src/a.ts', to: '/tmp/out.ts' }, platform: 'darwin', userHome: '/Users/dev' }).decision, 'deny');
+  assert.equal(evaluatePolicy(ws, { action: 'move', params: { from: 'src/a.ts', to: 'src/b.ts' }, platform: 'darwin', userHome: '/Users/dev' }).decision, 'allow');
+  assert.equal(evaluatePolicy(ws, { action: 'copy', params: { from: '/work/docs/guide.md', to: 'docs/guide.md' }, platform: 'darwin', userHome: '/Users/dev' }).decision, 'allow');
+  assert.equal(evaluatePolicy(ws, { action: 'copy', params: { from: 'certs/prod.pem', to: 'copy.pem' }, platform: 'darwin', userHome: '/Users/dev' }).decision, 'deny');
+  assert.equal(evaluatePolicy(ws, { action: 'copy', params: { from: 'src/a.ts', to: '/tmp/out.ts' }, platform: 'darwin', userHome: '/Users/dev' }).decision, 'deny');
+
+  // Deleting or moving an ancestor of configDir must be denied even in off+bypass
+  assert.equal(
+    evaluatePolicy(basePosix, {
+      action: 'delete',
+      params: { path: '/Users/dev/cfg-parent', recursive: true },
+      configDir: '/Users/dev/cfg-parent/.runporter-v2',
+      platform: 'darwin',
+      userHome: '/Users/dev',
+    }).decision,
+    'deny',
+  );
+  assert.equal(
+    evaluatePolicy(basePosix, {
+      action: 'move',
+      params: { from: '/Users/dev/cfg-parent', to: '/tmp/moved-cfg' },
+      configDir: '/Users/dev/cfg-parent/.runporter-v2',
+      platform: 'darwin',
+      userHome: '/Users/dev',
+    }).decision,
+    'deny',
+  );
+});

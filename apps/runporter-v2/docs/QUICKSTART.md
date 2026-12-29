@@ -20,6 +20,7 @@
 npm run package:runporter-v2
 
 # 初始化服务端配置（生成自签 TLS 证书 + 指纹 + API Token，保存在 ~/.runporter-v2/）
+# Windows 无 openssl 时自动回退纯 Node X.509 生成；也可通过 --cert/--key 导入现有证书
 node dist/runporter-v2/bin/runporter.js server init --host <YOUR_SERVER_IP> --port 19450 --api-port 19451
 
 # 注册你的 Windows 开发机，终端会打印一条可直接粘贴到 Windows 的 join 命令
@@ -80,17 +81,30 @@ args = ["/path/to/runporter-v2/bin/runporter.js", "mcp"]
 }
 ```
 
-提供的 21 个工具：`runporter_devices`、`runporter_list`、`runporter_stat`、`runporter_read`、`runporter_batch_read`、`runporter_read_image`、`runporter_search`、`runporter_find`、`runporter_write`、`runporter_patch`、`runporter_delete`、`runporter_exec`、`runporter_job_start`、`runporter_job_status`、`runporter_job_log`、`runporter_job_list`、`runporter_job_wait`、`runporter_job_cancel`、`runporter_forward_list`、`runporter_forward_add`、`runporter_forward_remove`。
+提供的 26 个工具：`runporter_devices`、`runporter_list`、`runporter_stat`、`runporter_read`、`runporter_batch_read`、`runporter_read_image`、`runporter_search`、`runporter_find`、`runporter_write`、`runporter_patch`、`runporter_mkdir`、`runporter_move`、`runporter_copy`、`runporter_delete`、`runporter_upload`、`runporter_download`、`runporter_exec`、`runporter_job_start`、`runporter_job_status`、`runporter_job_log`、`runporter_job_list`、`runporter_job_wait`、`runporter_job_cancel`、`runporter_forward_list`、`runporter_forward_add`、`runporter_forward_remove`。
 
-### 进阶 CLI（后台任务、端口转发、大文件分块、开机自启）
+### 进阶 CLI（文件管理、热重载、诊断与开机自启）
 
 ```sh
-# 按文件名通配符查找
+# 按文件名通配符查找 & 目录/移动/复制
 node dist/runporter-v2/bin/runporter.js find win "*.cs" --workspace project --max-depth 5
+node dist/runporter-v2/bin/runporter.js mkdir win temp/out --workspace project
+node dist/runporter-v2/bin/runporter.js cp win README.md temp/out/README.md --workspace project
+node dist/runporter-v2/bin/runporter.js mv win temp/out/README.md temp/out/README.bak --workspace project
 
 # 列出/阻塞等待后台任务
 node dist/runporter-v2/bin/runporter.js jobs win
 node dist/runporter-v2/bin/runporter.js job-wait win <jobIdOrName> --timeout 300
+
+# 运维诊断与热重载
+node dist/runporter-v2/bin/runporter.js ping win --count 3
+node dist/runporter-v2/bin/runporter.js audit --device win --tail 30
+node dist/runporter-v2/bin/runporter.js doctor
+node dist/runporter-v2/bin/runporter.js server reload
+
+# 设备端动态管理工作区与策略（online 会自动热重载并上报服务端）
+node bin/runporter.js workspace add game D:\Work\Game
+node bin/runporter.js device config --deny-path "**/*.key"
 
 # TCP 端口转发（把 Windows 的 127.0.0.1:3000 映射到本地 127.0.0.1:13000）
 node dist/runporter-v2/bin/runporter.js forward add win 13000 127.0.0.1:3000 --name dev-server
