@@ -129,10 +129,12 @@ export function pairedCoordinator(
   function stage(plan: Upgrade) {
     requireFile(!state || ['restored', 'cancelled'].includes(state.phase), 'change-in-progress');
     requireFile(digestOf(current()) === digestOf(plan.base), 'stale-plan');
-    persist({ phase: 'prepared', plan, until: now() + 30 * 60 * 1000 });
+    // A proposal grants nothing. The service starts its review window only
+    // when the authenticated manager opens it. The device follows that decision.
+    persist({ phase: 'prepared', plan, until: 0 });
   }
   function tick() {
-    if (!state || state.until > now()) return;
+    if (!state || !state.until || state.until > now()) return;
     if (state.phase === 'prepared') transition('cancelled', 'review-expired');
     else if (state.phase === 'switching' || state.phase === 'approved')
       transition('restored', 'activation-timeout');
@@ -140,6 +142,8 @@ export function pairedCoordinator(
   function manage(workspace: string, input: unknown) {
     const msg = managementChange.parse(input);
     requireFile(state && state.plan.change.workspace === workspace, 'no-proposal');
+    if (msg.action === 'review' && role === 'server' && state.phase === 'prepared' && !state.until)
+      persist({ ...state, until: now() + 30 * 60 * 1000 });
     if (msg.action !== 'review') {
       requireFile(msg.digest === state.plan.digest, 'review-required');
       if (msg.action === 'approve') {
@@ -155,7 +159,12 @@ export function pairedCoordinator(
         transition(state.phase === 'prepared' ? 'cancelled' : 'restored');
       }
     }
-    return { phase: state.phase, ...state.plan.review, error: state.error };
+    return {
+      phase: state.phase,
+      ...state.plan.review,
+      error: state.error,
+      reviewUntil: state.phase === 'prepared' ? state.until || undefined : undefined,
+    };
   }
   function synchronize(msg: Sync, connectionId?: string): SyncReply {
     requireFile(role === 'server', 'wrong-identity');
@@ -215,7 +224,12 @@ export function pairedCoordinator(
     },
     brief: (workspace: string) =>
       state?.plan.change.workspace === workspace
-        ? { phase: state.phase, checked: state.checked, error: state.error }
+        ? {
+            phase: state.phase,
+            checked: state.checked,
+            error: state.error,
+            reviewUntil: state.phase === 'prepared' ? state.until || undefined : undefined,
+          }
         : undefined,
     verified(revision: number) {
       if (state?.phase === 'switching' && state.plan.next.policy.revision === revision)

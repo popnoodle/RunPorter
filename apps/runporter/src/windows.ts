@@ -328,19 +328,45 @@ export function windowsRoot(path: string) {
 
 // The managed builder receives snapshots through its authenticated pipe.
 // Require access denied on both the project directory and the known input.
-function checkBuilderAccess(path: string) {
-  for (const open of [
-    () => opendirSync(path).closeSync(),
-    () => closeSync(openSync(join(path, 'Probe.cs'), 'r')),
-  ]) {
+const accessStates = ['denied', 'allowed', 'unknown'] as const;
+type Access = (typeof accessStates)[number];
+export function builderAccessCode(standard: boolean, list: () => void, read: () => void) {
+  if (!standard) return 89;
+  function check(open: () => void): Access {
     try {
       open();
-    } catch (error) {
-      if (['EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) continue;
-      throw new FileFault('builder-access-unknown');
+      return 'allowed';
+    } catch (e) {
+      return ['EPERM', 'EACCES'].includes((e as NodeJS.ErrnoException).code ?? '')
+        ? 'denied'
+        : 'unknown';
     }
-    throw new FileFault('builder-workspace-access');
   }
+  const pair = 3 * accessStates.indexOf(check(list)) + accessStates.indexOf(check(read));
+  return pair === 0 ? 0 : 80 + pair;
+}
+export function builderAccessResult(exit: number) {
+  if (exit === 89) return { error: 'builder-token-required', token: 'not-standard' };
+  if (!Number.isInteger(exit) || exit <= 80 || exit > 88) return;
+  const directory = accessStates[Math.floor((exit - 80) / 3)],
+    probe = accessStates[(exit - 80) % 3];
+  return {
+    error:
+      directory === 'allowed' || probe === 'allowed'
+        ? 'builder-workspace-access'
+        : 'builder-access-unknown',
+    token: 'standard',
+    directory,
+    probe,
+  };
+}
+function checkBuilderAccess(path: string) {
+  const report = JSON.parse(native('doctor').toString());
+  return builderAccessCode(
+    report.standard === true,
+    () => opendirSync(path).closeSync(),
+    () => closeSync(openSync(join(path, 'Probe.cs'), 'r')),
+  );
 }
 export async function windowsCli(args: string[]) {
   if (args.length === 1 && args[0] === 'windows-doctor') {
@@ -368,8 +394,10 @@ export async function windowsCli(args: string[]) {
     const policy = permission.parse(JSON.parse(data.toString()));
     const p = compileProfile(policy);
     requireFile(p.windows && p.taskNames.length > 0 && p.taskNames.length <= 64, 'invalid-task');
-    if (p.taskNames.includes('runporter-probe'))
-      checkBuilderAccess(windowsRoot(policy.roots.workspace));
+    if (p.taskNames.includes('runporter-probe')) {
+      const exit = checkBuilderAccess(windowsRoot(policy.roots.workspace));
+      if (exit) return exit;
+    }
     specs = JSON.stringify(p.taskNames.map((task) => builderGrant(p, task)));
     requireFile(Buffer.byteLength(specs) < 1048576, 'limit');
   }

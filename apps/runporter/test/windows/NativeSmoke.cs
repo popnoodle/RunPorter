@@ -115,8 +115,52 @@ internal static class NativeSmoke
     if (args is ["--local"]) return;
     using var identity = WindowsIdentity.GetCurrent();
     var sid = identity.User!;
+    var privileged = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+    Check(Program.Standard(identity) == !privileged, "actual-token");
+    if (privileged)
+    {
+      string path = Directory.CreateTempSubdirectory().FullName;
+      try
+      {
+        var parent = new DirectoryInfo(path);
+        var acl = parent.GetAccessControl();
+        acl.AddAccessRule(new FileSystemAccessRule(
+          new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null), FileSystemRights.Read,
+          InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+        parent.SetAccessControl(acl);
+        var project = parent.CreateSubdirectory("synthetic");
+        var absent = JsonSerializer.SerializeToElement(Owner.WorkspaceAcl(project.FullName));
+        Check(absent.GetProperty("probe").GetString() == "absent");
+        File.WriteAllText(Path.Combine(project.FullName, "Probe.cs"), "sample");
+        var advisory = JsonSerializer.SerializeToElement(Owner.WorkspaceAcl(project.FullName));
+        Check(advisory.GetProperty("directory").GetString() == "inherited" &&
+          advisory.GetProperty("probe").GetString() == "inherited", "group-acl");
+      }
+      finally { Directory.Delete(path, true); }
+    }
     var here = AppContext.BaseDirectory;
     Check(here.StartsWith(@"C:\Program Files\", StringComparison.Ordinal));
+    // ci.ps1 runs these phases in order in one disposable directory.
+    var control = new DirectoryInfo(Path.Combine(here, "PrivateProbe"));
+    string probe = Path.Combine(control.FullName, "Probe.cs");
+    if (privileged)
+    {
+      control.Create(Owner.OwnerAcl(null));
+      File.WriteAllText(probe, "internal class Probe {}");
+      var status = JsonSerializer.SerializeToElement(Owner.WorkspaceAcl(control.FullName));
+      Check(status.GetProperty("directory").GetString() == "not-observed" &&
+        status.GetProperty("probe").GetString() == "not-observed", "private-acl");
+    }
+    else
+    {
+      static void Denied(Action read)
+      {
+        try { read(); } catch (UnauthorizedAccessException) { return; }
+        throw new Exception("unexpected access to control workspace");
+      }
+      Denied(() => Directory.GetFiles(control.FullName));
+      Denied(() => File.ReadAllBytes(probe));
+    }
     string file = @"C:\Program Files\dotnet\dotnet.exe";
     string version = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file))).ToLowerInvariant();
     var spec = JsonSerializer.SerializeToElement(new { isolated = true, outputs = Array.Empty<string>(), program = "/C/Program Files/dotnet/dotnet.exe", programSha256 = version, args = new[] { "--list-sdks" }, snapshot = new { inputs = new[] { "test.cs" } }, cwd = ".", timeoutSeconds = 30, memoryMiB = 1024 });

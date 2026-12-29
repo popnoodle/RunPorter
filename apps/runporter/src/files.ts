@@ -988,6 +988,10 @@ export async function bindFiles(
   return {
     policy,
     workerVersion: physical.workerVersion,
+    async readableRoot() {
+      const meta = await physical.inspect({ root: 0, path: '.' }, false);
+      return meta.kind === 'directory';
+    },
     ownerDraft: drafts?.owner,
     uid: store.uid,
     locations: store.locations,

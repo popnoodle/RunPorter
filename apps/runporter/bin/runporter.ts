@@ -13,7 +13,7 @@ import { ownerCli, ownerUsage } from './owner.ts';
 import { draftCli, draftUsage, reviewPatch } from './draft.ts';
 import { FileFault } from '../src/file-policy.ts';
 import { DeviceRefusal } from '../src/transport.ts';
-import { display, fileCli, fileUsage, readInput, entry, request } from './request.ts';
+import { cliJson, display, fileCli, fileUsage, readInput, entry, request } from './request.ts';
 import { execute, commandUsage } from './command.ts';
 import { createInterface } from 'node:readline';
 import { connectAccount } from '../src/peer.ts';
@@ -56,6 +56,8 @@ if (
     'windows-doctor',
     'doctor',
     'enable-dev',
+    'upgrade-paired',
+    'control-workspace',
     'dev-host',
   ].includes(command)
 ) {
@@ -92,7 +94,11 @@ const caller =
     'move',
   ].includes(command) ||
   (command === 'status' && !!uid);
-if (named !== undefined && !caller && !['doctor', 'self-test'].includes(command)) {
+if (
+  named !== undefined &&
+  !caller &&
+  !['doctor', 'self-test', 'upgrade-paired'].includes(command)
+) {
   console.error(profilesUsage);
   process.exit(2);
 }
@@ -160,13 +166,15 @@ async function approvals() {
     socket.destroy();
   }
 }
-if (['doctor', 'self-test', 'enable-dev'].includes(command)) {
+if (
+  ['doctor', 'self-test', 'enable-dev', 'upgrade-paired', 'control-workspace'].includes(command)
+) {
   try {
     await pairedCli(command, process.argv.slice(3), named);
   } catch (e) {
     const failure = pairedFailure(command, e);
-    console.error(JSON.stringify(failure));
-    if (!failure.next) console.error(pairedUsage);
+    console.error(cliJson(failure, process.platform !== 'win32' || !!process.stderr.isTTY));
+    if (!failure.next && process.stderr.isTTY) console.error(pairedUsage);
     process.exitCode = 1;
   }
 } else if (
@@ -177,7 +185,7 @@ if (['doctor', 'self-test', 'enable-dev'].includes(command)) {
   try {
     process.exitCode = await windowsCli(process.argv.slice(2));
     // End of a one-shot worker pipe must trigger the scheduler's restart policy.
-    if (scheduled) process.exitCode = 1;
+    if (scheduled && process.exitCode === 0) process.exitCode = 1;
   } catch (error) {
     console.error(error instanceof FileFault ? error.code : 'windows-helper-unavailable');
     process.exitCode = 1;

@@ -7,7 +7,7 @@ using System.Security.Principal;
 using static Native;
 using static Tree;
 
-internal static class Owner
+internal static partial class Owner
 {
     static RawSecurityDescriptor Security(SafeFileHandle handle)
     {
@@ -57,9 +57,14 @@ internal static class Owner
     internal static void DevPolicy(string path)
     {
         Check(Path.IsPathFullyQualified(path) && Path.GetFileName(path) == "dev-host.json");
+        Console.OpenStandardOutput().Write(ProtectedFile(path));
+    }
+
+    internal static byte[] ProtectedFile(string path)
+    {
         using var folder = new Tree(Path.GetDirectoryName(path)!, false);
         CheckInstallation(folder);
-        using var file = folder.StateFile("dev-host.json", StateAccess.Read);
+        using var file = folder.StateFile(Path.GetFileName(path), StateAccess.Read);
         SingleFile(file);
         var acl = Security(file);
         var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
@@ -74,7 +79,7 @@ internal static class Owner
         Check(length is > 0 and <= 65536);
         var bytes = new byte[length];
         Check(RandomAccess.Read(file, bytes, 0) == length);
-        Console.OpenStandardOutput().Write(bytes);
+        return bytes;
     }
 
     static void Private(SafeFileHandle handle, SecurityIdentifier sid, bool directory, bool root = false)

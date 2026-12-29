@@ -23,7 +23,7 @@ export type Runtime = {
   deviceVersion?: string;
   workerVersion?: string | null;
   builder?: string;
-  activation?: { phase: string; checked?: number; error?: string };
+  activation?: { phase: string; checked?: number; error?: string; reviewUntil?: number };
   probe?: boolean;
   taskApprovals?: { task: string; approval: string }[];
 };
@@ -57,7 +57,8 @@ const guidance = {
   'no-tasks': '当前工作区没有登记固定任务，检查所有者授权。',
   'upgrade-service': '后台服务不支持按当前设备和策略派发，请先升级活动服务。',
   'unknown-runtime': '当前入口没有报告运行能力，请核对活动服务。',
-  'version-mismatch': '活动构建版本不同，请核实运行中的入口，避免重复安装。',
+  'version-mismatch':
+    '活动版本不同。请先核对 Mac 服务，再用 upgrade-paired --plan 预览 Windows 切换。',
   'upgrade-file-worker': '当前只读文件进程不支持策略重连，请先更新原进程。',
   'builder-unconfigured': '该工作区未配置独立构建账号和管道。',
   'builder-unavailable': '构建管道不可用，在 Windows 本机检查计划任务和构建账号。',
@@ -117,7 +118,30 @@ export function diagnose(
     issues.push(
       activation?.error === 'self-test-failed' ? 'self-test-failed' : 'self-test-required',
     );
+  const priority: Issue[] = [
+    'disconnected',
+    'unknown-runtime',
+    'upgrade-service',
+    'version-mismatch',
+    'upgrade-file-worker',
+    'switching',
+    'awaiting-review',
+    'workspace-root-required',
+    'workspace-read-only',
+    'no-tasks',
+    'builder-unconfigured',
+    'builder-unavailable',
+    'builder-unknown',
+    'builder-busy',
+    'task-blocked',
+    'caller-read-only',
+    'tool-filtered',
+    'self-test-required',
+    'self-test-failed',
+  ];
+  const first = priority.find((i) => issues.includes(i));
   return {
+    next: first ? guidance[first] : undefined,
     paired: verified ? true : 'unknown',
     connection: bound.phase,
     authorization:

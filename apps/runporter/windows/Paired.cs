@@ -60,12 +60,12 @@ internal static partial class Program
         })));
     }
 
-    static void ProbeSource(string root)
+    static void ProbeSource(string root, bool create = true)
     {
         using var tree = new Tree(root,false);
         var bytes = Utf8.GetBytes("internal static class RunPorterProbe { public static int Value() => 1; }\n");
         var path = Path.Combine(root,"Probe.cs");
-        if (!File.Exists(path))
+        if (create && !File.Exists(path))
         {
             using var file = new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None);
             file.Write(bytes);

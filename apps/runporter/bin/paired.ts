@@ -1,12 +1,26 @@
-import { execFileSync } from 'node:child_process';
+import { macPreflight, upgradeWindows, upgradeStatus } from './program-upgrade.ts';
+import {
+  provision,
+  previewAcl,
+  cleanupSetup,
+  preparationStatus,
+  SetupFault,
+} from './builder-setup.ts';
+import {
+  confirm,
+  windowsStep,
+  adminCall,
+  parseWindowsJson,
+  type Inventory,
+} from './windows-maintenance.ts';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { existsSync, lstatSync, readFileSync, writeFileSync, readdirSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { join, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createInterface } from 'node:readline/promises';
+
 import { parseArgs } from 'node:util';
-import { setTimeout as delay } from 'node:timers/promises';
+
 import { profileName, readProfiles } from './profiles.ts';
 import { display, entry, request } from './request.ts';
 import { discover, skillRegistry } from './skill.ts';
@@ -14,13 +28,7 @@ import { diagnose, codexSummary } from './doctor.ts';
 import { dispatchBinding } from '../src/local.ts';
 import { native, windowsRoot } from '../src/windows.ts';
 import { commands, FileFault, requireFile } from '../src/file-policy.ts';
-import {
-  csharpCommands,
-  probeCommands,
-  digestOf,
-  proposal,
-  builderIdentity,
-} from '../src/paired-plan.ts';
+import { csharpCommands, probeCommands, digestOf, proposal } from '../src/paired-plan.ts';
 import { probeTask } from '../src/paired-check.ts';
 import { compileProfile, permission } from '../src/profile.ts';
 import { releaseId } from '../src/release.ts';
@@ -29,18 +37,12 @@ export const pairedUsage = [
   'runporter [--profile <name>] doctor [--codex [--visible-tools <csv>]] [--project <name>]',
   'runporter --profile <name> self-test [--project <name>]',
   'runporter enable-dev [management.sock] [--review | --rollback]',
+  'runporter --profile <name> upgrade-paired --plan',
+  'Windows: runporter upgrade-paired --plan | --apply --preflight <receipt> [--launcher-sha256 <digest> ...] | --rollback',
+  'Windows: runporter control-workspace --name <label> --file-sid <SID> [--plan]',
   'Windows: runporter doctor [--local]',
   'Windows: runporter enable-dev [--workspace <name>] [--pid N] [--plan | --rollback | --cleanup] [--sdk 8.0.xxx --runtime 8.0.x] [--commands <fixed-tasks.json> | --csharp <task> --source <relative.cs> ...] [--auto <task> ...] [--ask <task> ...]',
 ].join('\n');
-async function confirm(message: string) {
-  requireFile(process.stdin.isTTY && process.stdout.isTTY, 'local-owner-terminal-required');
-  const term = createInterface({ input: process.stdin, output: process.stdout });
-  try {
-    requireFile((await term.question(message + ' 输入 YES 确认\n')) === 'YES', 'cancelled');
-  } finally {
-    term.close();
-  }
-}
 async function manage(args: string[]) {
   const path =
     args[0]?.startsWith('--') || !args.length
@@ -87,64 +89,6 @@ async function manage(args: string[]) {
   }
 }
 
-type Role = {
-  role: string;
-  source: string;
-  pid: number;
-  sid?: string;
-  entry: string;
-  current: boolean;
-  version?: string;
-};
-type Inventory = {
-  admin: boolean;
-  complete: boolean;
-  roles: Role[];
-  registered: { role: string; name: string; state: string }[];
-};
-function windowsStep(action: string, key?: string, sid?: string, builderSid?: string) {
-  const script = fileURLToPath(new URL('../windows/Paired.ps1', import.meta.url));
-  const powershell = join(
-    process.env.SystemRoot!,
-    'System32',
-    'WindowsPowerShell',
-    'v1.0',
-    'powershell.exe',
-  );
-  try {
-    const output = execFileSync(
-      powershell,
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-File',
-        script,
-        '-Action',
-        action,
-        ...(key && sid ? ['-Key', key, '-DeviceSid', sid] : []),
-        ...(builderSid ? ['-BuilderSid', builderSid] : []),
-      ],
-      { encoding: 'utf8', stdio: 'pipe', timeout: 60000, windowsHide: true },
-    );
-    return JSON.parse(output.trim());
-  } catch (e) {
-    const reason = String((e as { stderr?: string }).stderr ?? '').match(
-      /\b(?:policy-directory-acl|builder-account-conflict|builder-startup-conflict|builder-disabled|batch-logon|installation-acl|missing-policy|protected-installation-required)\b/,
-    );
-    throw new FileFault(reason?.[0] ?? 'windows-' + action + '-failed');
-  }
-}
-function adminCall(device: Role, input: object) {
-  const response = JSON.parse(
-    native(
-      'pair-admin',
-      ['runporter-admin-' + device.pid, device.sid!],
-      Buffer.from(JSON.stringify(input) + '\n'),
-    ).toString(),
-  );
-  if (response.error) throw new FileFault(response.error);
-  return response;
-}
 export function summarizeInventory(inv: Inventory) {
   return ['online', 'windows-worker', 'windows-builder'].map((role) => {
     const matches = inv.roles.filter((p) => p.role === role);
@@ -154,19 +98,23 @@ export function summarizeInventory(inv: Inventory) {
       count: matches.length,
       entry: matches.map((p) => p.entry),
       loaded: matches.map((p) => p.version ?? 'unknown'),
+      onDisk: matches.map((p) => p.onDisk ?? 'unknown'),
+      linked: matches.map((p) => !!p.task),
       state: active
         ? 'active'
-        : matches.length
-          ? 'different-installation'
-          : !inv.complete
-            ? 'not-visible'
-            : inv.registered.some((t) => t.role === role)
-              ? 'registered-inactive'
-              : 'not-detected',
+        : matches.some((p) => !/^[a-z]:\\/i.test(p.source))
+          ? 'installation-unknown'
+          : matches.length
+            ? 'different-installation'
+            : !inv.complete
+              ? 'not-visible'
+              : inv.registered.some((t) => t.role === role)
+                ? 'registered-inactive'
+                : 'not-detected',
     };
   });
 }
-function windowsDoctor(inv: Inventory, local: boolean) {
+export function windowsDoctor(inv: Inventory, local: boolean) {
   const devices = inv.roles
     .filter((r) => r.role === 'online' && r.current && r.sid && inv.admin)
     .map((dev) => {
@@ -197,13 +145,17 @@ function windowsDoctor(inv: Inventory, local: boolean) {
               sandbox,
               builder,
               tasks,
+              preparation: preparationStatus(dev.sid!, workspace),
               phase: progress?.phase,
               error: progress?.error,
             }),
           ),
         };
-      } catch {
-        return { state: 'maintenance-unavailable' };
+      } catch (e) {
+        return {
+          state: 'maintenance-unavailable',
+          error: e instanceof FileFault ? e.code : 'maintenance-unavailable',
+        };
       }
     });
   const roles = summarizeInventory(inv);
@@ -213,18 +165,47 @@ function windowsDoctor(inv: Inventory, local: boolean) {
     ? 'installed'
     : 'helper-not-installed';
   const issues = roles.flatMap((r) => {
+    if (r.state === 'installation-unknown')
+      return [
+        {
+          code: r.state,
+          role: r.role,
+          next: '无法确定活动目录，请在本机核查启动器、工作目录和原生子进程。',
+        },
+      ];
+    if (r.entry.includes('scheduled-wrapper') && r.linked.includes(false))
+      return [
+        {
+          code: 'wrapper-unverified',
+          role: r.role,
+          next: '包装器或任务身份未核实，请在本机查看 doctor --local。',
+        },
+      ];
     if (r.state === 'not-visible')
-      return [{ role: r.role, next: '当前账号可见范围有限，请在设备本机以管理员身份复查。' }];
+      return [
+        {
+          code: r.state,
+          role: r.role,
+          next: '当前账号可见范围有限，请在设备本机以管理员身份复查。',
+        },
+      ];
     if (r.state === 'registered-inactive')
-      return [{ role: r.role, next: '已登记但未运行，先核查计划任务。' }];
+      return [{ code: r.state, role: r.role, next: '已登记但未运行，先核查计划任务。' }];
     if (
       r.state === 'different-installation' ||
       r.loaded.some((v) => v !== 'unknown' && v !== releaseId)
     )
-      return [{ role: r.role, next: '活动安装与当前包不同，请核实实际启动入口。' }];
+      return [
+        {
+          code: 'different-installation',
+          role: r.role,
+          next: '先运行 upgrade-paired --plan 核对两端版本和原计划任务。',
+        },
+      ];
     if (r.state === 'not-detected')
       return [
         {
+          code: r.state,
           role: r.role,
           next:
             r.role === 'windows-builder'
@@ -234,12 +215,37 @@ function windowsDoctor(inv: Inventory, local: boolean) {
       ];
     return [];
   });
+  const upgrade = inv.admin ? upgradeStatus() : undefined;
+  const maintenance = devices.find((d) => d.state === 'maintenance-unavailable');
+  if (maintenance?.error) {
+    const code = maintenance.error;
+    issues.unshift({
+      role: 'online',
+      code,
+      next: code.endsWith('-invalid-json')
+        ? '本机维护管道返回了无效 JSON，请检查输出编码和活动版本。'
+        : '未能读取本机维护状态，请核对原设备进程和活动版本。',
+    });
+  }
+  if (
+    upgrade &&
+    ['stopping', 'switching', 'reconnecting', 'restoring', 'recovery-required'].includes(
+      upgrade.phase,
+    )
+  )
+    issues.unshift({
+      role: 'online',
+      code: upgrade.phase,
+      next: '核对当前程序切换进度，若已中断，请从候选包执行 upgrade-paired --rollback。',
+    });
   display({
     version: releaseId,
     installation,
+    upgrade,
     visibility: inv.complete ? 'local-admin' : 'partial',
     roles,
     issues,
+    next: issues[0]?.next,
     devices,
     ...(local ? { localOnly: inv } : {}),
   });
@@ -286,21 +292,7 @@ async function wizard(inv: Inventory, args: string[]) {
   requireFile(slots.length === 1, 'specify-workspace');
   const slot = slots[0];
   const workspace = slot.workspace;
-  if (v.cleanup) {
-    requireFile(
-      ['restored', 'cancelled'].includes(slot.progress?.phase) &&
-        slot.sandbox === 'read-only' &&
-        inspect.connected,
-      'rollback-required',
-    );
-    const builder = builderIdentity.parse(slot.localBuilder);
-    const key = /^runporter-build-([0-9a-f]{12})$/.exec(builder.pipe)?.[1];
-    requireFile(key, 'managed-builder-required');
-    await confirm('停用此授权对应的构建任务和专用账号，保留策略文件和审计记录。');
-    windowsStep('disable', key, device.sid, builder.sid);
-    display({ workspace, phase: 'disabled' });
-    return;
-  }
+  if (v.cleanup) return cleanupSetup(device, workspace);
   if (v.rollback) {
     requireFile(slot.progress?.digest, 'no-proposal');
     await confirm('撤销当前授权并恢复只读。');
@@ -321,7 +313,7 @@ async function wizard(inv: Inventory, args: string[]) {
   const sdk = v.sdk ?? latest(join(dotnet, 'sdk'), /^8\.0\.\d{3}$/);
   const runtime =
     v.runtime ?? latest(join(dotnet, 'packs', 'Microsoft.NETCore.App.Ref'), /^8\.0\.\d{1,3}$/);
-  const tool = JSON.parse(native('csharp-plan', [sdk, 'net8.0', runtime]).toString());
+  const tool = parseWindowsJson(native('csharp-plan', [sdk, 'net8.0', runtime]), 'csharp-plan');
   const probe = probeCommands(workspace, tool);
   requireFile(!!v.csharp === !!v.source && !(v.csharp && v.commands), 'arguments');
   const extra = v.csharp
@@ -353,7 +345,7 @@ async function wizard(inv: Inventory, args: string[]) {
     'policy-mismatch',
   );
   const root = windowsRoot(slot.root);
-  const key = digestOf([policy, change.automatic, change.prompt]).slice(0, 12);
+  const access = previewAcl(root);
   display({
     workspace,
     root,
@@ -364,7 +356,9 @@ async function wizard(inv: Inventory, args: string[]) {
     tasks: preview.tasks,
     commands: policy.commands,
     retainedRules: policy.grant.rules,
-    builder: 'rpB' + key,
+    builder: 'dedicated-standard-account',
+    access,
+    preparation: preparationStatus(device.sid, workspace),
     startup: 'S4U',
     fileWorker: 'read-only',
     rollback: '审批前取消保留原修订，切换后用更高修订恢复只读，可用 --cleanup 停用专用资源。',
@@ -374,49 +368,62 @@ async function wizard(inv: Inventory, args: string[]) {
   await confirm(
     '确认使用专用标准账号、授予批处理登录、配置私有策略与计划任务，并向 Mac 管理员提交上述授权。',
   );
-  native('probe-source', [root]);
-  const builder = builderIdentity.parse(windowsStep('prepare', key, device.sid));
-  const file = join(process.env.ProgramFiles!, 'RunPorter-Builder-' + key, 'policy.json');
-  try {
-    writeFileSync(file, JSON.stringify(policy) + '\n', { flag: 'wx', flush: true });
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw new FileFault('builder-policy-write');
-    const st = lstatSync(file);
-    requireFile(
-      st.isFile() &&
-        st.nlink === 1 &&
-        digestOf(JSON.parse(readFileSync(file, 'utf8'))) === digestOf(policy),
-      'existing-policy-mismatch',
-    );
-  }
-  windowsStep('start', key, device.sid);
-  let ready = false;
-  for (let i = 0; i < 40; i++) {
-    if (JSON.parse(native('pair-health', [builder.pipe]).toString())[0] === 'available') {
-      ready = true;
-      break;
-    }
-    await delay(500);
-  }
-  requireFile(ready, 'builder-startup-failed');
-  const result = adminCall(device, {
-    action: 'prepare',
-    change,
-    builder,
-    policyDigest: preview.policyDigest,
-  });
-  display({ ...result, next: '请在 Mac 管理端核对相同摘要。原设备登记不变。' });
+  await provision(device, root, policy, change, preview.policyDigest);
 }
 
 export async function pairedCli(command: string, args: string[], named?: string) {
   if (process.platform === 'win32') {
     requireFile(!named && command !== 'self-test', 'arguments');
+    if (command === 'control-workspace') {
+      const { values: v } = parseArgs({
+        args,
+        options: {
+          name: { type: 'string' },
+          'file-sid': { type: 'string' },
+          plan: { type: 'boolean' },
+        },
+      });
+      const sid = v['file-sid'];
+      requireFile(
+        v.name &&
+          /^[a-z0-9-]{1,32}$/.test(v.name) &&
+          sid &&
+          /^S-1-5-21-(?:[0-9]+-){3}[1-9][0-9]*$/.test(sid),
+        'arguments',
+      );
+      windowsStep('file-identity', { sid });
+      const root = join(process.env.ProgramFiles!, 'RunPorter-Control-' + v.name);
+      requireFile(!existsSync(root), 'control-exists');
+      display({
+        root,
+        access: 'Administrators + SYSTEM + read-only file account',
+        source: 'Probe.cs',
+        registration: 'unchanged',
+      });
+      if (v.plan) return;
+      await confirm('创建独立受保护的控制工作区，仅给指定普通文件账号读取权限。');
+      const created = parseWindowsJson(
+        native('control-workspace', [v.name, sid]),
+        'control-workspace',
+      );
+      return display({
+        ...created,
+        phase: 'created',
+        next: '按独立只读工作区流程登记此目录，原工程和映射未变。',
+      });
+    }
     const inv = windowsStep('inventory') as Inventory;
+    if (command === 'upgrade-paired') return upgradeWindows(inv, args);
     if (command === 'doctor') {
       requireFile(!args.length || (args.length === 1 && args[0] === '--local'), 'arguments');
       return windowsDoctor(inv, !!args.length);
     }
     return wizard(inv, args);
+  }
+  requireFile(command !== 'control-workspace', 'windows-x64-required');
+  if (command === 'upgrade-paired') {
+    requireFile(args.length === 1 && args[0] === '--plan', 'arguments');
+    return macPreflight(named);
   }
   if (command === 'enable-dev') {
     requireFile(!named, 'arguments');
@@ -469,10 +476,12 @@ export async function pairedCli(command: string, args: string[], named?: string)
           ]
         : [];
       if (command === 'doctor') {
+        const diagnosis = diagnose(channel.bound, selected?.root ?? '(unbound)', roots);
         display({
           profile: name,
           mapped: !!selected,
-          ...diagnose(channel.bound, selected?.root ?? '(unbound)', roots),
+          ...diagnosis,
+          next: diagnosis.next ?? (host && 'next' in host ? host.next : undefined),
           host,
         });
         continue;
@@ -502,6 +511,23 @@ export async function pairedCli(command: string, args: string[], named?: string)
 }
 
 const nextSteps: Record<string, string> = {
+  'managed-package-required':
+    '原安装受包管理器维护，请从可信程序包用 manage.mjs install 创建独立候选目录。',
+  disconnected: '原只读连接不可用，请先核对现有调用入口和运行中的服务。',
+  'read-check-failed': '请先核对原只读文件通道和根目录访问授权。',
+  'file-account-required': '请填入本机启用的独立普通文件账号 SID。',
+  'inventory-incomplete': '当前身份无法完整核对活动部署，请以本机管理员身份检查 doctor --local。',
+  'installation-mismatch': '请使用单独的候选包，核对原进程是否来自同一个受保护的安装目录。',
+  'ambiguous-deployment':
+    '自动切换只支持一套可明确关联的 online 和 windows-worker，请先核对 doctor --local。',
+  'launcher-unverified': '无法核实原任务、启动脚本或进程身份，未切换程序。',
+  'launcher-review-required': '请独立检查已识别的包装脚本，用 --launcher-sha256 提供确认过的摘要。',
+  'preflight-required': '先用 Mac 调用账号运行 runporter --profile <name> upgrade-paired --plan。',
+  'preflight-expired': '请重新核对 Mac 激活版本并生成新的预检值。',
+  'version-mismatch': '请核对 Mac 调用端、服务与 Windows 候选包的构建号。',
+  'upgrade-service': '先核对 Mac 调用端和后台服务是否已加载同一版本。',
+  'recovery-required': '请从原候选包执行 upgrade-paired --rollback，保留所有备份和原任务。',
+  'maintenance-busy': '另一个本机维护操作仍在进行，请先核实其结果。',
   'management-socket-required': '请在原管理账号下指定现有 management.sock 的绝对路径。',
   'management-access-required': '仅原管理账号可以确认授权，请核对管理入口和账号。',
   'local-admin-required': '请在 Windows 本机由管理员预览并确认。',
@@ -518,6 +544,13 @@ const nextSteps: Record<string, string> = {
   'probe-not-authorized': '根项目尚未授权合成自检，请核对 doctor 返回的任务清单。',
   'windows-probe-source-failed': '请检查工作区根目录权限和保留文件 Probe.cs，已有内容不会被覆盖。',
   'windows-csharp-plan-failed': '请检查指定的 .NET 8 SDK、引用包和工具目录权限。',
+  'windows-verify-source-failed': '构建身份检查后无法核实物理 Probe.cs，请核对工作区和探针文件。',
+  'builder-workspace-access':
+    '专用账号能访问原工程，已停止提案。请使用独立控制工作区，不要放宽隔离。',
+  'builder-token-required': '实际令牌不是独立普通身份，请核对本机账号组和计划任务登录身份。',
+  'builder-access-unknown': '未取得明确的两项拒绝，请检查文件是否存在及真实构建身份。',
+  'pending-setup':
+    '当前工作区保留有其他准备记录，请按原方案续做，或在只读状态下用 --cleanup 停用。',
   'builder-startup-failed':
     '请检查构建计划任务、批处理登录、策略目录读取权限，以及构建账号是否意外能读取原项目。',
   'executor-unavailable': '请用 Windows 本机 doctor 检查构建进程、工具摘要和隔离预检。',
@@ -529,6 +562,20 @@ export function pairedFailure(command: string, cause: unknown) {
     side:
       process.platform === 'win32' ? 'windows' : command === 'enable-dev' ? 'management' : 'caller',
     error,
-    next: Object.hasOwn(nextSteps, error) ? nextSteps[error] : undefined,
+    ...(cause instanceof SetupFault
+      ? {
+          stage: cause.stage,
+          access: cause.access,
+          cleanup: 'enable-dev --cleanup',
+          side: 'windows-builder',
+        }
+      : {}),
+    next: error.startsWith('restored-after-')
+      ? '已恢复原程序并检查原任务，请在 Mac 再次验证只读访问。'
+      : Object.hasOwn(nextSteps, error)
+        ? nextSteps[error]
+        : error.endsWith('-invalid-json')
+          ? '本机命令返回了无效 JSON，请先检查输出编码和版本。'
+          : undefined,
   };
 }

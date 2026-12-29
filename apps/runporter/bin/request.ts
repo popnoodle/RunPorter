@@ -30,13 +30,20 @@ export const fileUsage = [
   'runporter admin status|revoke <service-uid> <management.sock>',
 ].join('\n');
 
-export function display(value: unknown) {
-  console.log(
-    JSON.stringify(value).replace(
-      /[\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g,
-      (char) => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'),
-    ),
+// Windows PowerShell 5.1 decodes native output using the console code page.
+// Escape UTF-16 code units (including both halves of supplementary characters)
+// at the CLI boundary. MCP and internal byte streams remain UTF-8.
+export function cliJson(value: unknown, terminal: boolean) {
+  const unsafe = terminal
+    ? /[\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g
+    : /[^\x20-\x7e]/g;
+  return JSON.stringify(value).replace(
+    unsafe,
+    (char) => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'),
   );
+}
+export function display(value: unknown) {
+  console.log(cliJson(value, process.platform !== 'win32' || !!process.stdout.isTTY));
 }
 
 export function output(stream: NodeJS.WriteStream, data: string) {
@@ -104,7 +111,7 @@ export async function entry(role: 'request' | 'management', uid: number, path: s
       for (;;) {
         const packet = await receive();
         if (packet.pending || packet.running) {
-          console.error(JSON.stringify(packet));
+          console.error(cliJson(packet, process.platform !== 'win32' || !!process.stderr.isTTY));
           continue;
         }
         return packet;
@@ -242,7 +249,7 @@ export async function submit(
     const type = operation.action === 'exec' || operation.action === 'run' ? 'command' : 'file';
     const packet = await channel.call({ type, operation, data });
     if (packet.error) {
-      console.error(JSON.stringify(packet));
+      console.error(cliJson(packet, process.platform !== 'win32' || !!process.stderr.isTTY));
       return 1;
     }
     const { info } = packet.result;

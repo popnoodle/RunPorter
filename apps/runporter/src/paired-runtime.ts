@@ -24,6 +24,7 @@ type Device = z.infer<typeof deviceConfig>;
 type Link = Awaited<ReturnType<typeof connectDevice>>;
 const adminRequest = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('inspect') }),
+  z.strictObject({ action: z.literal('read-check') }),
   z.strictObject({ action: z.literal('preview'), change: proposal }),
   z.strictObject({
     action: z.literal('prepare'),
@@ -60,16 +61,26 @@ export function deviceMaintenance(
   let link: Link | undefined;
   let pending = false;
   let nextSync = 0;
+  let acknowledged: string | undefined;
   let nextReport = 0;
   let lastError: string | undefined;
   const deviceSid = windowsPrivate(home).sid;
   const base = bindingOf(config);
   async function handle(input: unknown) {
     const op = adminRequest.parse(input);
-    if (op.action === 'inspect') {
+    if (op.action === 'inspect' || op.action === 'read-check') {
+      const active = link;
+      const readable =
+        op.action === 'read-check' &&
+        !!active?.paired &&
+        workers.length === slotsOf(config).length &&
+        (await Promise.all(workers.map((w) => w.readableRoot()))).every(Boolean) &&
+        active === link &&
+        !active.signal.aborted;
       const health = builderHealth(config);
       return {
         base,
+        readable,
         release: releaseId,
         connected: !!link?.paired,
         lastError,
@@ -199,15 +210,30 @@ export function deviceMaintenance(
       if (!msg || Date.now() < nextSync) return;
       nextSync =
         Date.now() + (['active', 'cancelled', 'restored'].includes(msg.phase) ? 30000 : 2500);
-      const result = await syncOnce(config.service, enrollment, msg, stop);
+      // While the manager is away, poll by digest. Send the full proposal
+      // again only when the server has lost it or the proposal has changed.
+      const query =
+        msg.phase === 'prepared' && msg.digest === acknowledged
+          ? { phase: msg.phase, digest: msg.digest }
+          : msg;
+      const result = await syncOnce(config.service, enrollment, query, stop);
       if (!stop.aborted) {
         coordinator.accept(result);
+        if (
+          msg.phase === 'prepared' &&
+          result.phase === 'prepared' &&
+          result.digest === msg.digest
+        ) {
+          acknowledged = msg.digest;
+          nextSync = Date.now() + 10000;
+        }
         lastError = undefined;
         if (msg.phase === result.phase && ['restored', 'cancelled'].includes(msg.phase))
           nextSync = Infinity;
       }
     } catch (error) {
       lastError = error instanceof FileFault ? error.code : 'sync-unavailable';
+      if (lastError === 'unknown-plan') acknowledged = undefined;
     } finally {
       pending = false;
     }

@@ -56,7 +56,7 @@ internal static partial class Program
 
     // IsInRole ignores deny-only groups on filtered UAC tokens. Inspect all
     // TOKEN_GROUPS entries, not just enabled groups. The helper is x64 only.
-    static unsafe bool Standard(WindowsIdentity identity)
+    internal static unsafe bool Standard(WindowsIdentity identity)
     {
         if (identity.User?.IsAccountSid() != true) return false;
         int elevation = 0;
@@ -351,6 +351,35 @@ internal static partial class Program
                 Present(viewId, Peer(device), self);
                 return 0;
             }
+            if (elevated && args is ["maintenance-home", "create" or "inspect"]) {
+                Owner.MaintenanceHome(args[1] == "create");
+                return 0;
+            }
+            if (elevated && args is ["workspace-acl", var targetRoot]) {
+                Console.WriteLine(JsonSerializer.Serialize(Owner.WorkspaceAcl(targetRoot)));
+                return 0;
+            }
+            if (elevated && args is ["control-workspace", var label, var reader]) {
+                var control = Owner.ControlRoot(label, Peer(reader));
+                ProbeSource(control);
+                Console.WriteLine(JsonSerializer.Serialize(new { root = control }));
+                return 0;
+            }
+            if (elevated && args is ["package-build", var programRoot]) {
+                Check(Path.GetDirectoryName(programRoot) == Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles));
+                using var pkg = JsonDocument.Parse(Owner.ProtectedFile(Path.Combine(programRoot, "package.json")));
+                Check(pkg.RootElement.GetProperty("name").GetString() == "@runporter/core");
+                var build = pkg.RootElement.GetProperty("runporterBuild").GetString();
+                Check(build != null && System.Text.RegularExpressions.Regex.IsMatch(build, @"\A[a-f0-9]{16}\z"));
+                Console.WriteLine(build);
+                return 0;
+            }
+            if (elevated && args is ["launcher-digest", var launcher]) {
+                Check(launcher.EndsWith(".ps1", StringComparison.OrdinalIgnoreCase));
+                var digest = System.Security.Cryptography.SHA256.HashData(Owner.ProtectedFile(launcher));
+                Console.WriteLine(Convert.ToHexString(digest).ToLowerInvariant());
+                return 0;
+            }
             if (elevated && args is ["pair-admin", var pairId, var ownerSid]) {
                 AdminRequest(pairId, Peer(ownerSid));
                 return 0;
@@ -359,8 +388,8 @@ internal static partial class Program
                 GrantBatch(Peer(batchSid));
                 return 0;
             }
-            if (elevated && args is ["probe-source", var work]) {
-                ProbeSource(work);
+            if (elevated && args is ["probe-source" or "verify-source", var work]) {
+                ProbeSource(work, args[0] == "probe-source");
                 return 0;
             }
             if (elevated && args is ["check-installation", var folder]) {

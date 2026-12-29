@@ -37,6 +37,7 @@ import {
 import { pairedCoordinator, syncOnce } from '../src/paired-sync.ts';
 import { diagnose, hostSummary } from '../bin/doctor.ts';
 import { summarizeInventory } from '../bin/paired.ts';
+import { preflightReceipt, checkReceipt } from '../bin/program-upgrade.ts';
 
 const builder = { sid: 'S-1-5-21-1-2-3-1003', pipe: 'runporter-build-probe' };
 function fixtures(t: TestContext) {
@@ -116,8 +117,10 @@ function exchange(t: TestContext) {
   const id = randomUUID();
   const request = () => device.outgoing(id)!;
   const sync = () => device.accept(server.synchronize(request(), id));
-  const manage = (action: string, digest = plan.digest) =>
-    server.manage('demo', { type: 'enable-dev', action, digest });
+  const manage = (action: string, digest = plan.digest) => {
+    if (action === 'approve') server.manage('demo', { type: 'enable-dev', action: 'review' });
+    return server.manage('demo', { type: 'enable-dev', action, digest });
+  };
   const load = () => [
     JSON.parse(readFileSync(join(f.root, 'server.json'), 'utf8')),
     JSON.parse(readFileSync(join(f.other, 'device.json'), 'utf8')),
@@ -401,7 +404,7 @@ test(
     x.server.tick();
     x.device.tick();
     assert.equal(x.server.phase(), 'restored');
-    assert.equal(x.device.phase(), 'cancelled');
+    assert.equal(x.device.phase(), 'prepared');
     x.sync();
     assert.equal(x.device.phase(), 'restored');
     assert.deepEqual(
@@ -463,6 +466,14 @@ test(
     const link = await connectDevice(options, f.enrollment, {}, fs);
     assert(link.paired);
     link.report(['unconfigured']);
+    // Same physical check and authorized stat used on opposite sides of
+    // the program switch, with a real synthetic read-only transport.
+    await service.probe(link.deviceId);
+    const meta = await service.file(link.deviceId, { action: 'stat', path: '.' });
+    assert.equal(meta.info.kind, 'stat');
+    assert(meta.info.kind === 'stat' && meta.info.type === 'directory');
+    assert(await fs.readableRoot());
+    checkReceipt(preflightReceipt(policy.capability), bindingOf(f.device));
     const sync = (token: string) =>
       syncOnce(
         options,
@@ -702,5 +713,32 @@ test(
       await endpoint.close(reload);
     }
     assert.deepEqual(seen, ['paired-reload']);
+  },
+);
+
+test(
+  'only management review starts the approval clock and a repeated review cannot extend it',
+  posix,
+  (t) => {
+    const x = exchange(t);
+    x.sync();
+    x.advance(2 * 60 * 60 * 1000);
+    x.server.tick();
+    x.device.tick();
+    assert.equal(x.device.phase(), 'prepared');
+    assert.equal(x.server.phase(), 'prepared');
+    assert.throws(
+      () =>
+        x.server.manage('demo', { type: 'enable-dev', action: 'approve', digest: x.plan.digest }),
+      /review-expired/,
+    );
+    const first = x.manage('review');
+    x.advance(29 * 60 * 1000);
+    assert.equal(x.manage('review').reviewUntil, first.reviewUntil);
+    x.advance(61000);
+    x.server.tick();
+    x.sync();
+    assert.equal(x.device.phase(), 'cancelled');
+    assert.deepEqual(x.load(), [x.f.server, x.f.device]);
   },
 );

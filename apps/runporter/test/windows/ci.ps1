@@ -4,6 +4,15 @@ $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
     throw 'Use a disposable hosted runner'
 }
+# Each shell gets its own process so the mocked inventory commands and
+# console encoding cannot affect the subsequent native checks.
+foreach ($shell in @("$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe", 'pwsh.exe')) {
+    & $shell -NoProfile -NonInteractive -File "$PSScriptRoot\maintenance.ps1"
+    if ($LASTEXITCODE) { throw "Maintenance tests failed in $shell" }
+}
+& node --test "$PSScriptRoot\..\maintenance.test.ts"
+if ($LASTEXITCODE) { throw 'Maintenance tests failed in Node' }
+
 $name = 'rpci' + [guid]::NewGuid().ToString('N').Substring(0,10)
 $dir = Join-Path $env:ProgramFiles $name
 $dotnet = Join-Path $env:ProgramFiles 'dotnet\dotnet.exe'
