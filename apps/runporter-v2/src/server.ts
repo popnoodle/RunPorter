@@ -747,7 +747,7 @@ export class RunPorterServer {
       const selector = decodeURIComponent(updateMatch[1]!);
       const rec = findDeviceRecord(this.config, selector);
       if (!rec) {
-        sendJson(res, 404, { ok: false, error: `Unknown or revoked device "${selector}".` });
+        sendJson(res, 404, { ok: false, error: this.describeMissingDevice(selector) });
         return;
       }
       const live = this.live.get(rec.id);
@@ -832,7 +832,7 @@ export class RunPorterServer {
       }
       const rec = findDeviceRecord(this.config, parsed.device);
       if (!rec) {
-        sendJson(res, 404, { error: `Unknown or revoked device "${parsed.device}".` });
+        sendJson(res, 404, { error: this.describeMissingDevice(parsed.device) });
         return;
       }
       const live = this.live.get(rec.id);
@@ -995,7 +995,7 @@ export class RunPorterServer {
       if (!rec) {
         sendJson(res, 404, {
           ok: false,
-          error: { code: 'DEVICE_NOT_FOUND', message: `Unknown or revoked device "${body.device}".` },
+          error: { code: 'DEVICE_NOT_FOUND', message: this.describeMissingDevice(body.device) },
         });
         return;
       }
@@ -1162,5 +1162,37 @@ export class RunPorterServer {
     }
 
     sendJson(res, 404, { error: `Unknown endpoint: ${req.method} ${url.pathname}` });
+  }
+
+  private describeMissingDevice(selector: string): string {
+    const key = selector.trim().toLowerCase();
+    const revokedMatch = Object.values(this.config.devices).find(
+      (d) =>
+        d.revoked &&
+        (d.id.toLowerCase() === key ||
+          d.name.toLowerCase() === key ||
+          d.aliases.some((a) => a.toLowerCase() === key)),
+    );
+    if (revokedMatch) {
+      return `Device "${selector}" has been revoked.`;
+    }
+    const hostnameMatches = Object.values(this.config.devices).filter((d) => {
+      if (d.revoked) return false;
+      const live = this.live.get(d.id);
+      return Boolean(live && live.hello.hostname.trim().toLowerCase() === key);
+    });
+    if (hostnameMatches.length > 0) {
+      const names = hostnameMatches.map((d) => `"${d.name}"`).join(', ');
+      return `Unknown device "${selector}". It matches the hostname of online device ${names}; pass the device name (e.g. "${hostnameMatches[0]!.name}") or id instead.`;
+    }
+    const active = Object.values(this.config.devices).filter((d) => !d.revoked);
+    if (active.length === 0) {
+      return `Unknown device "${selector}". No active devices are registered.`;
+    }
+    const summary = active
+      .map((d) => `${d.name} (${this.live.has(d.id) ? 'online' : 'offline'})`)
+      .sort()
+      .join(', ');
+    return `Unknown device "${selector}". Available devices: ${summary}.`;
   }
 }

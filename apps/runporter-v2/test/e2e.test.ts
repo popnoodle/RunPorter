@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -745,6 +745,92 @@ test('POST /reload kicks revoked live device and hello_update refreshes workspac
   assert.equal(afterRevoke.devices.length, 0);
 
   await assert.rejects(() => device.connectOnce(), /Invalid or revoked device token/i);
+});
+
+test('DEVICE_NOT_FOUND distinguishes hostname mismatch, unknown device, and revoked device', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'rpv2-missing-dev-'));
+  const serverHome = join(root, 'server');
+  const deviceHome = join(root, 'device');
+  const ws = join(root, 'ws');
+  mkdirSync(ws, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const { config: srvCfg } = initServerConfig({
+    home: serverHome,
+    publicHost: '127.0.0.1',
+    listenHost: '127.0.0.1',
+    wssPort: 0,
+    apiPort: 0,
+  });
+  const added = addDeviceToConfig(serverHome, { name: 'win-box' });
+  const server = new RunPorterServer(serverHome, undefined, () => {});
+  const started = await server.start();
+  t.after(() => server.stop());
+
+  const devCfg: DeviceConfig = {
+    serverUrl: `wss://127.0.0.1:${started.wssPort}/ws`,
+    fingerprint: srvCfg.fingerprint,
+    token: added.token,
+    deviceName: 'win-box',
+    autoUpdate: false,
+    policy: {
+      sandbox: 'off',
+      approvalMode: 'bypass',
+      workspaces: { main: ws },
+      readRoots: {},
+      denyPaths: [],
+      denyCommands: [],
+      tasks: {},
+    },
+  };
+  saveDeviceConfig(devCfg, deviceHome);
+  const device = new RunPorterDevice(deviceHome, devCfg, () => {});
+  await device.connectOnce();
+  t.after(() => device.stop());
+
+  const rpc = async (selector: string) => {
+    const res = await fetch(`http://127.0.0.1:${started.apiPort}/rpc`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${srvCfg.apiToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        device: selector,
+        action: 'stat',
+        params: { path: '.' },
+        workspace: 'main',
+      }),
+    });
+    return { status: res.status, body: (await res.json()) as { error?: { code?: string; message?: string } } };
+  };
+
+  const localHost = hostname();
+  if (localHost.toLowerCase() !== 'win-box') {
+    const hostRes = await rpc(localHost);
+    assert.equal(hostRes.status, 404);
+    assert.equal(hostRes.body.error?.code, 'DEVICE_NOT_FOUND');
+    assert.match(hostRes.body.error?.message ?? '', /matches the hostname of online device "win-box"/);
+    assert.doesNotMatch(hostRes.body.error?.message ?? '', /revoked/i);
+  }
+
+  const unknownRes = await rpc('nonexistent-xyz');
+  assert.equal(unknownRes.status, 404);
+  assert.equal(unknownRes.body.error?.code, 'DEVICE_NOT_FOUND');
+  assert.match(unknownRes.body.error?.message ?? '', /Available devices: win-box \(online\)/);
+  assert.doesNotMatch(unknownRes.body.error?.message ?? '', /revoked/i);
+
+  const client = new RunPorterClient({
+    apiUrl: `http://127.0.0.1:${started.apiPort}`,
+    apiToken: srvCfg.apiToken,
+  });
+  revokeDeviceInConfig(serverHome, 'win-box');
+  await client.reloadServer();
+
+  const revokedRes = await rpc('win-box');
+  assert.equal(revokedRes.status, 404);
+  assert.equal(revokedRes.body.error?.code, 'DEVICE_NOT_FOUND');
+  assert.match(revokedRes.body.error?.message ?? '', /has been revoked/i);
 });
 
 test('tightening device policy to read-only via hello_update closes active forwards', async (t) => {
